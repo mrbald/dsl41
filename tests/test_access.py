@@ -906,15 +906,21 @@ def test_access_an_unknown_socket_group_is_one_load_refusal(tmp_path: Path) -> N
         AccessControl.arm(map_path, run_root)
 
 
-def test_access_a_known_socket_group_resolves_onto_the_policy(tmp_path: Path) -> None:
+def test_access_a_known_socket_group_resolves_onto_the_policy(
+    tmp_path: Path, slow_reads, capsys: pytest.CaptureFixture[str]
+) -> None:
     """The resolved gid rides on `Policy`, and is None exactly when
-    `socket_group` is (DL-152)."""
+    `socket_group` is (DL-152). A slow lookup of the group's name is logged (DL-572)."""
     own = grp.getgrgid(os.getgid())
+    capsys.readouterr()
     named = load_policy(
         _write_map(tmp_path / "g.toml", f'format_version = 1\nsocket_group = "{own.gr_name}"\n'),
         generation=1,
     )
     assert named.socket_group == own.gr_name and named.socket_gid == own.gr_gid
+    assert capsys.readouterr().err.splitlines() == [
+        f"dsl41: WARNING: slow: looking up the group {own.gr_name} took 10.0 s (over 3 s)"
+    ]
     bare = load_policy(_write_map(tmp_path / "b.toml", "format_version = 1\n"), generation=1)
     assert bare.socket_group is None and bare.socket_gid is None
 

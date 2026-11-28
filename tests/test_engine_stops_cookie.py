@@ -1821,3 +1821,32 @@ def test_quarantine_group_fallback_obeys_leader_token_without_cookie(
         _close(engine)
 
     asyncio.run(scenario())
+
+
+def test_a_slow_scan_of_proc_is_logged_once_per_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, slow_reads, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """DL-572: the engine's reads of `/proc` are timed where it calls them, one line for each
+    scan and none for each pid."""
+    _World(monkeypatch)
+
+    async def scenario() -> None:
+        engine = _engine(tmp_path)
+        _adopt(engine)
+        capsys.readouterr()
+        engine.stops.scan()
+        engine.stops.left(PGID, "t")
+        engine.stops.left(PGID, "t", scan=_found())
+        await engine.shutdown()
+        _close(engine)
+
+    asyncio.run(scenario())
+    lines = [line for line in capsys.readouterr().err.splitlines() if "slow:" in line]
+    assert lines == [
+        "dsl41: WARNING: slow: scanning /proc for the processes of this run root took 10.0 s"
+        " (over 3 s)",
+        f"dsl41: WARNING: slow: scanning /proc for what is left of {RUN_ID} (group {PGID})"
+        " took 10.0 s (over 3 s)",
+        f"dsl41: WARNING: slow: scanning /proc for what is left of {RUN_ID} (group {PGID})"
+        " took 10.0 s (over 3 s)",
+    ]

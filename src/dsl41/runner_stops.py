@@ -63,6 +63,7 @@ from dsl41.runner_adapters import (
 )
 from dsl41.runner_attempts import NO_GROUP, command_group
 from dsl41.runner_journal import best_effort_report
+from dsl41.time_watchdog import time_watchdog
 
 if TYPE_CHECKING:  # annotation only
     from dsl41.runner import Engine
@@ -229,7 +230,10 @@ class EngineStops:
     def scan(self) -> _procid.Ours | None:
         """One scan of every process of this uid carrying a cookie of this run root, None where
         the scan cannot decide (spec-restart §3)."""
-        return _procid.ours(f"{self.engine.root_id}.") if self.scan_available else None
+        if not self.scan_available:
+            return None
+        with time_watchdog("scanning /proc for the processes of this run root"):
+            return _procid.ours(f"{self.engine.root_id}.")
 
     def left(
         self, pgid: int, start_token: str, attempt: str | None = None, scan: object = _UNSCANNED
@@ -258,8 +262,9 @@ class EngineStops:
                 return Left("ours", reason=COMMAND_SURVIVED)
             return NOTHING_LEFT
         # scan_available gates this path and every shared scan (DL-431, DL-436).
-        found = _procid.ours(cookie) if scan is _UNSCANNED else cast(_procid.Ours, scan)
-        group = {} if pgid == NO_GROUP else _procid.linux_group_pids(pgid)
+        with time_watchdog(f"scanning /proc for what is left of {attempt} (group {pgid})"):
+            found = _procid.ours(cookie) if scan is _UNSCANNED else cast(_procid.Ours, scan)
+            group = {} if pgid == NO_GROUP else _procid.linux_group_pids(pgid)
         wrapper = self._spawns.get(attempt or "", {}).get("wrapper_pid")
         mine = {pid: start for pid, (run, start) in found.pids.items() if run == attempt}
         members = group or {}

@@ -118,6 +118,7 @@ from dsl41.runner_admission import (
 from dsl41.runner_clock import EngineError
 from dsl41.runner_codes import UNKNOWN_OUTCOME_CODES, Code
 from dsl41.runner_journal import Journal, best_effort_report, read_backfill
+from dsl41.time_watchdog import time_watchdog
 from dsl41.reload_diff import catalog_hash_v2, catalog_payload
 from dsl41.reload_update import Admitted, Refused
 from dsl41.runner_config import EngineSettings
@@ -1487,7 +1488,11 @@ class ControlServer:
 
             self._drift_checked_at = now
             staged = self.engine.update.staged
-            self._staged_drift = staged is not None and bool(changed_sources(staged.sources))
+            if staged is None:
+                self._staged_drift = False
+            else:
+                with time_watchdog("checking the staged files for changes"):
+                    self._staged_drift = bool(changed_sources(staged.sources))
             self._drift = self._disk_drift()
         return self._drift
 
@@ -1496,17 +1501,19 @@ class ControlServer:
         from dsl41.main_config import changed_sources
 
         if self.sources is not None:
-            return bool(changed_sources(self.sources))
+            with time_watchdog("checking the estate files for changes"):
+                return bool(changed_sources(self.sources))
         if not self.estate_fingerprint:
             return None
-        for path, digest in self.estate_fingerprint.items():
-            try:
-                current = hashlib.sha256(Path(path).read_bytes()).hexdigest()
-            except OSError:
-                return True  # unreadable/deleted counts as changed
-            if current != digest:
-                return True
-        return False
+        with time_watchdog("checking the estate files for changes"):
+            for path, digest in self.estate_fingerprint.items():
+                try:
+                    current = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+                except OSError:
+                    return True  # unreadable/deleted counts as changed
+                if current != digest:
+                    return True
+            return False
 
     def _status(self, request: dict[str, Any]) -> dict[str, Any]:
         catalog = self.engine.oracle.catalog

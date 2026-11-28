@@ -233,6 +233,30 @@ def test_main_config_restart_reports_only_positive_pending_count(short_root, mon
     )
 
 
+@pytest.mark.usefixtures("cli_env")
+def test_main_config_restart_logs_a_slow_pending_source_scan(short_root, monkeypatch, slow_reads):
+    """DL-572: the restart's scan of the estate files for changes runs on the engine's loop,
+    so a slow one is logged."""
+    at = datetime(2026, 7, 1, 9)
+    monkeypatch.setattr(RealClock, "now", lambda self: at)
+    estate = short_root / "estate.jil"
+    estate.write_text("insert_job: utility\njob_type: c\ncommand: true\nmachine: localhost\n")
+    config = short_root / "dsl41.toml"
+    config.write_text(
+        f'format_version = 1\n[engine]\nrun_root = "{short_root}/run"\n'
+        '[estate]\ninclude = ["estate.jil"]\n[lint]\nignore = ["L011"]\n'
+    )
+    _stop_once_serving(monkeypatch)
+    runner = CliRunner()
+    assert runner.invoke(app, ["run", "--config", str(config)]).exit_code == 0
+    resumed = runner.invoke(app, ["run", "--config", str(config)])
+    assert resumed.exit_code == 0, resumed.output
+    assert (
+        "dsl41: WARNING: slow: scanning the estate files for changes since the start"
+        " took 10.0 s (over 3 s)"
+    ) in resumed.stderr.splitlines()
+
+
 @pytest.mark.usefixtures("cli_env", "local_timezone")
 def test_run_reports_missed_starts_on_stderr(
     short_root: Path, monkeypatch: pytest.MonkeyPatch

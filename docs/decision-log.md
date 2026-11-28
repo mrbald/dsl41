@@ -28605,3 +28605,20 @@ relitigate an entry; append a new one.
   as on a slow link or in the served UI, still answers it. A key handled before the mount rings
   the bell and is typed again. A preview runs the preparation worker, seconds on a large estate.
   The pane follows the status but not the files; `r` reads them again.
+- DL-572 A read on the engine's loop that takes long is logged
+  (2026-11-28; owner ruling; time_watchdog.py, runner_adapters.py, runner_stops.py,
+  runner_access.py, runner_control.py, cli_run.py; docs: deploy.md, README.md)
+  THE RULE. `time_watchdog(what, threshold)` is a context manager and a decorator. When its
+  block took longer than the threshold it writes one operator log line with what was read and
+  how long it took, also when the block raised. The default threshold is 3 s. It wraps the
+  synchronous reads the engine makes on its loop of paths and services it does not own: a file
+  watch's check of its pattern, the open of a job's output files, the leftover scan of `/proc`,
+  the lookup of a peer's groups and of a mapped group's name, the files-changed check, and the
+  restart's pending-source scan.
+  THE REASON. Such a read can stall on a network mount or a directory service, and the loop
+  stalls with it. Nothing said which read stalled or for how long. The line names the cause.
+  WHAT IT IS NOT. It restores no control: a read that does not return freezes the loop as
+  before, and the line is written only when the read returns. No thread, no deadline and no
+  change of behaviour (the owner: no extra threads). Under `run --ui` the UI holds the error
+  stream, so the lines are not shown while the UI is up. Moving these reads out of the
+  engine's process is not built; BUG-9, BUG-123 and BUG-128 keep the class open.

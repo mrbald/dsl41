@@ -798,3 +798,45 @@ def test_a_command_the_dry_apply_refuses_is_answered_refused_with_its_code(
             await _teardown(engine, server, loop_task)
 
     asyncio.run(scenario())
+
+
+def test_a_slow_files_changed_check_is_logged(
+    short_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    slow_reads,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """DL-572: the check of the estate files for changes runs on the engine's loop, so a slow
+    one is logged, whether it reads the fingerprint, the sources or a staged read."""
+    import hashlib
+    from types import SimpleNamespace
+
+    estate = short_root / "estate.jil"
+    estate.write_text(_ONE_JOB, encoding="utf-8")
+    fingerprint = {str(estate): hashlib.sha256(estate.read_bytes()).hexdigest()}
+    changed = "dsl41: WARNING: slow: checking the estate files for changes took 10.0 s (over 3 s)"
+    staged = "dsl41: WARNING: slow: checking the staged files for changes took 10.0 s (over 3 s)"
+
+    def lines() -> list[str]:
+        return [line for line in capsys.readouterr().err.splitlines() if "slow:" in line]
+
+    async def scenario() -> None:
+        engine, server, loop_task = await _serve(
+            short_root / "run", _ONE_JOB, estate_fingerprint=fingerprint
+        )
+        try:
+            lines()
+            server._drift_checked_at = None
+            assert (await _control_call(server.path, {"cmd": "status"}))["spec_drift"] is False
+            assert lines() == [changed]
+            monkeypatch.setattr("dsl41.main_config.changed_sources", lambda _baseline: set())
+            server.sources = {}
+            engine.update.staged = SimpleNamespace(sources={})  # type: ignore[assignment]
+            server._drift_checked_at = None
+            assert server._spec_drift() is False
+            assert lines() == [staged, changed]
+        finally:
+            engine.update.staged = None
+            await _teardown(engine, server, loop_task)
+
+    asyncio.run(scenario())

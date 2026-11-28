@@ -41,6 +41,7 @@ from dsl41.ir import CatalogIR
 from dsl41.main_config import CONFIG_OPT, LintPolicy, selected_config
 from dsl41.runner_config import tz_aliases_of
 from dsl41.state_machine import EXIT_STATECHART_ERROR, STATECHART_LOG_PREFIX, StatechartError
+from dsl41.time_watchdog import time_watchdog
 from dsl41.status_hook import HookSettings, StatusHooks, notify_once
 
 if TYPE_CHECKING:
@@ -1154,9 +1155,9 @@ async def _serve_run(
                 profile=engine.profile or profile,
                 source_capture=engine.source_capture,
             )
-            pending = pending_source_changes(
-                main_config.decoded_parts(applied.source_capture, applied=applied)
-            )
+            parts = main_config.decoded_parts(applied.source_capture, applied=applied)
+            with time_watchdog("scanning the estate files for changes since the start"):
+                pending = pending_source_changes(parts)
             if pending > 0:
                 typer.echo(
                     f"{pending} pending source changes; run dsl41 reread -S {shlex.quote(str(server.path))}",

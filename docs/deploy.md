@@ -637,6 +637,16 @@ before the terminal UI attaches. Under systemd, read it with `journalctl`
 as above. [Recover after an outage](#recover-after-the-engine-or-box-dies)
 before choosing any manual catch-up.
 
+A line `dsl41: WARNING: slow: <what> took <n> s (over 3 s)` means one read of a path or
+service the engine does not own took longer than 3 seconds on the engine's loop, and nothing
+else ran meanwhile (DL-572). `<what>` names the read: a file watch's pattern, a job's output
+file, the scan of `/proc`, the groups of a user or of a mapped group, or the estate files.
+Look at what the path or the service sits on: a network mount, a directory service (NSS,
+LDAP, SSSD) or a loaded disk. The line is written when the read returns. A read that never
+returns freezes the engine and writes nothing; `ps -o stat,wchan` shows the engine in `D`.
+Under `dsl41 run --ui` the UI holds the error stream, so this line, like every other
+warning, is not shown while the UI is up.
+
 Job output goes to each job's `std_out_file` and `std_err_file` when set.
 Each unset path falls back to `<run_root>/logs/<job>.<run>.{out,err}`.
 For stream placeholders, output prefixes and their limits, see [Set stream paths](authoring.md#set-stream-paths).

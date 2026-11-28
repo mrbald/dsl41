@@ -31,6 +31,7 @@ from typing import Any
 
 from dsl41.canon import is_scalar_string, is_wire_int
 from dsl41.runner_procid import fsync_dir
+from dsl41.time_watchdog import time_watchdog
 
 __all__ = [
     "AccessControl",
@@ -173,7 +174,8 @@ def _resolve_socket_group(path: Path, socket_group: str | None) -> int | None:
     if socket_group is None:
         return None
     try:
-        return grp.getgrnam(socket_group).gr_gid
+        with time_watchdog(f"looking up the group {socket_group}"):
+            return grp.getgrnam(socket_group).gr_gid
     except KeyError:
         raise AccessError(
             f"access map {path}: socket_group {socket_group!r} is not a group this host knows"
@@ -301,17 +303,18 @@ def peer_principal(sock: socket_mod.socket) -> Principal | None:
         return None  # getsockopt failed: no credential is no entry
     if uid is None:
         return None
-    try:
-        pw = pwd.getpwuid(uid)
-        gids = os.getgrouplist(pw.pw_name, pw.pw_gid)
-    except (KeyError, OSError):
-        return None
-    groups = set()
-    for gid in gids:
+    with time_watchdog(f"looking up the groups of uid {uid}"):
         try:
-            groups.add(grp.getgrgid(gid).gr_name)
-        except KeyError:
-            continue  # a gid with no name cannot match a named row
+            pw = pwd.getpwuid(uid)
+            gids = os.getgrouplist(pw.pw_name, pw.pw_gid)
+        except (KeyError, OSError):
+            return None
+        groups = set()
+        for gid in gids:
+            try:
+                groups.add(grp.getgrgid(gid).gr_name)
+            except KeyError:
+                continue  # a gid with no name cannot match a named row
     return Principal(realm="os", name=pw.pw_name, groups=frozenset(groups))
 
 

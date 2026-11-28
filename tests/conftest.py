@@ -323,3 +323,20 @@ def _configuration(state, phase):
             if below is not None:
                 return below | {state.name}
     return None
+
+
+@pytest.fixture
+def slow_reads(monkeypatch: pytest.MonkeyPatch) -> Callable[[float], None]:
+    """Make every `time_watchdog` block read as taking `seconds` (DL-572), with no sleeping:
+    the module's clock steps by that much at each reading. Call the returned function to
+    choose the step; the default step is 10 s."""
+    import itertools
+
+    from dsl41 import time_watchdog
+
+    def set_step(seconds: float = 10.0) -> None:
+        ticks = itertools.count(step=seconds)
+        monkeypatch.setattr(time_watchdog, "_clock", lambda: float(next(ticks)))
+
+    set_step()
+    return set_step

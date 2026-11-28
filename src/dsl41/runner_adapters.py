@@ -63,6 +63,7 @@ from dsl41.runner_config import FW_DEFAULT_INTERVAL_S, GRACE_TERM_S
 from dsl41.runner_clock import Clock, EngineError
 from dsl41.runner_ledger import Proof
 from dsl41.semantics import FwExistence, fw_existence_immediate
+from dsl41.time_watchdog import time_watchdog
 
 
 #: the ss6a Tier-0 shim, executed by file path, never -m (see its docstring)
@@ -411,19 +412,20 @@ def _prepare_output_files(
         text = getattr(job_ir.exec_, attribute)
         if text is None or stream_target(job_ir.name, attribute, text, mode)[1] != "truncate":
             continue
-        try:
-            fd = os.open(
-                spec[key],
-                os.O_WRONLY | os.O_CREAT | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC,
-                0o600,
-            )
-        except OSError:
-            continue
-        try:
-            if stat.S_ISREG(os.fstat(fd).st_mode):
-                os.ftruncate(fd, 0)
-        finally:
-            os.close(fd)
+        with time_watchdog(f"opening {job_ir.name} {attribute} {spec[key]}"):
+            try:
+                fd = os.open(
+                    spec[key],
+                    os.O_WRONLY | os.O_CREAT | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC,
+                    0o600,
+                )
+            except OSError:
+                continue
+            try:
+                if stat.S_ISREG(os.fstat(fd).st_mode):
+                    os.ftruncate(fd, 0)
+            finally:
+                os.close(fd)
 
 
 class LocalCommandAdapter:
@@ -1022,22 +1024,28 @@ def observe_pattern(
     result: list[FileObservation] = []
     if warned_names is None:
         warned_names = set()
-    for path in sorted(glob.iglob(pattern)):
-        if not is_scalar_string(path):
-            if path not in warned_names:
-                logging.getLogger(__name__).warning("Ignoring non-UTF-8 watch match %r", path)
-                warned_names.add(path)
-            continue
-        try:
-            stat = os.stat(path)
-        except OSError:
-            continue
-        if stat.st_size >= min_size:
-            result.append(
-                FileObservation(
-                    path, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+    with time_watchdog(f"reading the watch pattern {pattern}"):
+        for path in sorted(glob.iglob(pattern)):
+            if not is_scalar_string(path):
+                if path not in warned_names:
+                    logging.getLogger(__name__).warning("Ignoring non-UTF-8 watch match %r", path)
+                    warned_names.add(path)
+                continue
+            try:
+                stat = os.stat(path)
+            except OSError:
+                continue
+            if stat.st_size >= min_size:
+                result.append(
+                    FileObservation(
+                        path,
+                        stat.st_dev,
+                        stat.st_ino,
+                        stat.st_size,
+                        stat.st_mtime_ns,
+                        stat.st_ctime_ns,
+                    )
                 )
-            )
     return tuple(result)
 
 
@@ -1270,7 +1278,8 @@ class FileWatcherAdapter:
                 next_at = at + timedelta(seconds=interval)
                 continue
             try:
-                size: int | None = os.stat(spec_ir.watch_file).st_size
+                with time_watchdog(f"reading {spec_ir.watch_file}"):
+                    size: int | None = os.stat(spec_ir.watch_file).st_size
             except OSError:
                 size = None
             qualifying = size is not None and size >= min_size
