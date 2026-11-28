@@ -28641,3 +28641,18 @@ relitigate an entry; append a new one.
   loads the plan it stored to check it. The definition changes still build each kept job's two
   records that the difference built, and the equality test still hashes both catalogs; each of
   the three catalog hashes is of another input.
+- DL-574 The engine logs when its loop stalled
+  (2026-11-28; owner ruling; follows DL-572; time_watchdog.py, cli_run.py;
+  docs: deploy, README)
+  THE RULE. In `dsl41 run` a timer on the engine's event loop fires every second and knows
+  when it was due. When it fires more than 3 s late (`SLOW_READ_S`) it writes one operator
+  log line with the least time the loop did not run (the timer's lateness; the stall is up
+  to a second longer), then arms itself from the present. It is a
+  plain timer of the event loop: no engine input, no journal record, no reading of the
+  engine's clock, and no thread. `rehearse`, the UI and the clients do not run it.
+  THE REASON. DL-572 names a slow read only where one was wrapped. A stall of the loop from
+  any other cause said nothing. This line says that the loop stalled and for how long; a
+  slow-read line at the same moment names the cause, and none means the cause is elsewhere.
+  WHAT IT IS NOT. It restores no control and it cannot write while the loop is stalled: the
+  line appears when the loop runs again. A stall that never ends writes nothing (BUG-128).
+  Under `run --ui` the line is not shown (BUG-127).

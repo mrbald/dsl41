@@ -206,3 +206,95 @@ def test_a_slow_group_lookup_names_the_uid(slow_reads, capsys: pytest.CaptureFix
     assert _lines(capsys) == [
         f"dsl41: WARNING: slow: looking up the groups of uid {os.getuid()} took 10.0 s (over 3 s)"
     ]
+
+
+# ---------------------------------------------------------------- the loop's stall line (DL-574)
+
+
+class _Handle:
+    def __init__(self, delay: float, callback: object) -> None:
+        self.delay = delay
+        self.callback = callback
+        self.cancelled = False
+
+    def cancel(self) -> None:
+        self.cancelled = True
+
+
+class _FakeLoop:
+    """A loop that only records what is armed on it."""
+
+    def __init__(self) -> None:
+        self.armed: list[_Handle] = []
+
+    def call_later(self, delay: float, callback: object) -> _Handle:
+        handle = _Handle(delay, callback)
+        self.armed.append(handle)
+        return handle
+
+
+def _stall_lines(capsys: pytest.CaptureFixture[str]) -> list[str]:
+    return [line for line in capsys.readouterr().err.splitlines() if "stalled" in line]
+
+
+def test_a_timer_that_fires_on_time_writes_nothing_and_arms_again(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert watchdog.LOOP_PING_S == 1.0
+    loop = _FakeLoop()
+    monkeypatch.setattr(watchdog, "_clock", _Clock(100.0, 101.0, 102.0))
+    started = watchdog.start_loop_stall_watchdog(loop)  # type: ignore[arg-type]
+    assert [handle.delay for handle in loop.armed] == [1.0]
+    started._tick()  # due at 101.0, fired at 101.0
+    assert [handle.delay for handle in loop.armed] == [1.0, 1.0]
+    assert capsys.readouterr().err == ""
+
+
+def test_a_late_timer_writes_one_line_and_arms_from_the_present(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    loop = _FakeLoop()
+    # armed at 100 (due 101); fires at 108.2 (7.2 s late); armed at 108.2 (due 109.2) and fires
+    # at 109.2 on time; armed at 109.2 (due 110.2)
+    monkeypatch.setattr(watchdog, "_clock", _Clock(100.0, 108.2, 108.2, 109.2, 109.2))
+    started = watchdog.start_loop_stall_watchdog(loop)  # type: ignore[arg-type]
+    started._tick()
+    assert _stall_lines(capsys) == [
+        "dsl41: WARNING: engine loop stalled for at least 7.2 s (over 3 s)",
+    ]
+    started._tick()
+    assert capsys.readouterr().err == ""
+    assert len(loop.armed) == 3
+
+
+def test_a_timer_late_by_exactly_the_threshold_writes_nothing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    loop = _FakeLoop()
+    monkeypatch.setattr(watchdog, "_clock", _Clock(0.0, 4.0, 4.0))  # due at 1.0, fired at 4.0
+    watchdog.start_loop_stall_watchdog(loop)._tick()  # type: ignore[arg-type]
+    assert capsys.readouterr().err == ""
+
+
+def test_the_stall_line_drops_like_the_slow_line_without_an_error_stream(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The same dropped report: no error stream, no line and nothing on stdout."""
+    loop = _FakeLoop()
+    monkeypatch.setattr(watchdog, "_clock", _Clock(0.0, 9.0, 9.0))
+    monkeypatch.setattr("sys.stderr", None)
+    watchdog.start_loop_stall_watchdog(loop)._tick()  # type: ignore[arg-type]
+    assert capsys.readouterr().out == ""
+    assert len(loop.armed) == 2
+
+
+def test_cancel_stops_the_armed_timer(monkeypatch: pytest.MonkeyPatch) -> None:
+    loop = _FakeLoop()
+    monkeypatch.setattr(watchdog, "_clock", _Clock(0.0))
+    started = watchdog.start_loop_stall_watchdog(loop)  # type: ignore[arg-type]
+    started.cancel()
+    assert [handle.cancelled for handle in loop.armed] == [True]
+
+
+def test_cancel_before_the_first_arming_does_nothing() -> None:
+    watchdog.LoopStallWatchdog(_FakeLoop(), 1.0, 3.0).cancel()  # type: ignore[arg-type]

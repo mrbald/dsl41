@@ -374,3 +374,109 @@ def test_a_stop_while_the_engine_is_built_reaches_the_lifecycle(
     monkeypatch.setattr(runner_startup, "resume_run", signalled)
     assert asyncio.run(_serve_run(catalog, run_root, False, [], profile=RuntimeProfile())) == 0
     assert _engine_records(run_root)[-1] == "shutdown_during_startup", _engine_records(run_root)
+
+
+def _spy_on_stall_watchdogs(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """The loop-stall watchdogs `run` starts (DL-574), real ones, in the order started."""
+    from dsl41 import cli_run
+
+    started: list[Any] = []
+    real = cli_run.start_loop_stall_watchdog
+
+    def spy(loop: Any) -> Any:
+        started.append(real(loop))
+        return started[-1]
+
+    monkeypatch.setattr(cli_run, "start_loop_stall_watchdog", spy)
+    return started
+
+
+def test_run_starts_the_loop_stall_watchdog_and_a_clean_stop_cancels_it(
+    short_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DL-574: started once the engine's loop task runs; the shutdown path cancels it."""
+    started = _spy_on_stall_watchdogs(monkeypatch)
+    _stop_once_serving(monkeypatch)
+    catalog, _ = _catalog(C1_JIL)
+    run_root = short_root / "run"
+    assert asyncio.run(_serve_run(catalog, run_root, False, [], profile=RuntimeProfile())) == 0
+    assert len(started) == 1
+    assert started[0]._handle.cancelled()
+
+
+def test_an_engine_failure_cancels_the_loop_stall_watchdog(
+    short_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dsl41.runner import Engine
+
+    started = _spy_on_stall_watchdogs(monkeypatch)
+    _stop_once_serving(monkeypatch)
+
+    def no_space(self: Engine) -> int:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(Engine, "take_snapshot", no_space)
+    catalog, _ = _catalog(C1_JIL)
+    run_root = short_root / "run"
+    assert asyncio.run(_serve_run(catalog, run_root, False, [], profile=RuntimeProfile())) == 1
+    assert len(started) == 1
+    assert started[0]._handle.cancelled()
+
+
+def test_a_run_that_never_started_serving_cancels_the_loop_stall_watchdog(
+    short_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dsl41 import cli_run
+    from dsl41.runner_control import ControlServer
+
+    async def bound(self: ControlServer) -> None:
+        return None
+
+    async def stopped_while_recovering(engine: Any, loop_task: Any) -> bool:
+        engine.request_stop()
+        await asyncio.wait({loop_task})
+        return False
+
+    started = _spy_on_stall_watchdogs(monkeypatch)
+    monkeypatch.setattr(ControlServer, "start", bound)
+    monkeypatch.setattr(cli_run, "_await_started", stopped_while_recovering)
+    catalog, _ = _catalog(C1_JIL)
+    run_root = short_root / "run"
+    assert asyncio.run(_serve_run(catalog, run_root, False, [], profile=RuntimeProfile())) == 0
+    assert len(started) == 1
+    assert started[0]._handle.cancelled()
+
+
+def test_a_bind_that_fails_starts_no_loop_stall_watchdog(
+    short_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dsl41.runner_control import ControlServer
+
+    async def bind_fails(self: ControlServer) -> None:
+        raise EngineError("test: the bind fails")
+
+    started = _spy_on_stall_watchdogs(monkeypatch)
+    monkeypatch.setattr(ControlServer, "start", bind_fails)
+    catalog, _ = _catalog(C1_JIL)
+    assert (
+        asyncio.run(_serve_run(catalog, short_root / "run", False, [], profile=RuntimeProfile()))
+        == 2
+    )
+    assert started == []
+
+
+def test_rehearse_starts_no_loop_stall_watchdog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dsl41 import cli_run, time_watchdog
+
+    armed: list[object] = []
+    for module in (cli_run, time_watchdog):
+        monkeypatch.setattr(
+            module, "start_loop_stall_watchdog", lambda *args, **kwargs: armed.append(args)
+        )
+    jil = tmp_path / "estate.jil"
+    jil.write_text(C1_JIL)
+    result = CliRunner().invoke(app, ["rehearse", str(jil)])
+    assert result.exit_code == 0, result.output
+    assert armed == []

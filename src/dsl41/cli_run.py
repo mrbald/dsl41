@@ -41,7 +41,7 @@ from dsl41.ir import CatalogIR
 from dsl41.main_config import CONFIG_OPT, LintPolicy, selected_config
 from dsl41.runner_config import tz_aliases_of
 from dsl41.state_machine import EXIT_STATECHART_ERROR, STATECHART_LOG_PREFIX, StatechartError
-from dsl41.time_watchdog import time_watchdog
+from dsl41.time_watchdog import LoopStallWatchdog, start_loop_stall_watchdog, time_watchdog
 from dsl41.status_hook import HookSettings, StatusHooks, notify_once
 
 if TYPE_CHECKING:
@@ -982,6 +982,7 @@ async def _serve_run(
     running = False
     # the applied estate's source baseline, which `spec_drift` compares the disk with (DL-569)
     sources: "dict[str, Any] | None" = None
+    stall: LoopStallWatchdog | None = None
     try:
         if main_config_path is not None:
             from dsl41 import main_config
@@ -1140,6 +1141,8 @@ async def _serve_run(
         # (statechart-engine ss5): the handler cancels the loop at once and the run wakes on
         # `failed`
         server.on_statechart_error = loop_task.cancel
+        # DL-574: the loop's own stall line runs from here to the teardown below
+        stall = start_loop_stall_watchdog(asyncio.get_running_loop())
         if not await _await_started(engine, loop_task):
             done = {loop_task} if loop_task.done() else set()
             code = await _stop_and_judge(engine, server, _RunEnd(loop_task, None, None, done))
@@ -1173,6 +1176,8 @@ async def _serve_run(
         # the store's close and the leader lock are obligations to different things. A failing
         # close must PROPAGATE, but must not also strand the lock, which would refuse the
         # operator's retry with "held by another engine".
+        if stall is not None:
+            stall.cancel()  # DL-574
         try:
             if engine is not None and engine.journal is not None:
                 try:

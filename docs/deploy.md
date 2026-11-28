@@ -647,6 +647,11 @@ returns freezes the engine and writes nothing; `ps -o stat,wchan` shows the engi
 Under `dsl41 run --ui` the UI holds the error stream, so this line, like every other
 warning, is not shown while the UI is up.
 
+A line `dsl41: WARNING: engine loop stalled for at least <n> s (over 3 s)` means the engine's
+loop did not run for at least that long, for any cause (DL-574). A `slow:` line at the same
+moment names the read; none means the cause is elsewhere. The line is written when the loop
+runs again, so a stall that never ends writes nothing.
+
 Job output goes to each job's `std_out_file` and `std_err_file` when set.
 Each unset path falls back to `<run_root>/logs/<job>.<run>.{out,err}`.
 For stream placeholders, output prefixes and their limits, see [Set stream paths](authoring.md#set-stream-paths).

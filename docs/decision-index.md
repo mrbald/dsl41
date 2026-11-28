@@ -572,3 +572,4 @@ This file is generated from the decision log; regenerate it with `uv run python 
 | DL-571 | The terminal UI reviews a read and applies it | [README.md](../README.md), [docs/blocks/update.md](blocks/update.md), [docs/cli-tui-qualification.md](cli-tui-qualification.md), [docs/deploy.md](deploy.md), [docs/incident-triage.md](incident-triage.md), [docs/runner-design.md](runner-design.md) |
 | DL-572 | A read on the engine's loop that takes long is logged | [README.md](../README.md), [docs/deploy.md](deploy.md) |
 | DL-573 | A `reread` does its checks and its difference once |  |
+| DL-574 | The engine logs when its loop stalled | [README.md](../README.md), [docs/deploy.md](deploy.md) |
