@@ -15,7 +15,6 @@ from dsl41.lint import lint_summary_lines
 from dsl41.main_config import fingerprint, policy_report, prepare
 from dsl41.reload_diff import (
     FieldDifference,
-    Plan,
     definition_record,
     difference_view,
     diff,
@@ -25,8 +24,9 @@ from dsl41.reload_diff import (
 from dsl41.runner_attempts import follow_up_plan
 from dsl41.reload_plan import (
     Live,
-    check_reload_candidate,
+    Preparation,
     RereadRefused,
+    candidate_refusal,
     preflight_items,
     reread,
     stop_runs,
@@ -83,14 +83,30 @@ class _DifferenceBudget:
             group["jobs"].append(job)
 
 
+def preparation(candidate: Any, live: Live) -> Preparation:
+    """The one preparation of `candidate` against `live` that `run` builds and passes down: the
+    difference, its stop set, the policy report, the preflight at no start time and the check's
+    refusal, each computed once (DL-573). The order is the preview's."""
+    plan = diff(live.catalog, candidate.catalog, live.settings, candidate.settings)
+    stop = stop_set(plan, live)
+    policy, report = policy_report(candidate)
+    items = tuple(preflight_items(candidate, None, live.path_environment))
+    refusal = candidate_refusal(candidate, live, policy, report, items)
+    return Preparation(plan, stop, policy, report, items, refusal)
+
+
 def definition_changes(
     candidate: Any,
     live: Live,
     *,
     reported: Sequence[str] = (),
     source_fingerprint: dict[str, str] | None = None,
+    prepared: Preparation | None = None,
 ) -> dict[str, Any]:
-    """Stream bounded differences; settings have no affected-job attribution (DL-482)."""
+    """Stream bounded differences; settings have no affected-job attribution (DL-482). The
+    blocked reasons are the preparation's refusal (DL-573)."""
+    if prepared is None:
+        prepared = preparation(candidate, live)
     settings: list[FieldDifference] = []
     for change in record_difference(live.settings, candidate.settings, ("settings",)):
         if change.path == ("settings", "job_env"):
@@ -99,11 +115,7 @@ def definition_changes(
             settings.extend(record_difference(before_env, after_env, change.path))
         else:
             settings.append(change)
-    try:
-        check_reload_candidate(candidate, live)
-        blocked: Sequence[str] = ()
-    except RereadRefused as exc:
-        blocked = exc.findings
+    blocked = () if prepared.refusal is None else prepared.refusal.findings
     existing = set(reported)
     reasons = [reason for reason in blocked if reason not in existing]
     repeated = sum(reason in existing for reason in blocked)
@@ -155,16 +167,14 @@ def _seed_values(live: CatalogIR, candidate: CatalogIR, name: str) -> dict[str, 
     return {"before": view["before"], "after": view["after"]}
 
 
-def _tree_active(candidate: Any, live: Live, plan: Plan) -> tuple[str, ...]:
+def _tree_active(candidate: Any, live: Live, prepared: Preparation) -> tuple[str, ...]:
     """The `tree_active` refusal the update would give, from the same function and inputs as
     its admission; none when its preparation refuses first (a blocking lint finding, changed
     host launch settings, a preflight ERROR), as the update meets that refusal before it
     reaches the admission (DL-559)."""
-    try:
-        check_reload_candidate(candidate, live)
-    except RereadRefused:
+    if prepared.refusal is not None:
         return ()
-    stops = tuple(stop_runs(plan, live))
+    stops = tuple(stop_runs(prepared.plan, live, prepared.stop))
     return tree_active(live.catalog, candidate.catalog, live.status, live.owned, stops)
 
 
@@ -193,11 +203,15 @@ def preview(
     *,
     include_definition_changes: bool = True,
     source_fingerprint: dict[str, str] | None = None,
+    prepared: Preparation | None = None,
 ) -> dict[str, Any]:
-    """A passive diff and the forecast at reread time, never an admission (DL-463)."""
-    plan = diff(live.catalog, candidate.catalog, live.settings, candidate.settings)
+    """A passive diff and the forecast at reread time, never an admission (DL-463), from the
+    preparation `run` built (DL-573)."""
+    if prepared is None:
+        prepared = preparation(candidate, live)
+    plan = prepared.plan
     marked = candidate.metadata["non_idempotent"]
-    stops = list(stop_set(plan, live))
+    stops = list(prepared.stop)
     changed: list[dict[str, Any]] = [
         {"name": item.name, "reason": item.reason} for item in plan.changed
     ]
@@ -230,11 +244,11 @@ def preview(
     marks.update(
         {name: {"change": "removed", "action": actions.get(name)} for name in plan.removed}
     )
-    refused = _tree_active(candidate, live, plan)
+    refused = _tree_active(candidate, live, prepared)
     messages: list[str] = []
     summary: list[str] = []
     suffix: list[str] = []
-    policy, report = policy_report(candidate)
+    policy, report = prepared.policy, prepared.report
     messages = [policy.describe(), *[item.render() for item in report.violations]]
     if include_definition_changes:
         summary = [
@@ -250,7 +264,7 @@ def preview(
     suffix.extend(
         f"preflight {item.severity} [{item.code}]"
         f"{f' {item.job}' if item.job else ''}: {item.message}"
-        for item in preflight_items(candidate, None, live.path_environment)
+        for item in prepared.preflight
     )
     messages.extend(suffix)
     old = {name: job.span.file for name, job in live.catalog.jobs.items() if job.span}
@@ -314,6 +328,7 @@ def preview(
             live,
             reported=[*messages, *result["diagnostics"]],
             source_fingerprint=source_fingerprint,
+            prepared=prepared,
         )
     return result
 
@@ -350,7 +365,9 @@ def run(request: dict[str, Any]) -> dict[str, Any]:
     """One preparation (DL-463, DL-569). The candidate is the disk's, or with `plan` the
     captured bytes of that stored plan. With `update` the plan is checked and stored for the
     admission; with `stage` a disk read that passes the same checks and is not wholly the
-    applied configuration is stored too, and its token and source baseline are returned."""
+    applied configuration is stored too, and its token and source baseline are returned. The
+    check, the policy report, the preflight, the difference and the stop set are computed once,
+    in `preparation`, for the preview and the stored plan alike (DL-573)."""
     from dsl41.main_config import source_baseline
     from dsl41.runner_update import open_plan
 
@@ -362,6 +379,7 @@ def run(request: dict[str, Any]) -> dict[str, Any]:
     path = Path(request["source"])
     named = request.get("plan")
     candidate = prepare(path) if named is None else open_plan(root, named).estate
+    prepared = preparation(candidate, live)
     result = {
         "ok": True,
         "live_rev": live.revision,
@@ -373,19 +391,20 @@ def run(request: dict[str, Any]) -> dict[str, Any]:
             live,
             include_definition_changes=not request["update"],
             source_fingerprint=request.get("source_fingerprint"),
+            prepared=prepared,
         ),
     }
     if request["update"]:
-        prepared = reread(live, root / "plans", candidate=candidate)
-        open_plan(root, prepared.token)
-        result["token"] = prepared.token
+        stored = reread(live, root / "plans", candidate=candidate, prepared=prepared)
+        open_plan(root, stored.token)
+        result["token"] = stored.token
     elif request.get("stage") and not _unchanged(candidate, request):
         try:
-            prepared = reread(live, root / "plans", candidate=candidate)
+            stored = reread(live, root / "plans", candidate=candidate, prepared=prepared)
         except RereadRefused:
             # the preview's `blocked` gives the reasons; nothing is staged (DL-569)
             return result
-        result["token"] = prepared.token
+        result["token"] = stored.token
         result["sources"] = source_baseline(candidate)
     return result
 

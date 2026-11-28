@@ -33,7 +33,7 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from dsl41.ast_jil import JilFile, render_statement
 from dsl41.canon import ARTIFACT_FORMAT_VERSION, CanonError, canonical_bytes, decode
@@ -48,6 +48,10 @@ from dsl41.runner_procid import durable_write, mkdir_durable
 from dsl41.semantics import check_overrides
 from dsl41.semantics import resolve as resolve_switches
 from dsl41.timezones import alias_table
+
+if TYPE_CHECKING:
+    from dsl41.lint import LintReport
+    from dsl41.main_config import LintPolicy
 
 #: The base zone of an estate that names none: an engine launched with no `--timezone` runs UTC.
 DEFAULT_TZ = "UTC"
@@ -123,6 +127,21 @@ class RereadResult:
     restored: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
+@dataclass(frozen=True)
+class Preparation:
+    """One preparation of a candidate against one `Live`, each part computed once and passed
+    down (`reread_worker.preparation`, DL-573): the difference and its stop set, the lint
+    policy and its report, the preflight items at no start time, and the refusal the check
+    gives (`candidate_refusal`), None when it passes."""
+
+    plan: Plan
+    stop: tuple[str, ...]
+    policy: LintPolicy
+    report: LintReport
+    preflight: tuple[PreflightItem, ...]
+    refusal: RereadRefused | None
+
+
 def estate_settings(
     timezone: str | None,
     tz_aliases: Mapping[str, str] | None,
@@ -194,7 +213,10 @@ def _plan_document(
     estate: Estate,
     warnings: Sequence[PreflightItem],
     restored: Sequence[tuple[str, tuple[str, ...]]],
+    lint: tuple[LintPolicy, LintReport] | None = None,
 ) -> dict[str, Any]:
+    """`plan.json`'s document; `lint` is the candidate's policy and report when the caller
+    has them (DL-573)."""
     document = {
         "artifact_format_version": ARTIFACT_FORMAT_VERSION,
         "token": token,
@@ -232,9 +254,11 @@ def _plan_document(
             for name, data in estate.parts
         ],
     }
-    from dsl41.main_config import policy_report
+    if lint is None:
+        from dsl41.main_config import policy_report
 
-    policy, report = policy_report(estate)
+        lint = policy_report(estate)
+    policy, report = lint
     document.update(
         plan_format_version=2,
         lint_policy=policy.model_dump(mode="json"),
@@ -347,13 +371,14 @@ def stop_set(plan: Plan, live: Live) -> tuple[str, ...]:
     )
 
 
-def stop_runs(plan: Plan, live: Live) -> dict[str, int]:
+def stop_runs(plan: Plan, live: Live, stop: Sequence[str] | None = None) -> dict[str, int]:
     """The update's stops, by job in name order, each with the run its stop interrupts: every
     job of `stop_set` under its row's run, and every job the plan adds, changes or removes that
     is in the live catalog, is no BOX and has a process the engine owns (`Live.owned`), under
     that process's run, whatever its row says (DL-525). The admission records this mapping and
-    the forecast's `tree_active` reads its names, so the two choose the same stops (DL-559)."""
-    runs = {job: live.runs.get(job, 0) for job in stop_set(plan, live)}
+    the forecast's `tree_active` reads its names, so the two choose the same stops (DL-559).
+    `stop` is `stop_set(plan, live)` when the caller has it (DL-573)."""
+    runs = {job: live.runs.get(job, 0) for job in (stop_set(plan, live) if stop is None else stop)}
     named = {*plan.added, *(change.name for change in plan.changed), *plan.removed}
     for job in named & live.owned.keys():
         if job in live.catalog.jobs and live.catalog.jobs[job].job_type != "BOX":
@@ -361,13 +386,10 @@ def stop_runs(plan: Plan, live: Live) -> dict[str, int]:
     return {job: runs[job] for job in sorted(runs)}
 
 
-def check_reload_candidate(
-    estate: Estate, live: Live, start: datetime | None = None
-) -> list[PreflightItem]:
-    """Apply the preparation refusals to preview and update alike (DL-482)."""
-    from dsl41.main_config import policy_report
-
-    policy, report = policy_report(estate)
+def _launch_or_lint_refusal(
+    estate: Estate, live: Live, policy: LintPolicy, report: LintReport
+) -> RereadRefused | None:
+    """Changed host launch settings, else the blocking lint findings (DL-482)."""
     findings = [v.render() for v in report.violations if policy.blocks(v.severity)]
     if live.launch != estate.metadata["launch"]:
         changed = sorted(
@@ -375,25 +397,56 @@ def check_reload_candidate(
             for key in {*live.launch, *estate.metadata["launch"]}
             if live.launch.get(key) != estate.metadata["launch"].get(key)
         )
-        raise RereadRefused(
+        return RereadRefused(
             [
                 "engine host launch settings changed: "
                 + ", ".join(changed)
                 + "; restart the engine to apply them before update"
             ]
         )
-    if findings:
-        raise RereadRefused(findings)
-    items = preflight_items(estate, start, live.path_environment)
-    errors = [item for item in items if item.severity == "ERROR"]
-    if errors:
-        raise RereadRefused(
-            [
-                f"preflight ERROR [{item.code}]{f' {item.job}' if item.job else ''}: {item.message}"
-                for item in errors
-            ]
-        )
+    return RereadRefused(findings) if findings else None
 
+
+def _preflight_refusal(items: Sequence[PreflightItem]) -> RereadRefused | None:
+    """The preflight ERRORs among `items` (DL-482)."""
+    errors = [item for item in items if item.severity == "ERROR"]
+    if not errors:
+        return None
+    return RereadRefused(
+        [
+            f"preflight ERROR [{item.code}]{f' {item.job}' if item.job else ''}: {item.message}"
+            for item in errors
+        ]
+    )
+
+
+def candidate_refusal(
+    estate: Estate,
+    live: Live,
+    policy: LintPolicy,
+    report: LintReport,
+    items: Sequence[PreflightItem],
+) -> RereadRefused | None:
+    """The refusal `check_reload_candidate` raises, from a policy report and preflight items
+    already computed, or None (DL-482, DL-573)."""
+    return _launch_or_lint_refusal(estate, live, policy, report) or _preflight_refusal(items)
+
+
+def check_reload_candidate(
+    estate: Estate, live: Live, start: datetime | None = None
+) -> list[PreflightItem]:
+    """Apply the preparation refusals (DL-482); preflight runs only when the launch settings
+    and the lint policy pass. `candidate_refusal` is the same rule (DL-573)."""
+    from dsl41.main_config import policy_report
+
+    policy, report = policy_report(estate)
+    refusal = _launch_or_lint_refusal(estate, live, policy, report)
+    if refusal is not None:
+        raise refusal
+    items = preflight_items(estate, start, live.path_environment)
+    refusal = _preflight_refusal(items)
+    if refusal is not None:
+        raise refusal
     return items
 
 
@@ -403,12 +456,24 @@ def reread(
     *,
     start: datetime | None = None,
     candidate: Estate,
+    prepared: Preparation | None = None,
 ) -> RereadResult:
-    """Spec-reload steps 1 to 6: refuse, or store the plan and return it."""
+    """Spec-reload steps 1 to 6: refuse, or store the plan and return it. `prepared` is this
+    candidate's preparation against `live` with no start time, computed once by the caller;
+    with it `start` must be None. Without it the check and the difference run here (DL-573)."""
     estate = candidate
-    items = check_reload_candidate(estate, live, start)
-    plan = diff(live.catalog, estate.catalog, live.settings, estate.settings)
-    stop = stop_set(plan, live)
+    lint: tuple[LintPolicy, LintReport] | None = None
+    # the preparation already holds its preflight, anchored at no start time (DL-573)
+    assert prepared is None or start is None
+    if prepared is None:
+        items: Sequence[PreflightItem] = check_reload_candidate(estate, live, start)
+        plan = diff(live.catalog, estate.catalog, live.settings, estate.settings)
+        stop = stop_set(plan, live)
+    else:
+        if prepared.refusal is not None:
+            raise prepared.refusal
+        items, plan, stop = prepared.preflight, prepared.plan, prepared.stop
+        lint = (prepared.policy, prepared.report)
     restored = tuple(
         (name, tuple(live.tombstones[name])) for name in plan.added if live.tombstones.get(name)
     )
@@ -423,7 +488,7 @@ def reread(
         files.append(target)
     plan_json = plan_dir / PLAN_JSON
     document = _plan_document(
-        token, live, plan, stop, estate, [i for i in items if i.severity == "WARN"], restored
+        token, live, plan, stop, estate, [i for i in items if i.severity == "WARN"], restored, lint
     )
     durable_write(str(plan_json), canonical_bytes(document) + b"\n")
     return RereadResult(token, plan, stop, plan_dir, plan_json, tuple(files), restored)

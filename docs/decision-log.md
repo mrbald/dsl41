@@ -28622,3 +28622,22 @@ relitigate an entry; append a new one.
   change of behaviour (the owner: no extra threads). Under `run --ui` the UI holds the error
   stream, so the lines are not shown while the UI is up. Moving these reads out of the
   engine's process is not built; BUG-9, BUG-123 and BUG-128 keep the class open.
+- DL-573 A `reread` does its checks and its difference once
+  (2026-11-28; FEAT-58; follows DL-569; reread_worker.py, reload_plan.py)
+  THE RULE. One preparation of the worker computes the candidate check, the lint policy and its
+  report, the preflight, the difference and the stop set once (`reread_worker.preparation`, the
+  value `reload_plan.Preparation`). `run` builds the value and passes it down: the preview, its
+  definition changes, the `tree_active` forecast and the stored plan take their parts from it.
+  `reload_plan.reread` takes it as `prepared`; called without it, it checks and diffs as before.
+  `candidate_refusal` is the check's rule, shared with `check_reload_candidate`. Every answer,
+  every refusal and its reasons in their order, and every stored byte are unchanged.
+  THE MEASUREMENT. The 5000-job input of the difference budget test, a disk `reread` that
+  stages, the worker in its process, the median of three runs, measured on one machine: 5.2 s
+  before and 3.6 s after with no job changed, 6.0 s and 4.1 s with every job changed. DL-569
+  gave 6.4 s. Of the 4.1 s, the difference takes 0.8 s and the equality test 1.0 s (decoding
+  the applied configuration and hashing two catalogs); lowering the files, storing the plan
+  (with the live catalog's hash) and the preview take about 0.6 s, 0.6 s and 0.4 s.
+  WHAT STAYS. The worker's request and answer, the plan format and every check. An update still
+  loads the plan it stored to check it. The definition changes still build each kept job's two
+  records that the difference built, and the equality test still hashes both catalogs; each of
+  the three catalog hashes is of another input.

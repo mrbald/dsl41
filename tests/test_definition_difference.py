@@ -227,7 +227,9 @@ def test_preview_reuses_preparation_refusals(monkeypatch, tmp_path, reason):
         )
     else:
         item = PreflightItem(severity="ERROR", code="synthetic", job="A", message="blocked")
+        # the check alone runs `reload_plan`'s; the worker's one preparation runs its own (DL-573)
         monkeypatch.setattr(reload_plan, "preflight_items", lambda *a: [item])
+        monkeypatch.setattr(reread_worker, "preflight_items", lambda *a: [item])
     candidate = main_config.prepare(path)
     with pytest.raises(RereadRefused) as caught:
         check_reload_candidate(candidate, live)
@@ -320,7 +322,7 @@ def test_whole_difference_budget_for_5000_jobs_and_300_settings(short_root, cli_
 def test_environment_introduction_removal_and_edit_expose_names_only(
     monkeypatch, tmp_path, before, after
 ):
-    monkeypatch.setattr(reload_plan, "preflight_items", lambda *a: [])
+    monkeypatch.setattr(reread_worker, "preflight_items", lambda *a: [])
     catalog = lower_source(JOB)
     candidate = difference_estate(tmp_path, catalog, after)
     live = Live(
@@ -345,3 +347,72 @@ def test_empty_applied_fingerprint_does_not_claim_estate_files_changed(tmp_path)
     estate = main_config.prepare(estate_file(tmp_path))
     details = reread_worker.definition_changes(estate, live_of(estate), source_fingerprint={})
     assert details["sources_changed"] is None
+
+
+@pytest.mark.parametrize("form", ["stage", "refused", "update", "update_read"])
+def test_dl573_one_preparation_runs_each_check_once(monkeypatch, tmp_path, form):
+    """A `reread` that stages, one the check refuses, an `update` from the disk and one from a
+    stored plan each run the candidate check, the policy report, the preflight, the difference
+    and the stop set once, for the preview and the stored plan alike; a refused one stores
+    nothing (DL-573)."""
+    import base64
+    from collections import Counter
+
+    from dsl41 import main_config
+    from dsl41.idempotence import Exceptions
+    from dsl41.reload_diff import catalog_payload
+    from dsl41.runner_update import OpenedPlan, configuration_of
+    from test_main_config import estate_file, live_of
+
+    path = estate_file(tmp_path, lint='refuse = "error"\n')
+    active = main_config.prepare(path)
+    live = live_of(active, {"A": "RUNNING"})
+    # a condition on an undefined job is a blocking lint finding under `refuse = "error"`
+    edit = "condition: s(MISSING)\n" if form == "refused" else "description: x\n"
+    (tmp_path / "a.jil").write_text(JOB.replace("insert_job: j", "insert_job: A") + edit)
+    profile = main_config.profile_of(active)
+    opened = OpenedPlan({}, active, Exceptions(active.metadata["non_idempotent"]))
+    request = {
+        "source": str(path),
+        "run_root": str(tmp_path / "run"),
+        "update": False,
+        "plan": None,
+        "stage": True,
+        "live": {**asdict(live), "catalog": catalog_payload(live.catalog)},
+        "source_fingerprint": main_config.fingerprint(active),
+        "applied": base64.b64encode(configuration_of(opened, profile).to_bytes()).decode(),
+        "profile": profile.model_dump(mode="json"),
+    }
+    staged = {} if form == "refused" else reread_worker.run(request)
+    assert form == "refused" or (staged["preview"]["stop"] == ["A"] and "token" in staged)
+    if form in ("update", "update_read"):
+        request = {**request, "update": True, "stage": False}
+        if form == "update_read":
+            request["plan"] = staged["token"]
+    calls: Counter[str] = Counter()
+
+    def counted(module, name, kind):
+        real = getattr(module, name)
+
+        def call(*args, **kwargs):
+            calls[kind] += 1
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, call)
+
+    for module in (reread_worker, reload_plan):
+        for name in ("diff", "stop_set", "preflight_items"):
+            counted(module, name, name)
+    counted(reread_worker, "policy_report", "policy_report")
+    counted(main_config, "policy_report", "policy_report")
+    counted(reread_worker, "candidate_refusal", "check")
+    counted(reload_plan, "check_reload_candidate", "check")
+    answer = reread_worker.run(request)
+    if form == "refused":
+        assert answer["ok"] and answer["preview"]["definition_changes"]["blocked"]
+        assert "token" not in answer and not (tmp_path / "run" / "plans").exists()
+    else:
+        assert answer["token"] == staged["token"]
+    assert calls == {
+        kind: 1 for kind in ("diff", "stop_set", "preflight_items", "policy_report", "check")
+    }
