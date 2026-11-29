@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
 import sqlite3
 import sys
 from collections.abc import Callable
@@ -442,7 +443,9 @@ def test_dl563_a_clean_stop_and_a_cancellation_set_no_latch_and_end_as_before(
     async def scenario() -> tuple[dict[str, Any], bytes, int, int]:
         engine, server, loop = await _serve(short_root / "run", _JIL)
         wire.engine = engine
-        server.DECISION_TIMEOUT_S = 0.2  # type: ignore[misc]
+        # the stop is answered by the live loop however slow it is, and the queued mutation
+        # waits until the server closes; the test's own timeouts bound both
+        server.DECISION_TIMEOUT_S = math.inf  # type: ignore[misc]
         try:
             if end == "engine_stop":
                 assert (await _control_call(server.path, {"cmd": "engine_stop"}))["ok"]
@@ -825,7 +828,9 @@ def test_dl563_a_failed_ladder_done_append_in_a_done_callback_stops_the_engine(
         )
         wire.engine = engine
         server = ControlServer(engine, run_root / "control.sock")
-        server.DECISION_TIMEOUT_S = 0.2  # type: ignore[misc]
+        # STARTJOB and KILLJOB are answered by the live loop however slow it is; the test's
+        # own timeouts bound those waits
+        server.DECISION_TIMEOUT_S = math.inf  # type: ignore[misc]
         await server.start()
         loop = asyncio.ensure_future(engine.run_until_quiescent(datetime.max))
         server.on_statechart_error = loop.cancel
@@ -842,6 +847,8 @@ def test_dl563_a_failed_ladder_done_append_in_a_done_callback_stops_the_engine(
             assert killed["ok"]  # answered before the failure
             async with asyncio.timeout(TIMEOUT_S):
                 await asyncio.wait({loop})
+            # no loop decides the late mutation, so its wait ends at once and it tries to answer
+            server.DECISION_TIMEOUT_S = 0.2  # type: ignore[misc]
             assert engine.journal is not None
             seen["last"] = engine.journal.store.last_seq()
             late = await _send_only(

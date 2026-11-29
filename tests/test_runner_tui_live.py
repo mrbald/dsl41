@@ -7,6 +7,7 @@ import contextlib
 import re
 import shlex
 import shutil
+import socket
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -21,7 +22,7 @@ from dsl41.ir import lower_source
 from dsl41.runner_access import AccessControl
 from dsl41.runner_adapters import FakeAdapter
 from dsl41.runner_clock import RealClock
-from dsl41.runner_control import ControlClient, ControlServer
+from dsl41.runner_control import ControlClient, ControlClientError, ControlServer
 from dsl41.runner_config import EngineSettings
 from dsl41.runner_scheduler import Scheduler
 from dsl41.runner_startup import resume_run, start_run
@@ -118,6 +119,45 @@ async def _type(pilot, text: str) -> None:
     await pilot.press(*text, "enter")
 
 
+async def _answer(client: ControlClient, request: dict) -> dict | None:
+    """The engine's answer, or None while no engine listens on the socket yet: no socket file,
+    or one bound and not yet listening (the file appears at `bind`, and a connect before
+    `listen` is refused). Every other failure raises as itself."""
+    try:
+        return await client.request(request)
+    except ControlClientError as exc:
+        if exc.delivered or not isinstance(
+            exc.__cause__, (ConnectionRefusedError, FileNotFoundError)
+        ):
+            raise
+        return None
+
+
+def test_a_socket_file_without_a_listener_is_not_ready_yet(short_root: Path) -> None:
+    """A socket bound and not yet listening refuses a connect: a bare request raises before
+    its write, and `_answer` reads that as no engine yet, as it does a missing socket file.
+    Another failure before the write, here a path too long for a socket, raises."""
+
+    async def scenario() -> None:
+        path = short_root / "control.sock"
+        with socket.socket(socket.AF_UNIX) as bound:
+            bound.bind(str(path))
+            assert path.exists()
+            client = ControlClient(path)
+            try:
+                with pytest.raises(ControlClientError) as refused:
+                    await client.request({"cmd": "timers"})
+                assert refused.value.delivered is False
+                assert await _answer(client, {"cmd": "timers"}) is None
+            finally:
+                await client.close()
+        assert await _answer(ControlClient(short_root / "absent.sock"), {"cmd": "timers"}) is None
+        with pytest.raises(ControlClientError, match="too long"):
+            await _answer(ControlClient(short_root / ("x" * 200)), {"cmd": "timers"})
+
+    asyncio.run(scenario())
+
+
 @contextlib.asynccontextmanager
 async def _source_run(root: Path, text: str = TEXT):
     directory = root / "estate"
@@ -143,9 +183,8 @@ async def _source_run(root: Path, text: str = TEXT):
 
     async def ready() -> bool:
         assert process.returncode is None, output.read_text()
-        if not client.path.exists():
-            return False
-        return bool((await client.request({"cmd": "timers"}))["ok"])
+        answer = await _answer(client, {"cmd": "timers"})
+        return answer is not None and bool(answer["ok"])
 
     try:
         await _wait_for_async(ready, timeout_s=10)

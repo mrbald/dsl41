@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import re
@@ -84,7 +85,8 @@ def live_pid(pid):
     if sys.platform.startswith("linux"):
         try:
             return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
+            # ENOENT: the entry is gone; ESRCH: the process was reaped after the open
             return False
     result = subprocess.run(
         ["/bin/ps", "-p", str(pid), "-o", "stat="],
@@ -93,6 +95,18 @@ def live_pid(pid):
         timeout=5,
     )
     return bool(result.stdout.strip()) and not result.stdout.strip().startswith("Z")
+
+
+def test_live_pid_reads_a_process_reaped_after_its_stat_opened_as_gone(monkeypatch):
+    """A process reaped between the open of /proc/<pid>/stat and its read fails the read with
+    ESRCH: it is gone, as ENOENT says when the entry is already removed."""
+
+    def reaped(path, *args, **kwargs):
+        raise ProcessLookupError(errno.ESRCH, os.strerror(errno.ESRCH))
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(Path, "read_text", reaped)
+    assert live_pid(os.getpid()) is False
 
 
 @pytest.mark.parametrize("finish", ["deadline", "shutdown", "engine_refused", "engine_down"])

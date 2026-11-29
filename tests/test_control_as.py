@@ -19,6 +19,7 @@ from dsl41.runner_journal import read_journal
 from dsl41.runner_tui import RunnerApp, SpecScreen, TriggersScreen
 from test_access import ME, TEXT, _envelope, _receipts, _serve_armed, _teardown, _write_map
 from test_runner_tui import _serve, _wait_for_ui
+from test_runner_tui_live import _answer
 
 
 def person(user="alice", roles=("operators",)):
@@ -603,10 +604,9 @@ def test_access_as_real_reread_and_update(short_root, cli_env):
         client = ControlClient(short_root / "run/control.sock", person())
         try:
             async with asyncio.timeout(12):
-                while not client.path.exists():
+                while (status := await _answer(client, {"cmd": "status"})) is None:
                     assert process.returncode is None, output.read_text()
                     await asyncio.sleep(0.02)
-            status = await client.request({"cmd": "status"})
             reread = await client.request({"cmd": "reread"})
             assert reread["ok"], reread
             jil.write_text(local_text + "description: synthetic update\n")

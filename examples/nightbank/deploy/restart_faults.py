@@ -355,8 +355,8 @@ class FaultCase:
             return
         try:
             self.pids[pid] = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
-        except FileNotFoundError:
-            pass
+        except (FileNotFoundError, ProcessLookupError):
+            pass  # ENOENT or ESRCH: the process is gone
         else:
             path = self.root / "owned" / f"{pid}.json"
             if not path.exists():
@@ -379,10 +379,14 @@ class FaultCase:
         def stopped() -> int | None:
             for name in Path(f"/proc/{engine.pid}/task/{engine.pid}/children").read_text().split():
                 pid = int(name)
-                if b"runner_wrapper.py" in Path(f"/proc/{pid}/cmdline").read_bytes():
+                try:
+                    if b"runner_wrapper.py" not in Path(f"/proc/{pid}/cmdline").read_bytes():
+                        continue
                     raw = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-                    if raw[0] == "T":
-                        return pid
+                except (FileNotFoundError, ProcessLookupError):
+                    continue  # ENOENT or ESRCH: the child is gone, so it is not the wrapper
+                if raw[0] == "T":
+                    return pid
             return None
 
         pid = until(stopped)

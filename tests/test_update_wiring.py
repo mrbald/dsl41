@@ -1622,6 +1622,7 @@ def test_an_exact_update_retry_after_a_failed_applied_write_has_only_its_admissi
     by the teardown without an application (DL-491), as each is.
     """
     import inspect
+    import math
     import sqlite3
 
     from dsl41.runner_control import ControlServer
@@ -1686,7 +1687,10 @@ def test_an_exact_update_retry_after_a_failed_applied_write_has_only_its_admissi
         engine.launch_settings = dict(prepare_estate(estate.dir).metadata["launch"])
         assert engine.journal is not None
         server = ControlServer(engine, run_root / "control.sock")
-        server.DECISION_TIMEOUT_S = 0.1  # type: ignore[misc]
+        # the admission waits for its decision however slow the loop is; the test's own
+        # timeout bounds that wait, so a slow loop cannot turn the admission into
+        # `decision_timeout`
+        server.DECISION_TIMEOUT_S = math.inf  # type: ignore[misc]
         await server.start()
         loop = asyncio.create_task(engine.run_until_quiescent(datetime.max))
         writer: asyncio.StreamWriter | None = None
@@ -1708,6 +1712,9 @@ def test_an_exact_update_retry_after_a_failed_applied_write_has_only_its_admissi
                     await asked.drain()
                     with pytest.raises(sqlite3.OperationalError):
                         await loop
+            # only the requests sent after the failure meet the short wait, so the one that
+            # joins the admission's unfinished preparation ends at once
+            server.DECISION_TIMEOUT_S = 0.1  # type: ignore[misc]
             events = [r.payload["event"] for r in failed if r.kind == "config"]
             separate = stops and fault == "full"  # the row's own write failed first
             assert events == ([] if separate else ["applied"] if stops else ["intent", "applied"])
@@ -1745,10 +1752,11 @@ def test_an_exact_update_retry_after_a_failed_applied_write_has_only_its_admissi
             # the CONFIG mark of a `config applied` that was never recorded is not traced (DL-536)
             assert [e for e in engine.oracle.trace() if e.transition == "CONFIG"] == []
             if not stops:
-                # the admission, the retry joined to its preparation and the read each tried
-                # to answer, and wrote nothing
-                await _until(lambda: len(tried) == 3)
-                assert sum(t.get("code") == "decision_timeout" for t in tried) == 2
+                # the retry joined to the admission's preparation and the read each tried to
+                # answer, and wrote nothing; the admission still waits, and the teardown hangs
+                # it up
+                await _until(lambda: len(tried) == 2)
+                assert [t.get("code") for t in tried].count("decision_timeout") == 1
                 await server.close()
                 async with asyncio.timeout(TIMEOUT_S):
                     assert [await late.read() for late, _ in unanswered] == [b""] * 3
