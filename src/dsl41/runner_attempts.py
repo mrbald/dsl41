@@ -117,6 +117,7 @@ def exit_record_from_status(
     | signaled, no stop in progress | None | natural{signal} |
     | signaled while this attempt's stop is in progress | stop | stopped{cause} |
     | terminated, cause "parent lost" | lifeline | stopped{lifeline} |
+    | terminated, `observed` present and null | launched false | as its cause says |
     | spawn_failed | wrapper, launched false | spawn_failed |
     | terminated, cause "spawn record write failed ..." | wrapper, launched true | spawn_failed |
 
@@ -125,7 +126,9 @@ def exit_record_from_status(
     that exited before the TERM was recorded before the stop. Any other record is natural and
     keeps the
     wrapper's outcome, so `oracle_input_for` maps it as `outcome_from_status` does. `spawn` is
-    the attempt's `spawn.json`, which gives the start time; `status.json` has none.
+    the attempt's `spawn.json`, which gives the start time; `status.json` has none. A
+    `terminated` record with a null `observed` is the stop of a wrapper that started no
+    command: the stop arrived while it opened the job's files (DL-575).
     """
     outcome = status.get("outcome")
     cause = status.get("cause")
@@ -139,6 +142,8 @@ def exit_record_from_status(
         terminated_by = "wrapper"
     elif outcome == "spawn_failed":
         terminated_by, launched = "wrapper", False
+    if outcome == "terminated" and "observed" in status and status["observed"] is None:
+        launched = False
     exit_code, sig, observed, error = (
         status.get(name) for name in ("exit_code", "signal", "observed", "error")
     )

@@ -14,41 +14,29 @@ import uuid
 from pathlib import Path
 
 import pytest
+import wrapper_harness
 
-from dsl41 import main_config, runner_adapters as adapters, runner_procid as procid, runner_wrapper
+from dsl41 import main_config, runner_adapters as adapters, runner_procid as procid
 from dsl41.ir import lower_source
 from dsl41.runner_clock import RealClock
 from dsl41.runtime_policy import ResourceLimit, resolve_job_shell
 
 
 def run_wrapper(tmp_path: Path, spec: dict) -> dict:
-    read_fd, write_fd = os.pipe()
     spec = {
-        "version": 1,
+        "version": procid.SPEC_VERSION,
         "run_id": str(uuid.uuid4()),
         "job": "p",
         "run_number": 1,
         "command": "true",
         "run_dir": str(tmp_path),
-        "lifeline_fd": read_fd,
         "stdout_path": str(tmp_path / "out"),
         "stderr_path": str(tmp_path / "err"),
         **spec,
     }
-    try:
-        result = subprocess.run(
-            [sys.executable, runner_wrapper.__file__],
-            input=json.dumps(spec),
-            capture_output=True,
-            text=True,
-            pass_fds=(read_fd,),
-            timeout=15,
-        )
-    finally:
-        os.close(read_fd)
-        os.close(write_fd)
+    result = wrapper_harness.run_wrapper(spec, timeout=15)
     assert result.returncode == 0, result.stderr
-    assert "Traceback" not in result.stderr
+    assert b"Traceback" not in result.stderr
     return json.loads((Path(spec["run_dir"]) / "status.json").read_text())
 
 

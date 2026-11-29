@@ -14,8 +14,10 @@ does not trigger it.
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -32,6 +34,7 @@ from test_runner_lifecycle import (
     spawn_wrapper,
     wait_for,
 )
+from wrapper_harness import line, run_wrapper, send, start_wrapper
 
 from dsl41 import runner_procid, runner_wrapper
 from dsl41.runner_attempts import SPAWN_RECORD_FAILED
@@ -47,25 +50,107 @@ DRIVER = Path(__file__).parent / "wrapper_branch_driver.py"
 def test_wrapper_spec_refusal_accepts_a_spec_without_grace_seconds() -> None:
     """`grace_seconds` is optional (the wrapper defaults it); only a present
     one is checked. The twins below refuse each mistyped form."""
-    assert runner_wrapper._spec_refusal({"version": 1, "lifeline_fd": 3}) is None
-    assert (
-        runner_wrapper._spec_refusal({"version": 1, "lifeline_fd": 3, "grace_seconds": 0}) is None
-    )
-    assert runner_wrapper._spec_refusal({"version": 1, "grace_seconds": 2.5}) is None
+    v = runner_procid.SPEC_VERSION
+    assert runner_wrapper._spec_refusal({"version": v}) is None
+    assert runner_wrapper._spec_refusal({"version": v, "grace_seconds": 0}) is None
+    assert runner_wrapper._spec_refusal({"version": v, "grace_seconds": 2.5}) is None
     for bad in (True, "1", None, -1, float("nan"), float("inf"), 10**400):
-        refusal = runner_wrapper._spec_refusal({"version": 1, "grace_seconds": bad})
+        refusal = runner_wrapper._spec_refusal({"version": v, "grace_seconds": bad})
         assert refusal is not None and "grace_seconds" in refusal
     assert "unsupported spec version" in (runner_wrapper._spec_refusal({"version": True}) or "")
-    assert "lifeline_fd" in (runner_wrapper._spec_refusal({"version": 1, "lifeline_fd": "3"}) or "")
+    # DL-575: stdin is the lifeline, so a `lifeline_fd` is an unknown field
+    assert "lifeline_fd" in (runner_wrapper._spec_refusal({"version": v, "lifeline_fd": 3}) or "")
 
 
 def test_wrapper_spec_refusal_checks_a_present_env() -> None:
     """`env` is optional, the invocation the attempt's `dispatch` record holds; a present one
     is an object of strings, or the spec is refused before anything spawns."""
-    assert runner_wrapper._spec_refusal({"version": 1, "env": {"DSL41_JOB": "j"}}) is None
+    v = runner_procid.SPEC_VERSION
+    assert runner_wrapper._spec_refusal({"version": v, "env": {"DSL41_JOB": "j"}}) is None
     for bad in (["DSL41_JOB"], {"DSL41_RUN_NUMBER": 1}, {1: "j"}, "DSL41_JOB=j"):
-        refusal = runner_wrapper._spec_refusal({"version": 1, "env": bad})
+        refusal = runner_wrapper._spec_refusal({"version": v, "env": bad})
         assert refusal is not None and "env" in refusal
+
+
+# ----------------------------------------------------- the lines after the spec
+
+
+@pytest.mark.parametrize(
+    ("raw", "parsed"),
+    [
+        (b'{"signal": [10]}', ("signal", (10,))),
+        (b'{"signal": [10, 12, 10]}', ("signal", (10, 12, 10))),
+        (b'{"kill": [2, 9]}', ("kill", (2, 9))),
+        (b'{"kill": [9]}', ("kill", (9,))),
+        (b"", None),
+        (b"not json", None),
+        (b"\xff\xfe", None),
+        (b"[]", None),
+        (b'{"signal": [10], "kill": [9]}', None),
+        (b'{"stop": [9]}', None),
+        (b'{"signal": []}', None),
+        (b'{"signal": 10}', None),
+        (b'{"signal": [0]}', None),
+        (b'{"signal": [-9]}', None),
+        (b'{"signal": [true]}', None),
+        (b'{"signal": [10.0]}', None),
+        (b'{"signal": [100000]}', None),
+        (b'{"kill": [2]}', None),
+        (b'{"kill": [9, 2]}', None),
+        pytest.param(b"[" * 100_000, None, id="nested-too-deep"),
+    ],
+)
+def test_wrapper_input_line_is_a_signal_or_a_kill_line_or_ignored(
+    capfd: pytest.CaptureFixture[str], raw: bytes, parsed: object
+) -> None:
+    """DL-575: a line is an object with exactly one key, `signal` with positive signal numbers
+    of this host, or `kill` with a list that ends with KILL. Any other line is ignored with one
+    line on stderr."""
+    assert runner_wrapper._parse_input(raw) == parsed
+    err = capfd.readouterr().err
+    assert err.count("input line ignored") == (parsed is None)
+
+
+def test_wrapper_spec_read_keeps_what_follows_the_spec_line() -> None:
+    """DL-575: the spec is read without a buffer, so the bytes after its newline begin the next
+    line; an EOF ends the spec line too."""
+    r, w = os.pipe()
+    try:
+        os.write(w, b'{"version": 2}\n{"sig')
+        assert runner_wrapper._read_spec(r) == (b'{"version": 2}', b'{"sig', False)
+        os.write(w, b"{}")
+        os.close(w)
+        w = -1
+        assert runner_wrapper._read_spec(r) == (b"{}", b"", True)
+    finally:
+        os.close(r)
+        if w >= 0:
+            os.close(w)
+
+
+def test_wrapper_channel_joins_a_line_that_arrives_in_pieces(
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    """DL-575: lines are kept across reads; the EOF ends the last line, and a line cut off by
+    the EOF is ignored like any other that is not an input."""
+    r, w = os.pipe()
+    os.set_blocking(r, False)
+    channel = runner_wrapper._Channel(r, b'{"sig', False)
+    try:
+        assert channel.read() == [] and not channel.eof
+        os.write(w, b'nal": [10]}\n{"kill": [2, ')
+        assert channel.read() == [("signal", (10,))]
+        os.write(w, b'9]}\n{"signal"')
+        assert channel.read() == [("kill", (2, 9))]
+        os.close(w)
+        w = -1
+        assert channel.read() == [] and channel.eof
+        assert channel.read() == []
+        assert capfd.readouterr().err.count("input line ignored") == 1
+    finally:
+        os.close(r)
+        if w >= 0:
+            os.close(w)
 
 
 # --------------------------------------------------------------- _drain
@@ -255,7 +340,7 @@ def test_wrapper_observe_exit_falls_back_to_waitpid_without_waitid(
         running.wait()
 
 
-# ---------------------------------------------------- _await_exit_after_kill
+# ------------------------------------------------------------ _stop_sequence
 
 
 @pytest.fixture
@@ -280,58 +365,173 @@ def chld_pipe():
         os.close(w)
 
 
-def _command_that(ignores_term: bool) -> subprocess.Popen[bytes]:
-    trap = "trap '' TERM; " if ignores_term else ""
-    child = subprocess.Popen(
-        ["/bin/sh", "-c", f"{trap}echo ready; while :; do sleep 1; done"],
-        process_group=0,
-        stdout=subprocess.PIPE,
-    )
+def _command(script: str) -> subprocess.Popen[bytes]:
+    """A command in its own group, as the wrapper starts it, once it has printed `ready`: its
+    traps are in place."""
+    child = subprocess.Popen(["/bin/sh", "-c", script], process_group=0, stdout=subprocess.PIPE)
     assert child.stdout is not None
-    assert child.stdout.readline() == b"ready\n"  # the trap is in place
+    assert child.stdout.readline() == b"ready\n"
     return child
 
 
-def test_wrapper_graceful_command_dies_on_sigterm_without_escalation(chld_pipe: int) -> None:
-    child = _command_that(ignores_term=False)
-    observed = runner_wrapper._await_exit_after_kill(child, chld_pipe, 30.0)
+def _finish(child: subprocess.Popen[bytes]) -> None:
+    """End what is left of the command's group, then reap the leader: until then the group id
+    is still the command's."""
+    with contextlib.suppress(OSError):
+        os.killpg(child.pid, signal.SIGKILL)
     runner_wrapper._reap(child)
-    assert observed == {"outcome": "signaled", "signal": signal.SIGTERM}
     assert child.stdout is not None
     child.stdout.close()
 
 
-def test_wrapper_term_ignoring_command_is_killed_when_the_grace_runs_out(
+def _closed_channel() -> Any:
+    """A channel at its EOF: the stop sequence waits on the self-pipe alone."""
+    return runner_wrapper._Channel(-1, b"", True)
+
+
+class _Clock:
+    """The stop sequence's clock, moved by the test (DL-575). A wait that watches the self-pipe
+    waits for real, up to `patience` seconds, for the command's SIGCHLD; a wait that finds
+    nothing moves the clock by its whole timeout, and one that watches no SIGCHLD does so at
+    once. A five-second rung passes at once, and an exit the test expects is seen before the
+    next signal. The record's times are the clock's, as `t+<seconds>`."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, chld_pipe: int, patience: float) -> None:
+        self.now, self.chld_pipe, self.patience = 0.0, chld_pipe, patience
+        self.sent: list[tuple[float, int]] = []
+        real_killpg = runner_wrapper.killpg_quiet
+
+        def killpg(pgid: int, sig: int) -> None:
+            self.sent.append((self.now, sig))
+            real_killpg(pgid, sig)
+
+        monkeypatch.setattr(runner_wrapper, "killpg_quiet", killpg)
+        monkeypatch.setattr(runner_wrapper, "time", SimpleNamespace(monotonic=lambda: self.now))
+        monkeypatch.setattr(runner_wrapper, "select", SimpleNamespace(select=self.select))
+        monkeypatch.setattr(runner_wrapper, "utc_now_iso", lambda: f"t+{round(self.now, 6):g}")
+
+    def select(self, rlist: list[int], wlist: list[int], xlist: list[int], timeout: Any) -> Any:
+        if self.chld_pipe not in rlist:
+            real = 0.0
+        else:
+            real = self.patience if timeout is None else min(timeout, self.patience)
+        ready = select.select(rlist, wlist, xlist, real)
+        if not any(ready) and timeout is not None:
+            self.now += timeout
+        return ready
+
+    def offsets(self) -> list[tuple[float, int]]:
+        return [(round(at, 6), sig) for at, sig in self.sent]
+
+
+def test_wrapper_stop_sequence_ends_at_the_signal_the_group_dies_on(
     chld_pipe: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A command that ignores SIGTERM outlives the grace and is SIGKILLed.
-    The first look after the kill is made to miss (the exit is not yet
-    visible), so the wait loop's retry runs too."""
-    child = _command_that(ignores_term=True)
+    """DL-575: TERM ends a command that has no trap. Its group is then empty, so the sequence
+    ends there with no KILL, and the record's time is that of the exit."""
+    clock = _Clock(monkeypatch, chld_pipe, patience=30.0)
+    child = _command("echo ready; while :; do sleep 1; done")
+    try:
+        observed, ended_at = runner_wrapper._stop_sequence(
+            child, chld_pipe, _closed_channel(), runner_wrapper._eof_plan(30.0)
+        )
+    finally:
+        _finish(child)
+    assert observed == {"outcome": "signaled", "signal": signal.SIGTERM}
+    assert clock.offsets() == [(0.0, signal.SIGTERM)] and ended_at == "t+0"
+
+
+def test_wrapper_kill_line_signals_the_group_five_seconds_apart(
+    chld_pipe: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DL-575, DL-462: a command that ignores INT outlives the first signal of a `[2, 9]` kill
+    line. KILL follows five seconds later and ends it."""
+    clock = _Clock(monkeypatch, chld_pipe, patience=0.01)
+    stop = runner_wrapper._stop_of([("kill", (2, 9))], _closed_channel(), None)
+    assert stop is not None
+    cause, plan = stop
+    assert cause == "kill requested" and plan is not None
+    child = _command("trap '' INT; echo ready; while :; do sleep 1; done")
+    try:
+        observed, ended_at = runner_wrapper._stop_sequence(
+            child, chld_pipe, _closed_channel(), plan
+        )
+    finally:
+        _finish(child)
+    assert clock.offsets() == [(0.0, signal.SIGINT), (5.0, signal.SIGKILL)]
+    assert observed == {"outcome": "signaled", "signal": signal.SIGKILL} and ended_at == "t+5"
+
+
+def test_wrapper_stop_sequence_keeps_on_while_the_group_has_a_live_member(
+    chld_pipe: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DL-575: the shell dies on the EOF's TERM at once, its child ignores TERM. The sequence
+    goes on while the group has that live member, sends KILL at the grace's end and then ends:
+    the record keeps the shell's end and the time of its exit."""
+    clock = _Clock(monkeypatch, chld_pipe, patience=30.0)
+    child = _command("/bin/sh -c \"trap '' TERM; echo ready; exec sleep 600\" & wait")
+    try:
+        observed, ended_at = runner_wrapper._stop_sequence(
+            child, chld_pipe, _closed_channel(), runner_wrapper._eof_plan(3.0)
+        )
+        wait_for(lambda: not runner_procid.group_may_have_live_member(child.pid))
+    finally:
+        _finish(child)
+    assert observed == {"outcome": "signaled", "signal": signal.SIGTERM} and ended_at == "t+0"
+    assert clock.offsets() == [(0.0, signal.SIGTERM), (3.0, signal.SIGKILL)]
+
+
+def test_wrapper_stop_sequence_ends_as_soon_as_the_group_is_empty(
+    chld_pipe: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DL-575, on the real clock: the shell and its child both die on the EOF's TERM, so the
+    sequence ends when the group is empty, long before a 30-second grace, with no KILL."""
     sent: list[int] = []
     real_killpg = runner_wrapper.killpg_quiet
-    real_observe = runner_wrapper._observe_exit
-    misses = []
 
     def killpg(pgid: int, sig: int) -> None:
         sent.append(sig)
         real_killpg(pgid, sig)
 
-    def observe(c: Any) -> Any:
-        if signal.SIGKILL in sent and not misses:
-            misses.append(1)
-            return None
-        return real_observe(c)
-
     monkeypatch.setattr(runner_wrapper, "killpg_quiet", killpg)
-    monkeypatch.setattr(runner_wrapper, "_observe_exit", observe)
-    observed = runner_wrapper._await_exit_after_kill(child, chld_pipe, 0.2)
-    runner_wrapper._reap(child)
-    assert sent == [signal.SIGTERM, signal.SIGKILL]
-    assert misses == [1]
+    child = _command("/bin/sh -c 'echo ready; exec sleep 600' & wait")
+    start = time.monotonic()
+    try:
+        observed, _ = runner_wrapper._stop_sequence(
+            child, chld_pipe, _closed_channel(), runner_wrapper._eof_plan(30.0)
+        )
+        assert time.monotonic() - start < 10
+        assert not runner_procid.group_may_have_live_member(child.pid)
+    finally:
+        _finish(child)
+    assert observed == {"outcome": "signaled", "signal": signal.SIGTERM}
+    assert sent == [signal.SIGTERM]
+
+
+def test_wrapper_stop_sequence_ignores_the_lines_that_follow_it(
+    chld_pipe: int, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """DL-575: an attempt has one stop sequence. During it a `signal` line is ignored with one
+    line on stderr, and a later `kill` line or the EOF changes nothing: the command, which
+    TERM would end, still gets the first line's INT and then its KILL."""
+    clock = _Clock(monkeypatch, chld_pipe, patience=0.01)
+    r, w = os.pipe()
+    os.set_blocking(r, False)
+    os.write(w, b'{"signal": [15]}\n{"kill": [15, 9]}\n')
+    os.close(w)
+    channel = runner_wrapper._Channel(r, b"", False)
+    child = _command("trap '' INT; echo ready; while :; do sleep 1; done")
+    try:
+        observed, _ = runner_wrapper._stop_sequence(
+            child, chld_pipe, channel, ((0.0, signal.SIGINT), (5.0, signal.SIGKILL))
+        )
+    finally:
+        _finish(child)
+        os.close(r)
+    assert channel.eof
+    assert clock.offsets() == [(0.0, signal.SIGINT), (5.0, signal.SIGKILL)]
     assert observed == {"outcome": "signaled", "signal": signal.SIGKILL}
-    assert child.stdout is not None
-    child.stdout.close()
+    assert capfd.readouterr().err.count("signal line ignored: a stop sequence runs") == 1
 
 
 # ------------------------------------------------------------ main(), by file
@@ -342,30 +542,7 @@ def test_wrapper_already_session_leader_still_runs_and_records(tmp_path: Path) -
     skips its own `setsid` and everything else is unchanged."""
     run_dir = tmp_path / "j1.1"
     run_dir.mkdir()
-    lifeline_r, lifeline_w = os.pipe()
-    spec = {
-        "version": 1,
-        "run_id": "00000000-0000-4000-8000-000000000001",
-        "job": "j1",
-        "run_number": 1,
-        "command": "exit 6",
-        "run_dir": str(run_dir),
-        "lifeline_fd": lifeline_r,
-        "stdout_path": str(run_dir / "out.log"),
-        "stderr_path": str(run_dir / "err.log"),
-        "stdin_path": None,
-        "grace_seconds": 2.0,
-    }
-    proc = subprocess.Popen(
-        [sys.executable, str(Path(runner_wrapper.__file__))],
-        stdin=subprocess.PIPE,
-        pass_fds=(lifeline_r,),
-        start_new_session=True,
-    )
-    os.close(lifeline_r)
-    assert proc.stdin is not None
-    proc.stdin.write(json.dumps(spec).encode())
-    proc.stdin.close()
+    proc, lifeline_w = start_wrapper(_spec(run_dir, "exit 6"), start_new_session=True)
     assert proc.wait(timeout=30) == 0
     os.close(lifeline_w)
     spawn = read_json(run_dir / "spawn.json")
@@ -379,19 +556,9 @@ def test_wrapper_records_a_spawn_it_could_not_open(tmp_path: Path) -> None:
     """O, wrapper-protocol §3: an unopenable log leaves spawn_failed and exits 0."""
     run_dir = tmp_path / "j1.1"
     run_dir.mkdir()
-    lifeline_r, lifeline_w = os.pipe()
-    spec = json.loads(_spec(run_dir, "true", lifeline_r))
+    spec = _spec(run_dir, "true")
     spec["stdout_path"] = str(run_dir)
-    out = subprocess.run(
-        [sys.executable, str(Path(runner_wrapper.__file__))],
-        input=json.dumps(spec).encode(),
-        capture_output=True,
-        pass_fds=(lifeline_r,),
-        check=False,
-        timeout=30,
-    )
-    os.close(lifeline_r)
-    os.close(lifeline_w)
+    out = run_wrapper(spec)
     assert out.returncode == 0, out.stderr
     status = read_json(run_dir / "status.json")
     assert status["outcome"] == "spawn_failed"
@@ -399,38 +566,30 @@ def test_wrapper_records_a_spawn_it_could_not_open(tmp_path: Path) -> None:
     assert not (run_dir / "spawn.json").exists()
 
 
-def _spec(run_dir: Path, command: str, lifeline_fd: int) -> bytes:
-    return json.dumps(
-        {
-            "version": 1,
-            "run_id": "00000000-0000-4000-8000-000000000001",
-            "job": "j1",
-            "run_number": 1,
-            "command": command,
-            "run_dir": str(run_dir),
-            "lifeline_fd": lifeline_fd,
-            "stdout_path": str(run_dir / "out.log"),
-            "stderr_path": str(run_dir / "err.log"),
-            "stdin_path": None,
-            "grace_seconds": 2.0,
-        }
-    ).encode()
+def _spec(run_dir: Path, command: str) -> dict[str, Any]:
+    return {
+        "version": runner_procid.SPEC_VERSION,
+        "run_id": "00000000-0000-4000-8000-000000000001",
+        "job": "j1",
+        "run_number": 1,
+        "command": command,
+        "run_dir": str(run_dir),
+        "stdout_path": str(run_dir / "out.log"),
+        "stderr_path": str(run_dir / "err.log"),
+        "stdin_path": None,
+        "grace_seconds": 2.0,
+    }
 
 
 def _drive(
-    mode: str, events: Path, spec: bytes, lifeline_r: int, *, pause: str | None = None
-) -> subprocess.Popen[bytes]:
-    env = None if pause is None else {**os.environ, runner_wrapper.PAUSE_ENV: pause}
-    proc = subprocess.Popen(
-        [sys.executable, str(DRIVER), mode, str(events)],
-        stdin=subprocess.PIPE,
-        pass_fds=(lifeline_r,),
-        env=env,
-    )
-    assert proc.stdin is not None
-    proc.stdin.write(spec)
-    proc.stdin.close()
-    return proc
+    mode: str, events: Path, spec: dict[str, Any] | bytes, *, pause: str | None = None
+) -> tuple[subprocess.Popen[bytes], int]:
+    """The wrapper under the driver's `mode`, with `spec` as its first line; returns it and
+    its lifeline's write end."""
+    env = {k: v for k, v in os.environ.items() if k != runner_wrapper.PAUSE_ENV}
+    if pause is not None:
+        env[runner_wrapper.PAUSE_ENV] = pause
+    return start_wrapper(spec, argv=[sys.executable, str(DRIVER), mode, str(events)], env=env)
 
 
 def _event_count(events: Path) -> int:
@@ -538,8 +697,7 @@ class _SpawnRecordFailure:
             env["PATH"] = _break_ps(tmp_path, ps_kind)
         if pause:
             env[runner_wrapper.PAUSE_ENV] = "post_spawn_pre_record"
-        lifeline_r, self.lifeline_w = os.pipe()
-        spec = json.loads(_spec(self.run_dir, command, lifeline_r))
+        spec = _spec(self.run_dir, command)
         spec["shell"] = "/bin/sh"
         if stderr_closed:
             reader, stderr = os.pipe()
@@ -549,19 +707,9 @@ class _SpawnRecordFailure:
         argv = [sys.executable, str(Path(runner_wrapper.__file__))]
         if driver_mode is not None:  # the same wrapper, with one seam made certain
             argv = [sys.executable, str(DRIVER), driver_mode, str(tmp_path / "events")]
-        self.proc = subprocess.Popen(
-            argv,
-            stdin=subprocess.PIPE,
-            stderr=stderr,
-            pass_fds=(lifeline_r,),
-            env=env,
-        )
-        os.close(lifeline_r)
+        self.proc, self.lifeline_w = start_wrapper(spec, argv=argv, stderr=stderr, env=env)
         if stderr_closed:
             os.close(stderr)
-        assert self.proc.stdin is not None
-        self.proc.stdin.write(json.dumps(spec).encode())
-        self.proc.stdin.close()
 
     def command_pid(self, timeout_s: float = 10.0) -> int:
         return int(
@@ -723,13 +871,13 @@ def test_wrapper_records_the_exit_of_a_command_that_ended_before_a_spawn_record_
         pytest.param(
             "group_kill_fails_leader_alive",
             'read x < "{fifo}"',
-            {"outcome": "signaled", "signal": signal.SIGKILL},
+            {"outcome": "signaled", "signal": signal.SIGTERM},
             id="leader-alive",
         ),
         pytest.param(
             "group_kill_fails_leader_signal_fails",
             'read x < "{fifo}"',
-            {"outcome": "signaled", "signal": signal.SIGKILL},
+            {"outcome": "signaled", "signal": signal.SIGTERM},
             id="leader-alive-signal-fails",
         ),
     ],
@@ -740,9 +888,10 @@ def test_wrapper_ends_the_leader_alone_when_the_group_kill_raises(
     """DL-502, on both hosts through a stand-in for the group kill: where it raises (macOS
     answers EPERM for a group that holds only the exited leader, and its proof of absence
     needs a `ps` that cannot run), the wrapper takes the exit of a leader that has gone, or
-    ends a live one with SIGKILL alone and ignores a failure of that signal, then records
-    `terminated` with the spawn-record cause and exits 3. The record cannot be written
-    because a directory stands in the place of `spawn.json`."""
+    sends the stop sequence's signals to a live one alone and ignores a failure of that
+    signal: its TERM ends the shell (DL-575). It then records `terminated` with the
+    spawn-record cause and exits 3. The record cannot be written because a directory stands
+    in the place of `spawn.json`."""
     run = _SpawnRecordFailure(
         tmp_path,
         command.format(fifo=tmp_path / "block.fifo"),
@@ -817,18 +966,19 @@ def test_wrapper_ends_its_command_when_the_diagnostic_cannot_be_written(
     "mode", ["eperm_term_zombie", "eperm_term_empty", "eperm_kill_zombie", "eperm_kill_empty"]
 )
 def test_wrapper_records_the_real_exit_after_darwin_killpg_eperm(tmp_path: Path, mode: str) -> None:
-    """DL-229: absence after EPERM does not replace the child's observed exit status."""
+    """DL-229: absence after EPERM does not replace the child's observed exit status. The
+    events are the denied group kill and the `ps` reading that proves the group empty; after a
+    TERM that the leader's exit follows, the stop sequence's look at the group reads `ps` once
+    more (DL-575)."""
     run_dir = tmp_path / "j1.1"
     run_dir.mkdir()
     events = tmp_path / "events"
     go = Path(str(events) + ".go")
     ready = tmp_path / "ready"
-    lifeline_r, lifeline_w = os.pipe()
     command = f"trap '' TERM; touch '{ready}'; while [ ! -f '{go}' ]; do sleep 0.01; done; exit 7"
-    spec = json.loads(_spec(run_dir, command, lifeline_r))
+    spec = _spec(run_dir, command)
     spec["grace_seconds"] = 0.0
-    proc = _drive(mode, events, json.dumps(spec).encode(), lifeline_r)
-    os.close(lifeline_r)
+    proc, lifeline_w = _drive(mode, events, spec)
     try:
         wait_for(lambda: (run_dir / "spawn.json").exists())
         wait_for(ready.exists)
@@ -839,7 +989,7 @@ def test_wrapper_records_the_real_exit_after_darwin_killpg_eperm(tmp_path: Path,
         assert status["outcome"] == "terminated"
         assert status["cause"] == "parent lost"
         assert status["observed"] == {"outcome": "exited", "exit_code": 7}
-        assert _event_count(events) == 2
+        assert _event_count(events) == (3 if mode.startswith("eperm_term") else 2)
     finally:
         if lifeline_w >= 0:
             os.close(lifeline_w)
@@ -869,10 +1019,8 @@ def test_wrapper_survives_a_failing_sigchld_wakeup_write(tmp_path: Path) -> None
     run_dir.mkdir()
     events = tmp_path / "events"
     go = tmp_path / "go"
-    lifeline_r, lifeline_w = os.pipe()
     command = f"while [ ! -e {go} ]; do sleep 0.05; done; exit 4"
-    proc = _drive("full_self_pipe", events, _spec(run_dir, command, lifeline_r), lifeline_r)
-    os.close(lifeline_r)
+    proc, lifeline_w = _drive("full_self_pipe", events, _spec(run_dir, command))
     try:
         wait_for(lambda: (run_dir / "spawn.json").exists())
         before = _event_count(events)  # the wrapper's own probes may have raised SIGCHLD
@@ -903,10 +1051,8 @@ def test_wrapper_keeps_waiting_through_a_wakeup_that_is_neither_an_exit_nor_eof(
     run_dir.mkdir()
     events = tmp_path / "events"
     go = tmp_path / "go"
-    lifeline_r, lifeline_w = os.pipe()
     command = f"while [ ! -e {go} ]; do sleep 0.05; done; exit 4"
-    proc = _drive("count_observes", events, _spec(run_dir, command, lifeline_r), lifeline_r)
-    os.close(lifeline_r)
+    proc, lifeline_w = _drive("count_observes", events, _spec(run_dir, command))
     try:
         wait_for(lambda: (run_dir / "spawn.json").exists())
         before = _event_count(events)
@@ -935,10 +1081,8 @@ def test_wrapper_records_the_exit_of_a_command_that_was_stopped_and_continued(
     run_dir.mkdir()
     events = tmp_path / "events"
     go = tmp_path / "go"
-    lifeline_r, lifeline_w = os.pipe()
     command = f"while [ ! -e {go} ]; do sleep 0.05; done; kill -STOP $$; exit 5"
-    proc = _drive("count_observes", events, _spec(run_dir, command, lifeline_r), lifeline_r)
-    os.close(lifeline_r)
+    proc, lifeline_w = _drive("count_observes", events, _spec(run_dir, command))
     try:
         wait_for(lambda: (run_dir / "spawn.json").exists())
         pgid = read_json(run_dir / "spawn.json")["command_pgid"]
@@ -963,22 +1107,22 @@ def test_wrapper_takes_an_exit_the_first_look_missed_into_parent_lost(
 ) -> None:
     """The lifeline is already at EOF and the command has exited, but the
     first look called it still running: the wrapper records `parent lost`, and
-    the exit that the second look finds goes inside `observed` (DL-503)."""
+    the exit that the second look finds goes inside `observed` (DL-503). The
+    lifeline closes while the wrapper is held after its spawn record, so the
+    command has started (DL-575)."""
     run_dir = tmp_path / "j1.1"
     run_dir.mkdir()
     events = tmp_path / "events"
-    lifeline_r, lifeline_w = os.pipe()
-    os.close(lifeline_w)
-    proc = _drive(
-        "completion_beats_parent_loss", events, _spec(run_dir, "exit 4", lifeline_r), lifeline_r
+    proc, lifeline_w = _drive(
+        "completion_beats_parent_loss", events, _spec(run_dir, "exit 4"), pause="post_record"
     )
-    os.close(lifeline_r)
     try:
-        assert proc.wait(timeout=30) == 0
+        _at_pause(proc)
+        os.close(lifeline_w)
+        lifeline_w = -1
+        assert _continue_and_wait(proc) == 0
     finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
+        _release_held(proc, run_dir, lifeline_w)
     status = read_json(run_dir / "status.json")
     assert status["outcome"] == "terminated" and status["cause"] == "parent lost"
     assert status["observed"] == {"outcome": "exited", "exit_code": 4}
@@ -995,20 +1139,22 @@ def test_wrapper_reads_the_lifeline_when_only_the_self_pipe_woke_the_select(
 ) -> None:
     """The command's exit wakes the select through the self-pipe alone, and
     the lifeline is already at EOF: the wrapper reads the lifeline all the
-    same, so the exit it finds goes inside `parent lost` (DL-503). Without the lifeline read the record would be `exited`."""
+    same, so the exit it finds goes inside `parent lost` (DL-503). Without the lifeline read the
+    record would be `exited`. The lifeline closes while the wrapper is held after its spawn
+    record, so the command has started (DL-575)."""
     run_dir = tmp_path / "j1.1"
     run_dir.mkdir()
     events = tmp_path / "events"
-    lifeline_r, lifeline_w = os.pipe()
-    os.close(lifeline_w)
-    proc = _drive("self_pipe_wakeup_only", events, _spec(run_dir, "exit 4", lifeline_r), lifeline_r)
-    os.close(lifeline_r)
+    proc, lifeline_w = _drive(
+        "self_pipe_wakeup_only", events, _spec(run_dir, "exit 4"), pause="post_record"
+    )
     try:
-        assert proc.wait(timeout=30) == 0
+        _at_pause(proc)
+        os.close(lifeline_w)
+        lifeline_w = -1
+        assert _continue_and_wait(proc) == 0
     finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
+        _release_held(proc, run_dir, lifeline_w)
     status = read_json(run_dir / "status.json")
     assert status["outcome"] == "terminated" and status["cause"] == "parent lost"
     assert status["observed"] == {"outcome": "exited", "exit_code": 4}
@@ -1149,15 +1295,9 @@ def test_wrapper_looks_again_before_the_ladder_when_the_lifeline_is_lost(
         f"while [ ! -e {go} ]; do sleep 0.05; done\n"
         "exit 3\n"
     )
-    lifeline_r, lifeline_w = os.pipe()
-    proc = _drive(
-        "count_group_kills",
-        events,
-        _spec(run_dir, command, lifeline_r),
-        lifeline_r,
-        pause="post_observe_pre_lifeline",
+    proc, lifeline_w = _drive(
+        "count_group_kills", events, _spec(run_dir, command), pause="post_observe_pre_lifeline"
     )
-    os.close(lifeline_r)
     child = None
     try:
         wait_for(lambda: (run_dir / "spawn.json").exists() and ready.exists())
@@ -1197,11 +1337,7 @@ def test_wrapper_wakes_for_an_exit_whose_python_handler_has_not_run(tmp_path: Pa
     run_dir = tmp_path / "j1.1"
     run_dir.mkdir()
     events = tmp_path / "events"
-    lifeline_r, lifeline_w = os.pipe()
-    proc = _drive(
-        "exit_lands_in_select", events, _spec(run_dir, "exec sleep 600", lifeline_r), lifeline_r
-    )
-    os.close(lifeline_r)
+    proc, lifeline_w = _drive("exit_lands_in_select", events, _spec(run_dir, "exec sleep 600"))
     try:
         wait_for(lambda: _event_count(events) > 0)  # in select, nothing to read
         os.killpg(read_json(run_dir / "spawn.json")["command_pgid"], signal.SIGTERM)
@@ -1218,3 +1354,422 @@ def test_wrapper_wakes_for_an_exit_whose_python_handler_has_not_run(tmp_path: Pa
     status = read_json(run_dir / "status.json")
     assert status == {**status, "outcome": "signaled", "signal": signal.SIGTERM}
     assert "cause" not in status
+
+
+# ------------------------------------------- the inputs after the spec, by file (DL-575)
+
+USR1 = int(signal.SIGUSR1)
+
+
+def _lines(path: Path) -> int:
+    return path.read_text().count("\n") if path.exists() else 0
+
+
+def _end(proc: subprocess.Popen[bytes], run_dir: Path, lifeline_w: int, go: Path) -> None:
+    """A test's teardown: release the command, close the lifeline, end what is left."""
+    go.write_text("")
+    _release_held(proc, run_dir, lifeline_w)
+    if proc.stderr is not None:
+        proc.stderr.close()
+
+
+def test_wrapper_signal_line_reaches_the_command_which_runs_on(tmp_path: Path) -> None:
+    """DL-575: a `signal` line sends its signals to the command's process. Its handler sees
+    the signal, the job runs on, nothing is recorded, and its own exit is recorded later as
+    it is."""
+    run_dir = tmp_path / "j1.1"
+    run_dir.mkdir()
+    got, ready, go = tmp_path / "got", tmp_path / "ready", tmp_path / "go"
+    command = (
+        f"trap 'echo usr1 >> {got}' USR1; touch {ready}; "
+        f"while [ ! -e {go} ]; do sleep 0.05; done; exit 0"
+    )
+    proc, lifeline_w = start_wrapper(_spec(run_dir, command))
+    try:
+        wait_for(lambda: (run_dir / "spawn.json").exists() and ready.exists())
+        send(lifeline_w, {"signal": [USR1, USR1]})
+        wait_for(lambda: _lines(got) >= 1)
+        assert not (run_dir / "status.json").exists() and proc.poll() is None
+        go.write_text("")
+        assert proc.wait(timeout=30) == 0
+    finally:
+        _end(proc, run_dir, lifeline_w, go)
+    status = read_json(run_dir / "status.json")
+    assert status["outcome"] == "exited" and status["exit_code"] == 0
+    assert "cause" not in status
+
+
+def test_wrapper_signal_line_reaches_the_leader_alone(tmp_path: Path) -> None:
+    """DL-575: the signals go to the command's process, not its group. The leader's trap runs;
+    its child, in the same group with a trap of its own, keeps ticking and never runs its trap.
+    A trap the shell owes runs before its next command, so two ticks after the leader's trap
+    show that the child had no signal pending."""
+    run_dir = tmp_path / "j1.1"
+    run_dir.mkdir()
+    leader_got, child_got = tmp_path / "leader_got", tmp_path / "child_got"
+    ticks, ready, go = tmp_path / "ticks", tmp_path / "ready", tmp_path / "go"
+    command = (
+        f'/bin/sh -c \'trap "touch {child_got}" USR1; '
+        f"while :; do echo x >> {ticks}; sleep 0.05; done' &\n"
+        f"trap 'touch {leader_got}' USR1\n"
+        f"touch {ready}\n"
+        f"while [ ! -e {go} ]; do sleep 0.05; done\n"
+        "kill $!\n"
+        "exit 0\n"
+    )
+    proc, lifeline_w = start_wrapper(_spec(run_dir, command))
+    try:
+        wait_for(lambda: ready.exists() and _lines(ticks) >= 1)
+        send(lifeline_w, {"signal": [USR1]})
+        wait_for(leader_got.exists)
+        seen = _lines(ticks)
+        wait_for(lambda: _lines(ticks) >= seen + 2)
+        assert not child_got.exists()
+        go.write_text("")
+        assert proc.wait(timeout=30) == 0
+    finally:
+        _end(proc, run_dir, lifeline_w, go)
+    assert read_json(run_dir / "status.json")["outcome"] == "exited"
+
+
+def test_wrapper_kill_line_ends_on_its_first_signal_when_the_command_dies_on_it(
+    tmp_path: Path,
+) -> None:
+    """DL-575: a `kill` line `[2, 9]` sends INT to the group; the command dies on it, the group
+    is empty, so no KILL is sent. The record is `terminated` with cause `kill requested`."""
+    run_dir = tmp_path / "j1.1"
+    run_dir.mkdir()
+    events = tmp_path / "events"
+    proc, lifeline_w = _drive("count_group_kills", events, _spec(run_dir, "exec sleep 600"))
+    try:
+        wait_for(lambda: (run_dir / "spawn.json").exists())
+        send(lifeline_w, {"kill": [2, 9]})
+        assert proc.wait(timeout=30) == 0
+    finally:
+        _end(proc, run_dir, lifeline_w, tmp_path / "go")
+    status = read_json(run_dir / "status.json")
+    assert (status["outcome"], status["cause"]) == ("terminated", "kill requested")
+    assert status["observed"] == {"outcome": "signaled", "signal": signal.SIGINT}
+    assert _event_count(events) == 1
+
+
+def test_wrapper_kill_line_sends_its_next_signal_five_seconds_later(tmp_path: Path) -> None:
+    """DL-575, DL-462, on the real clock (the one test that spends a rung): a command that
+    ignores INT outlives the first signal of `[2, 9]` and gets KILL five seconds later. A
+    `signal` line during the stop is ignored with one line on stderr; a later `kill` line and
+    the EOF change nothing. TERM, which the later line names first, would end the command."""
+    run_dir = tmp_path / "j1.1"
+    run_dir.mkdir()
+    events, got, ready = tmp_path / "events", tmp_path / "got", tmp_path / "ready"
+    command = f"trap '' INT; trap 'touch {got}' USR1; touch {ready}; while :; do sleep 0.05; done"
+    proc, lifeline_w = start_wrapper(
+        _spec(run_dir, command),
+        argv=[sys.executable, str(DRIVER), "count_group_kills", str(events)],
+        stderr=subprocess.PIPE,
+    )
+    try:
+        wait_for(lambda: (run_dir / "spawn.json").exists() and ready.exists())
+        start = time.monotonic()
+        send(lifeline_w, {"kill": [2, 9]})
+        wait_for(lambda: _event_count(events) >= 1)  # the INT went out
+        send(lifeline_w, {"signal": [USR1]})
+        send(lifeline_w, {"kill": [15, 9]})
+        os.close(lifeline_w)
+        lifeline_w = -1
+        assert proc.wait(timeout=30) == 0
+        elapsed = time.monotonic() - start
+        assert proc.stderr is not None
+        err = proc.stderr.read()
+    finally:
+        _end(proc, run_dir, lifeline_w, tmp_path / "go")
+    status = read_json(run_dir / "status.json")
+    assert (status["outcome"], status["cause"]) == ("terminated", "kill requested")
+    assert status["observed"] == {"outcome": "signaled", "signal": signal.SIGKILL}
+    assert _event_count(events) == 2 and elapsed >= runner_wrapper.KILL_RUNG_S
+    assert not got.exists()
+    assert err.count(b"signal line ignored: a stop sequence runs") == 1
+
+
+@pytest.mark.parametrize("child_ignores_term", [True, False], ids=["child-ignores", "child-dies"])
+def test_wrapper_eof_ends_the_group_of_a_shell_that_dies_at_once(
+    tmp_path: Path, child_ignores_term: bool
+) -> None:
+    """DL-575: on the EOF the shell dies of TERM at once. A child that ignores TERM keeps the
+    group alive until the KILL at the grace's end; a child that dies on TERM empties it, and
+    the wrapper ends long before a 30-second grace. The record keeps the shell's end."""
+    run_dir = tmp_path / "j1.1"
+    run_dir.mkdir()
+    child = tmp_path / "child"
+    trap = "trap '' TERM; " if child_ignores_term else ""
+    command = f'/bin/sh -c "{trap}echo \\$\\$ > {child}; exec sleep 600" & wait'
+    proc, lifeline_w = spawn_wrapper(
+        run_dir, command, grace_seconds=0.5 if child_ignores_term else 30.0
+    )
+    child_pid = None
+    try:
+        wait_for(lambda: (run_dir / "spawn.json").exists() and _lines(child) >= 1)
+        child_pid = int(child.read_text())
+        os.close(lifeline_w)
+        lifeline_w = -1
+        assert proc.wait(timeout=10) == 0
+        wait_for(lambda: not _alive(child_pid) or _ps_stat(child_pid).startswith("Z"))
+    finally:
+        _end(proc, run_dir, lifeline_w, tmp_path / "go")
+        if child_pid is not None:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(child_pid, signal.SIGKILL)
+    status = read_json(run_dir / "status.json")
+    assert (status["outcome"], status["cause"]) == ("terminated", "parent lost")
+    assert status["observed"] == {"outcome": "signaled", "signal": signal.SIGTERM}
+
+
+def test_wrapper_kill_line_then_eof_is_one_stop(tmp_path: Path) -> None:
+    """DL-575: the `kill` line starts the stop and the EOF right after it changes nothing: the
+    record names the line's cause, and the command died of the line's INT, not of the EOF's
+    TERM. A `signal` line in the same read after the `kill` line is ignored with its one line
+    on stderr."""
+    run_dir = tmp_path / "j1.1"
+    run_dir.mkdir()
+    proc, lifeline_w = start_wrapper(_spec(run_dir, "exec sleep 600"), stderr=subprocess.PIPE)
+    try:
+        wait_for(lambda: (run_dir / "spawn.json").exists())
+        send(lifeline_w, line({"kill": [2, 9]}) + line({"signal": [15]}))
+        os.close(lifeline_w)
+        lifeline_w = -1
+        assert proc.wait(timeout=30) == 0
+        assert proc.stderr is not None
+        err = proc.stderr.read()
+    finally:
+        _end(proc, run_dir, lifeline_w, tmp_path / "go")
+    status = read_json(run_dir / "status.json")
+    assert (status["outcome"], status["cause"]) == ("terminated", "kill requested")
+    assert status["observed"] == {"outcome": "signaled", "signal": signal.SIGINT}
+    assert err.count(b"signal line ignored: a stop sequence runs") == 1
+
+
+def test_wrapper_joins_a_line_written_in_two_pieces(tmp_path: Path) -> None:
+    """DL-575: the wrapper wakes for the first piece, which ends no line and sends nothing;
+    the second piece ends the line and its signal reaches the command."""
+    run_dir = tmp_path / "j1.1"
+    run_dir.mkdir()
+    events, got, ready, go = (tmp_path / name for name in ("events", "got", "ready", "go"))
+    command = (
+        f"trap 'touch {got}' USR1; touch {ready}; while [ ! -e {go} ]; do sleep 0.05; done; exit 0"
+    )
+    proc, lifeline_w = _drive("count_observes", events, _spec(run_dir, command))
+    try:
+        wait_for(lambda: (run_dir / "spawn.json").exists() and ready.exists())
+        before = _event_count(events)
+        send(lifeline_w, b'{"signal": [')
+        wait_for(lambda: _event_count(events) > before)  # woke, looked, read the piece
+        assert not got.exists()
+        send(lifeline_w, f"{USR1}]}}\n".encode())
+        wait_for(got.exists)
+        go.write_text("")
+        assert proc.wait(timeout=30) == 0
+    finally:
+        _end(proc, run_dir, lifeline_w, go)
+    assert read_json(run_dir / "status.json")["outcome"] == "exited"
+
+
+def test_wrapper_ignores_a_line_that_is_no_input(tmp_path: Path) -> None:
+    """DL-575: each line that is not a `signal` or a `kill` line is ignored with one line on
+    stderr, and the command runs on: a later `signal` line still reaches it."""
+    run_dir = tmp_path / "j1.1"
+    run_dir.mkdir()
+    got, ready, go = tmp_path / "got", tmp_path / "ready", tmp_path / "go"
+    command = (
+        f"trap 'touch {got}' USR1; touch {ready}; while [ ! -e {go} ]; do sleep 0.05; done; exit 0"
+    )
+    proc, lifeline_w = start_wrapper(_spec(run_dir, command), stderr=subprocess.PIPE)
+    try:
+        wait_for(lambda: (run_dir / "spawn.json").exists() and ready.exists())
+        for bad in (b"garbage", {"signal": [0]}, {"kill": [2]}, {"signal": [USR1], "kill": [9]}):
+            send(lifeline_w, line(bad) if isinstance(bad, bytes) else bad)
+        send(lifeline_w, {"signal": [USR1]})
+        wait_for(got.exists)
+        assert proc.poll() is None
+        go.write_text("")
+        assert proc.wait(timeout=30) == 0
+        assert proc.stderr is not None
+        err = proc.stderr.read()
+    finally:
+        _end(proc, run_dir, lifeline_w, go)
+    assert err.count(b"input line ignored") == 4
+    assert read_json(run_dir / "status.json")["outcome"] == "exited"
+
+
+def test_wrapper_takes_an_exit_already_there_when_the_kill_line_comes(tmp_path: Path) -> None:
+    """DL-544, DL-575: the command has exited while the wrapper is held after its spawn record,
+    and a `kill` line is then there. The exit is taken into the record and nothing is
+    signalled."""
+    run_dir = tmp_path / "j1.1"
+    run_dir.mkdir()
+    events = tmp_path / "events"
+    proc, lifeline_w = _drive(
+        "count_group_kills", events, _spec(run_dir, "exit 7"), pause="post_record"
+    )
+    try:
+        _at_pause(proc)
+        spawn = read_json(run_dir / "spawn.json")
+        wait_for(lambda: runner_procid.proc_is_zombie(spawn["command_pid"]))
+        send(lifeline_w, {"kill": [2, 9]})
+        assert _continue_and_wait(proc) == 0
+    finally:
+        _end(proc, run_dir, lifeline_w, tmp_path / "go")
+    status = read_json(run_dir / "status.json")
+    assert (status["outcome"], status["cause"]) == ("terminated", "kill requested")
+    assert status["observed"] == {"outcome": "exited", "exit_code": 7}
+    assert _event_count(events) == 0
+
+
+@pytest.mark.parametrize(
+    ("stop", "cause"),
+    [
+        pytest.param("eof", "parent lost", id="eof"),
+        pytest.param("kill", "kill requested", id="kill-line"),
+        pytest.param("eof-unrecorded", None, id="status-cannot-be-written"),
+    ],
+)
+def test_wrapper_starts_no_command_for_a_stop_that_came_during_the_opens(
+    tmp_path: Path, stop: str, cause: str | None
+) -> None:
+    """DL-575: the stop arrives while the wrapper is held before it opens the job's files. It
+    opens them, reads the pipe once, starts no command and records the stop with nothing
+    observed; there is no `spawn.json`. A `signal` line before a `kill` line is ignored, as
+    there is no command. A record that cannot be written exits 3."""
+    run_dir = tmp_path / "j1.1"
+    run_dir.mkdir()
+    if stop == "eof-unrecorded":
+        (run_dir / "status.json").mkdir()
+    marker = tmp_path / "ran"
+    env = {**os.environ, runner_wrapper.PAUSE_ENV: "pre_spawn"}
+    proc, lifeline_w = start_wrapper(
+        _spec(run_dir, f"touch {marker}"), env=env, stderr=subprocess.PIPE
+    )
+    try:
+        _at_pause(proc)
+        if stop == "kill":
+            send(lifeline_w, {"signal": [USR1]})
+            send(lifeline_w, {"kill": [2, 9]})
+            send(lifeline_w, {"signal": [USR1]})
+        else:
+            os.close(lifeline_w)
+            lifeline_w = -1
+        code = _continue_and_wait(proc)
+        assert proc.stderr is not None
+        err = proc.stderr.read()
+    finally:
+        _end(proc, run_dir, lifeline_w, tmp_path / "go")
+    assert not marker.exists() and not (run_dir / "spawn.json").exists()
+    assert (run_dir / "out.log").exists()  # the files were opened
+    if cause is None:
+        assert code == 3 and b"status.json write failed" in err
+        return
+    assert code == 0
+    status = read_json(run_dir / "status.json")
+    assert (status["outcome"], status["cause"], status["observed"]) == ("terminated", cause, None)
+    assert (b"signal line ignored: no command runs" in err) is (stop == "kill")
+    assert (b"signal line ignored: a stop sequence runs" in err) is (stop == "kill")
+
+
+def test_wrapper_stop_of_notes_each_signal_line_it_drops(
+    capfd: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DL-575: a `signal` line after the first `kill` line in the same read is ignored with its
+    one line on stderr, and the first `kill` line's list is the stop's. A signal the host
+    refuses (EPERM: the command took another uid, as `exec sudo` does) is skipped with one
+    line, and the next number is still sent."""
+    channel = runner_wrapper._Channel(-1, b"", False)
+    stop = runner_wrapper._stop_of(
+        [("kill", (9,)), ("signal", (15,)), ("kill", (2, 9))], channel, None
+    )
+    assert stop == ("kill requested", ((0.0, 9),))
+    assert capfd.readouterr().err.count("signal line ignored: a stop sequence runs") == 1
+    sent: list[tuple[int, int]] = []
+
+    class _Refusing:
+        """The `os` module with a kernel that refuses the first signal."""
+
+        def kill(self, pid: int, sig: int) -> None:
+            sent.append((pid, sig))
+            if len(sent) == 1:
+                raise PermissionError(errno.EPERM, "Operation not permitted")
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(os, name)
+
+    monkeypatch.setattr(runner_wrapper, "os", _Refusing())
+    assert runner_wrapper._stop_of([("signal", (USR1, 12))], channel, 4242) is None
+    assert sent == [(4242, USR1), (4242, 12)]
+    assert capfd.readouterr().err.count(f"signal {USR1} not sent") == 1
+
+
+@pytest.mark.parametrize("mode", [None, "no_waitid"], ids=["waitid", "no-waitid"])
+def test_wrapper_ignores_a_signal_line_waiting_for_a_command_that_exited(
+    tmp_path: Path, mode: str | None
+) -> None:
+    """DL-575: the command has exited while the wrapper is held, and a `signal` line waits. The
+    exit is recorded as it is, `exited 7`, and the line is ignored with one line on stderr: no
+    command runs. Without `os.waitid` (macOS before Python 3.13) the look has reaped the
+    leader, so its pid is not signalled at all."""
+    run_dir = tmp_path / "j1.1"
+    run_dir.mkdir()
+    env = {**os.environ, runner_wrapper.PAUSE_ENV: "post_record"}
+    argv = None if mode is None else [sys.executable, str(DRIVER), mode, str(tmp_path / "events")]
+    proc, lifeline_w = start_wrapper(
+        _spec(run_dir, "exit 7"), argv=argv, env=env, stderr=subprocess.PIPE
+    )
+    try:
+        _at_pause(proc)
+        spawn = read_json(run_dir / "spawn.json")
+        wait_for(lambda: runner_procid.proc_is_zombie(spawn["command_pid"]))
+        send(lifeline_w, {"signal": [USR1]})
+        assert _continue_and_wait(proc) == 0
+        assert proc.stderr is not None
+        err = proc.stderr.read()
+    finally:
+        _end(proc, run_dir, lifeline_w, tmp_path / "go")
+    status = read_json(run_dir / "status.json")
+    assert (status["outcome"], status["exit_code"]) == ("exited", 7)
+    assert err.count(b"signal line ignored: no command runs") == 1
+
+
+def test_wrapper_stop_sequence_without_waitid_ends_at_the_leaders_exit(
+    chld_pipe: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DL-575: without `os.waitid` the look reaps the leader, which frees its group id.
+    The sequence ends at the leader's exit and signals nothing after it, though the shell's
+    child, which ignores TERM, still lives."""
+    child = _command("/bin/sh -c \"trap '' TERM; echo ready; exec sleep 600\" & wait")
+    clock = _Clock(monkeypatch, chld_pipe, patience=30.0)
+    monkeypatch.setattr(runner_wrapper, "os", _NoWaitid())
+    try:
+        observed, ended_at = runner_wrapper._stop_sequence(
+            child, chld_pipe, _closed_channel(), runner_wrapper._eof_plan(3.0)
+        )
+        assert child.returncode is not None  # the look reaped it
+        assert runner_procid.group_may_have_live_member(child.pid)  # the child lives on
+    finally:
+        _finish(child)
+    assert observed == {"outcome": "signaled", "signal": signal.SIGTERM} and ended_at == "t+0"
+    assert clock.offsets() == [(0.0, signal.SIGTERM)]
+
+
+def test_wrapper_refuses_a_spec_with_a_missing_key_before_any_record(tmp_path: Path) -> None:
+    """§4 step 6 (DL-150): a spec that lacks a key the wrapper reads with no default exits 1
+    and writes no spool record, even with the EOF already there, which would otherwise be the
+    stop of a wrapper that starts no command (DL-575)."""
+    run_dir = tmp_path / "j1.1"
+    run_dir.mkdir()
+    spec = _spec(run_dir, "true")
+    del spec["command"]
+    done = subprocess.run(
+        [sys.executable, str(Path(runner_wrapper.__file__))],
+        input=line(spec),
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    assert done.returncode == 1, done.stderr
+    assert list(run_dir.iterdir()) == []

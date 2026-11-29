@@ -1,6 +1,5 @@
 """A pipe-acknowledged version of the wrapper's test pause hook (DL-42)."""
 
-import io
 import json
 import os
 from pathlib import Path
@@ -9,11 +8,13 @@ import sys
 
 
 def main() -> int:
-    text = sys.stdin.read()
-    spec = json.loads(text)
-    sys.stdin = io.StringIO(text)
     wrapper = runpy.run_path(str(Path(__file__).parents[1] / "src/dsl41/runner_wrapper.py"))
     run = wrapper["main"]
+    # the spec line is read here for its `env`, and `main` gets the same reading, so the bytes
+    # after the line stay the start of the next one (DL-575)
+    read = wrapper["_read_spec"](0)
+    spec = json.loads(read[0])
+    run.__globals__["_read_spec"] = lambda _fd: read
     environment = spec.get("env", {})
     if environment.get("BARRIER_NO_WAITID"):
         if hasattr(os, "waitid"):

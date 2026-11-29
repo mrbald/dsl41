@@ -2,7 +2,7 @@
 
 Status: **normative (DL-138).** Entries that rule parts of it include
 DL-144, DL-146, DL-147, DL-150, DL-151, DL-157, DL-158, DL-168, DL-170,
-DL-217, DL-227, DL-252, DL-263, DL-401, DL-438, DL-498, DL-499, DL-561 and DL-562. A change to what this document
+DL-217, DL-227, DL-252, DL-263, DL-401, DL-438, DL-498, DL-499, DL-561, DL-562 and DL-575. A change to what this document
 fixes requires a decision-log entry. Each entry is cited where it applies.
 
 For the architect: this page fixes format tolerance, version entry and
@@ -54,7 +54,7 @@ a row.
 | Store journal records | `Journal` → replay and history | `Record.kind`; input event `kind` | As the record reader declares | No per-record version; unknown record and event kinds refuse by name | Snapshot and retention floor (DL-428) |
 | FW evidence | `FileWatcherAdapter` → `read_watch_log` | `artifact_format_version = 1` on every `watch.jsonl` line; `kind` is `start`, scalar `poll` or wildcard `sample` (DL-461) | Ignored | Unsupported or absent version, or unknown kind, refuses | Retained spool |
 | Wrapper-owned spool files | Wrapper → adapter and startup (`spool_version_supported`) | `version = 1` on `spawn.json`, `status.json` | Ignored | Unsupported refuses; absent passes (DL-227) | Retained attempt directory |
-| Wrapper input spec | Adapter → wrapper | `version = 1` | Refused by contract (§2 of wrapper protocol) | Unsupported refuses at the wrapper, exit 2; absent version also exits 2 | One launch |
+| Wrapper input spec | Adapter → wrapper | `version = 2`, the first line of the wrapper's stdin | Refused by contract (§2 of wrapper protocol) | Version 1 refuses by name as retired (DL-575); other unsupported and absent versions refuse as unknown; both exit 2 at the wrapper | One launch |
 | Perimeter journal | Access perimeter → audit; sequence recovery reads `access_seq` | `rec`; no version | Ignored | Not applicable; no engine decision dispatches it (DL-147) | Retained root |
 | Access role map | Operator → `runner_access` loader | `format_version` | Refused | Unsupported or absent refuses | Operator's retained map |
 | Stored configurations | Startup/update → `Configuration.from_bytes` | `configuration_format_version`, 1, 2 or 3 | Refused for all three | Unsupported refuses; absent selects supported version 1 (DL-437, DL-438) | Retained `configs` rows |
@@ -89,8 +89,8 @@ Snapshots retain each job's latest dispatch even after completion or
 journal pruning. Their required `dispatch_hash` binds the retained dispatches
 and each open attempt's original dispatch. Replay never re-expands these paths.
 Stored `RuntimeProfile` includes `job_env`, applied through configuration
-revisions. Wrapper input is version 1; the adapter sends resolved
-paths in its version-1 fields. Control `status` reads these stored
+revisions. Wrapper input is version 2 (DL-575); the adapter sends resolved
+paths in its fields. Control `status` reads these stored
 paths and returns null before dispatch, within dialect 5 (DL-498).
 An empty `job_env` is omitted from canonical profiles and hashes (DL-447).
 Version-28 dispatches and snapshots require valid invocation data and S.
@@ -338,12 +338,17 @@ Unread or mismatched restart evidence is quarantined under DL-433;
 missing evidence follows the interruption rule, not a guessed outcome.
 
 The wrapper input schema is frozen (DL-150). Optional `shell` and `limits`
-fields extend version 1 (DL-492). Their absence selects `/bin/sh` and no
+fields extend it (DL-492). Their absence selects `/bin/sh` and no
 child limits. Unknown fields refuse. Its field/type restrictions
 are in [wrapper protocol §2](wrapper-protocol.md#2-wrapper-input-spec-frozen).
-The adapter launches the wrapper by file path; the wrapper reads stdin
-once and replaces it with `/dev/null`. A refused spec writes no spawn
-record. A spec-version change requires coordinating the adapter and wrapper.
+The adapter launches the wrapper by file path; the input is the first line
+of the wrapper's stdin, and the same pipe stays open as the lifeline. The
+wrapper moves it off descriptor 0 and points 0 at `/dev/null`. A refused
+spec writes no spawn record. A spec-version change requires coordinating
+the adapter and wrapper. Version 2 left version 1's `lifeline_fd`; the
+adapter and the wrapper ship together and an upgrade stops every wrapper
+first, so the step took §2's four steps in one release, as a wire row may,
+and no reader of version 1 is kept (DL-575).
 
 **Socket additions.** `as` is a one-request wrapper in dialect 5 (DL-499).
 An older engine refuses the unknown command; no client falls back to a plain
@@ -513,6 +518,10 @@ which every IR-F reader calls before it validates the payload. It records 0.1
 (DL-73), 0.2 (DL-253) and 0.3 (DL-561). A retired version is refused as
 `IR-F version 0.3 is retired (DL-561)`; any other value, and an absent one, as
 `unknown IR-F version`.
+
+Wrapper input version 1 is retired (DL-575). The wrapper refuses it, before
+it reads any other field, as `wrapper input spec version 1 is retired
+(DL-575)`, and exits 2; any other version but 2 is `unsupported spec version`.
 
 Reload plan version 1, including an absent `plan_format_version`, is retired
 (DL-486). Its reader refuses with `reload plan version 1 is retired (DL-486)`.

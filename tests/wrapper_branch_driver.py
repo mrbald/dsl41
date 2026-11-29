@@ -1,6 +1,6 @@
 """Wrapper subprocess for the branch tests that need a race made certain
-(tests/test_wrapper_branches.py). Reads the wrapper spec on stdin, patches
-one seam of `dsl41.runner_wrapper`, then runs its `main()`. Unlike the
+(tests/test_wrapper_branches.py). Patches one seam of `dsl41.runner_wrapper`,
+then runs its `main()`, which reads the spec line on stdin. Unlike the
 engine's launch it imports the module as a package module, not by file path;
 the races it makes do not depend on that.
 
@@ -11,6 +11,8 @@ event, so a test can wait on the event instead of sleeping:
 - count_observes: nothing is patched but the exit probe, which runs the real
   one and then notes the call, so a test can wait for a look it caused to
   finish.
+- no_waitid: the host has no `os.waitid` (macOS before Python 3.13), so the
+  exit probe reaps the command. Nothing is written to the file.
 - count_group_kills: nothing is patched but the group kill, which notes the
   call and then runs the real one, so a test reads whether the wrapper itself
   signalled the group (DL-544). One line per call.
@@ -30,8 +32,8 @@ event, so a test can wait on the event instead of sleeping:
   answers EPERM to a group whose proof of absence needs a `ps` that cannot run,
   so the host does not matter. The leader has already exited (a zombie, waited
   for here), or it is alive; in the last mode the signal to the leader alone is
-  delivered and then raises as well. The first exit probe after that signal
-  reports "still running", so the wait after it runs its loop body.
+  delivered and then raises as well. With the leader alive, the stop sequence's
+  first look after its TERM reports "still running", so the wait after it runs.
 
 Not a test file: no test_ prefix, imported by nothing.
 """
@@ -135,6 +137,11 @@ def count_observes(event_path: str) -> None:
         return observed
 
     runner_wrapper._observe_exit = observe
+
+
+def no_waitid(_event_path: str) -> None:
+    if hasattr(os, "waitid"):
+        del os.waitid
 
 
 def count_group_kills(event_path: str) -> None:
@@ -255,6 +262,7 @@ def group_kill_fails(event_path: str, *, leader_exited: bool, signal_fails: bool
 MODES = {
     "count_observes": count_observes,
     "count_group_kills": count_group_kills,
+    "no_waitid": no_waitid,
     "full_self_pipe": full_self_pipe,
     "completion_beats_parent_loss": completion_beats_parent_loss,
     "exit_lands_in_select": exit_lands_in_select,

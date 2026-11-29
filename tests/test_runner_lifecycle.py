@@ -41,6 +41,7 @@ if not sys.platform.startswith(("linux", "darwin")):  # pragma: no cover
     pytest.skip("lifecycle tier is POSIX-only", allow_module_level=True)
 
 from subprocess_harness import mypy_report
+from wrapper_harness import run_wrapper, start_wrapper
 
 from dsl41 import runner_procid, runner_wrapper
 from dsl41.ir import lower_source
@@ -96,19 +97,17 @@ def spawn_wrapper(
     grace_seconds: float = 2.0,
     pause: str | None = None,
 ) -> tuple[subprocess.Popen, int]:
-    """Spawn the wrapper exactly as the engine does (file path, spec on
-    stdin, lifeline read end via pass_fds). Returns (wrapper Popen, lifeline
-    write fd) -- the caller owns the write end, per the fd-hygiene
-    invariant."""
-    lifeline_r, lifeline_w = os.pipe()
+    """Spawn the wrapper exactly as the engine does (file path, the spec as
+    the first line of stdin, the same pipe kept as the lifeline, DL-575).
+    Returns (wrapper Popen, lifeline write fd) -- the caller owns the write
+    end, per the fd-hygiene invariant."""
     spec = {
-        "version": runner_wrapper.SPOOL_VERSION,
+        "version": runner_procid.SPEC_VERSION,
         "run_id": "00000000-0000-4000-8000-000000000001",
         "job": run_dir.name.rsplit(".", 1)[0],
         "run_number": int(run_dir.name.rsplit(".", 1)[1]),
         "command": command,
         "run_dir": str(run_dir),
-        "lifeline_fd": lifeline_r,
         "stdout_path": str(run_dir / "out.log"),
         "stderr_path": str(run_dir / "err.log"),
         "stdin_path": None,
@@ -119,17 +118,7 @@ def spawn_wrapper(
         env[runner_wrapper.PAUSE_ENV] = pause
     else:
         env.pop(runner_wrapper.PAUSE_ENV, None)
-    proc = subprocess.Popen(
-        [sys.executable, str(WRAPPER)],
-        stdin=subprocess.PIPE,
-        pass_fds=(lifeline_r,),
-        env=env,
-    )
-    os.close(lifeline_r)
-    assert proc.stdin is not None
-    proc.stdin.write(json.dumps(spec).encode())
-    proc.stdin.close()
-    return proc, lifeline_w
+    return start_wrapper(spec, env=env)
 
 
 # --------------------------------------------------------- import boundary
@@ -344,11 +333,9 @@ def test_wrapper_survives_sigusr1_and_sigusr2_and_still_records(
     ("field", "value"),
     [
         ("version", True),
-        ("version", 1.0),
-        ("version", "1"),
-        ("lifeline_fd", "3"),
-        ("lifeline_fd", True),
-        ("lifeline_fd", 3.0),
+        ("version", 2.0),
+        ("version", "2"),
+        pytest.param("lifeline_fd", 3, id="lifeline_fd-an-unknown-field"),
         ("grace_seconds", -1.0),
         ("grace_seconds", True),
         ("grace_seconds", "10"),
@@ -361,22 +348,20 @@ def test_wrapper_survives_sigusr1_and_sigusr2_and_still_records(
 def test_wrapper_refuses_mistyped_spec_field_before_spawning(
     tmp_path: Path, field: str, value: object
 ) -> None:
-    """supervisor-protocol ss4 step 6 (DL-229): a mistyped `version`,
-    `lifeline_fd` or `grace_seconds` exits 2 before anything spawns. Before,
-    `true` and `1.0` passed as version 1, and the other two failed only after
-    `spawn.json` existed."""
+    """supervisor-protocol ss4 step 6 (DL-229): a mistyped `version` or
+    `grace_seconds` exits 2 before anything spawns; `true` and `2.0` are not
+    the integer 2. A `lifeline_fd` is an unknown field: stdin is the lifeline
+    (DL-575)."""
     run_dir = tmp_path / "j1.1"
     run_dir.mkdir()
     marker = run_dir / "ran.txt"
-    lifeline_r, lifeline_w = os.pipe()
     spec = {
-        "version": runner_wrapper.SPOOL_VERSION,
+        "version": runner_procid.SPEC_VERSION,
         "run_id": "00000000-0000-4000-8000-000000000001",
         "job": "j1",
         "run_number": 1,
         "command": f"echo ran > {marker}",
         "run_dir": str(run_dir),
-        "lifeline_fd": lifeline_r,
         "stdout_path": str(run_dir / "out.log"),
         "stderr_path": str(run_dir / "err.log"),
         "stdin_path": None,
@@ -384,19 +369,7 @@ def test_wrapper_refuses_mistyped_spec_field_before_spawning(
         field: value,
     }
     env = {k: v for k, v in os.environ.items() if k != runner_wrapper.PAUSE_ENV}
-    try:
-        done = subprocess.run(
-            [sys.executable, str(WRAPPER)],
-            input=json.dumps(spec).encode(),
-            pass_fds=(lifeline_r,),
-            env=env,
-            capture_output=True,
-            timeout=10,
-            check=False,
-        )
-    finally:
-        os.close(lifeline_r)
-        os.close(lifeline_w)
+    done = run_wrapper(spec, env=env, timeout=10)
     assert done.returncode == 2, done.stderr
     assert field.encode() in done.stderr  # the refusal names the field
     assert not (run_dir / "spawn.json").exists()
@@ -412,25 +385,19 @@ def test_wrapper_graceful_sigterm_reaches_command_on_parent_loss(tmp_path: Path)
     run_dir = tmp_path / "j1.1"
     run_dir.mkdir()
     code = (
-        "import json, os, subprocess, sys, time\n"
-        "r, w = os.pipe()\n"
-        "spec = json.loads(sys.argv[2])\n"
-        "spec['lifeline_fd'] = r\n"
-        "p = subprocess.Popen([sys.executable, sys.argv[1]], stdin=subprocess.PIPE,"
-        " pass_fds=(r,))\n"
-        "os.close(r)\n"
-        "p.stdin.write(json.dumps(spec).encode()); p.stdin.close()\n"
+        "import subprocess, sys, time\n"
+        "p = subprocess.Popen([sys.executable, sys.argv[1]], stdin=subprocess.PIPE)\n"
+        "p.stdin.write(sys.argv[2].encode() + b'\\n'); p.stdin.flush()\n"
         "print('READY', flush=True)\n"
         "time.sleep(60)\n"
     )
     spec = {
-        "version": runner_wrapper.SPOOL_VERSION,
+        "version": runner_procid.SPEC_VERSION,
         "run_id": "00000000-0000-4000-8000-000000000001",
         "job": "j1",
         "run_number": 1,
         "command": "sleep 30",
         "run_dir": str(run_dir),
-        "lifeline_fd": -1,  # the intermediate parent fills this in
         "stdout_path": str(run_dir / "out.log"),
         "stderr_path": str(run_dir / "err.log"),
         "stdin_path": None,
@@ -469,28 +436,24 @@ def test_lifeline_write_end_leaks_nowhere(tmp_path: Path) -> None:
     for d in dirs:
         d.mkdir()
     code = (
-        "import json, os, subprocess, sys, time\n"
+        "import subprocess, sys, time\n"
+        "wrappers = []\n"
         "for spec_json in sys.argv[2:]:\n"
-        "    spec = json.loads(spec_json)\n"
-        "    r, w = os.pipe()\n"
-        "    spec['lifeline_fd'] = r\n"
-        "    p = subprocess.Popen([sys.executable, sys.argv[1]], stdin=subprocess.PIPE,"
-        " pass_fds=(r,))\n"
-        "    os.close(r)\n"
-        "    p.stdin.write(json.dumps(spec).encode()); p.stdin.close()\n"
+        "    p = subprocess.Popen([sys.executable, sys.argv[1]], stdin=subprocess.PIPE)\n"
+        "    p.stdin.write(spec_json.encode() + b'\\n'); p.stdin.flush()\n"
+        "    wrappers.append(p)\n"
         "print('READY', flush=True)\n"
         "time.sleep(60)\n"
     )
     specs = [
         json.dumps(
             {
-                "version": runner_wrapper.SPOOL_VERSION,
+                "version": runner_procid.SPEC_VERSION,
                 "run_id": "00000000-0000-4000-8000-000000000001",
                 "job": d.name.split(".")[0],
                 "run_number": 1,
                 "command": "sleep 60",
                 "run_dir": str(d),
-                "lifeline_fd": -1,
                 "stdout_path": str(d / "out.log"),
                 "stderr_path": str(d / "err.log"),
                 "stdin_path": None,

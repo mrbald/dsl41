@@ -568,3 +568,30 @@ def test_killpg_permission_errors_outside_the_darwin_eperm_case_never_scan(
     with pytest.raises(PermissionError) as caught:
         procid.killpg_quiet(42, 15)
     assert caught.value is denied
+
+
+# ------------------------------------------------------ group_may_have_live_member
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin"])
+@pytest.mark.parametrize("live", [True, False], ids=["a-member-may-live", "none-lives"])
+def test_procid_group_look_reads_proc_on_linux_and_ps_elsewhere(
+    monkeypatch: pytest.MonkeyPatch, platform: str, live: bool
+) -> None:
+    """DL-575: the wrapper's look at a group reads /proc on Linux and the complete `ps`
+    listing elsewhere, and says what that reading says; each arm runs on either host."""
+    _platform(monkeypatch, platform)
+    seen: list[tuple[str, int]] = []
+
+    def linux(pgid: int) -> bool:
+        seen.append(("proc", pgid))
+        return live
+
+    def ps(pgid: int) -> bool:
+        seen.append(("ps", pgid))
+        return not live
+
+    monkeypatch.setattr(procid, "linux_group_has_live_member", linux)
+    monkeypatch.setattr(procid, "_darwin_group_has_no_live_member", ps)
+    assert procid.group_may_have_live_member(4242) is live
+    assert seen == [("proc" if platform == "linux" else "ps", 4242)]

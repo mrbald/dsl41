@@ -92,6 +92,9 @@ def signaled(sig: int) -> dict[str, Any]:
 OBSERVED = {"outcome": "signaled", "signal": 15}
 PARENT_LOST = {"outcome": "terminated", "cause": "parent lost", "observed": OBSERVED}
 SPAWN_FAILED_STATUS = {"outcome": "spawn_failed", "error": "No such file: /in"}
+#: the stop of a wrapper that started no command: it came while the job's files opened (DL-575)
+NOT_STARTED = {"outcome": "terminated", "cause": "parent lost", "observed": None}
+KILLED_UNSTARTED = {"outcome": "terminated", "cause": "kill requested", "observed": None}
 RECORD_FAILED = {
     "outcome": "terminated",
     "cause": "spawn record write failed ([Errno 28] No space left on device); killed",
@@ -111,6 +114,8 @@ RECORD_FAILED = {
         pytest.param(signaled(15), True, "stop", True, "stopped", UPDATE_STOP, id="signal_of_stop"),
         pytest.param(PARENT_LOST, False, "lifeline", True, "stopped", "lifeline", id="lifeline"),
         pytest.param(PARENT_LOST, True, "lifeline", True, "stopped", "lifeline", id="lifeline_2"),
+        pytest.param(NOT_STARTED, True, "lifeline", False, "stopped", "lifeline", id="unstarted"),
+        pytest.param(KILLED_UNSTARTED, True, None, False, "natural", None, id="unstarted_kill"),
         pytest.param(SPAWN_FAILED_STATUS, False, "wrapper", False, "spawn_failed", None, id="sf"),
         pytest.param(RECORD_FAILED, False, "wrapper", True, "spawn_failed", None, id="record"),
     ],

@@ -28656,3 +28656,35 @@ relitigate an entry; append a new one.
   WHAT IT IS NOT. It restores no control and it cannot write while the loop is stalled: the
   line appears when the loop runs again. A stall that never ends writes nothing (BUG-128).
   Under `run --ui` the line is not shown (BUG-127).
+- DL-575 One pipe to the wrapper; the wrapper signals its command and ends its group
+  (2026-11-29; owner ruling; amends DL-42's spec delivery, DL-359's "to EOF" and the meaning
+  of `signaled`; follows DL-462, DL-503, DL-544; runner_wrapper.py, runner_adapters.py;
+  docs: wrapper-protocol, runner-design)
+  THE RULE. The wrapper's stdin is its only channel. Its first line is the spec; after it
+  the pipe is the lifeline, and `lifeline_fd` is gone. The spec ends at its newline, not at
+  the pipe's EOF. A cancel or a stop before the whole line reached the kernel kills the
+  wrapper, which has launched nothing (DL-359); after it, a cancel closes the pipe. An
+  attempt whose wrapper was killed there ended by its stop, not by a failed spawn. A line
+  `{"signal": [...]}` makes the
+  wrapper send those signals to the command's process, and the command runs on. A line
+  `{"kill": [...]}` starts the stop sequence with that list on the command's group, the
+  signals five seconds apart. The pipe's EOF starts the stop sequence TERM, then KILL after
+  the grace. An attempt has one stop sequence; a later line or EOF does not change it.
+  The wrapper keeps the leader unreaped for the whole sequence. After the leader's exit
+  the sequence goes on while the group has a live member and ends at once when it has
+  none. After the last signal the wrapper waits for the leader alone. An exit already
+  there when the stop arrives is taken and nothing is signalled (DL-544). The record is
+  `terminated` with cause "parent lost" for the EOF and "kill requested" for a line;
+  `ended_at` is when the leader's exit was observed. `signaled` means a signal that no stop
+  sequence sent; a death by a signal that a `signal` line named counts. A stop that arrived
+  while the wrapper opened the job's files starts no command.
+  THE REASON. The wrapper is the command's parent. Until it reaps the leader, the kernel
+  cannot give the leader's pid or its group id to another process, so its signals cannot
+  reach a stranger and need no proof of identity. One pipe with three inputs is the whole
+  protocol between engine and wrapper; the wrapper's files and its exit are the answer.
+  WHAT IT IS NOT. No engine writes a line yet; the engine's own ladders still run. A
+  process that left the group gets no signal. Nothing is looked for after a command's own
+  exit. An upgrade is a full stop and start: no reader of the old spec form is kept. A
+  status is written after the group's sequence, so a restart inside a grace can find no
+  status where it found one; the follow-up is the same. Where `os.waitid` is missing (macOS
+  before Python 3.13) the observation reaps the leader and the sequence ends at its exit.

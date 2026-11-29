@@ -370,7 +370,7 @@ This file is generated from the decision log; regenerate it with `uv run python 
 | DL-356 | The architecture review at dd8e774 lands: each rule the oracle wrote twice has one home, the job chart's handlers are named tables, the re-export layer and the... | [docs/statechart-engine.md](statechart-engine.md) |
 | DL-357 | The lifeline pipe is the wrapper's only parent-death guard | [docs/runner-design.md](runner-design.md) |
 | DL-358 | A roll that meets another root's claim names the claim's holder |  |
-| DL-359 | A kill during a CMD adapter's spawn stops what the spawn started | [docs/blocks/attempts.md](blocks/attempts.md), [docs/runner-design.md](runner-design.md) |
+| DL-359 | A kill during a CMD adapter's spawn stops what the spawn started | [docs/blocks/attempts.md](blocks/attempts.md), [docs/runner-design.md](runner-design.md), [docs/wrapper-protocol.md](wrapper-protocol.md) |
 | DL-360 | Three box and queue defects the reviews recorded leave the oracle: a re-queue takes a new rank, an ancestor's reset stops the job_terminator cascade, and the... | [docs/autosys-semantics.md](autosys-semantics.md), [docs/blocks/box-execution.md](blocks/box-execution.md), [docs/blocks/job-lifecycle.md](blocks/job-lifecycle.md), [docs/runner-design.md](runner-design.md), [docs/statechart-engine.md](statechart-engine.md) |
 | DL-361 | The architecture review at 236c34d lands: one cancel helper, one refusal shape, a named seal exit, the box-run test in one place; the fold's single pass and the... |  |
 | DL-362 | The comment and docstring diet: a comment states the rule and cites its entry, never what changed; two deterministic gates hold the line | [docs/agent-workflow.md](agent-workflow.md) |
@@ -573,3 +573,4 @@ This file is generated from the decision log; regenerate it with `uv run python 
 | DL-572 | A read on the engine's loop that takes long is logged | [README.md](../README.md), [docs/deploy.md](deploy.md) |
 | DL-573 | A `reread` does its checks and its difference once |  |
 | DL-574 | The engine logs when its loop stalled | [README.md](../README.md), [docs/deploy.md](deploy.md) |
+| DL-575 | One pipe to the wrapper; the wrapper signals its command and ends its group | [docs/blocks/attempts.md](blocks/attempts.md), [docs/blocks/wrapper.md](blocks/wrapper.md), [docs/protocol-evolution.md](protocol-evolution.md), [docs/runner-design.md](runner-design.md), [docs/wrapper-protocol.md](wrapper-protocol.md) |

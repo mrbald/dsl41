@@ -34,6 +34,10 @@ from typing import Any, Final, Literal
 #: (docs/wrapper-protocol.md). ONE integer, held in the one module both readers
 #: may import: the wrapper writes it, and the engine checks it (DL-152, DL-72).
 SPOOL_VERSION: Final[int] = 1
+#: the `version` of the wrapper's input spec, the first line of its stdin
+#: (docs/wrapper-protocol.md §2). Version 1, the spec read to EOF beside a
+#: `lifeline_fd`, is retired and refused by name (DL-575).
+SPEC_VERSION: Final[int] = 2
 
 
 def invocation_tag(run_id: str, job: str, run_number: int, boot_id: str | None) -> str:
@@ -462,6 +466,16 @@ def linux_group_has_live_member(pgid: int) -> bool:
     /proc that cannot be listed proves nothing gone, so it reads as a live member (DL-426)."""
     members = linux_group_pids(pgid)
     return members is None or bool(members)
+
+
+def group_may_have_live_member(pgid: int) -> bool:
+    """Whether process group `pgid` may hold a process that is not a zombie: /proc on Linux
+    (`linux_group_has_live_member`), elsewhere a complete `ps` listing
+    (`_darwin_group_has_no_live_member`). A reading that cannot be made proves nothing gone,
+    so it reads as a member that may live (DL-426, DL-575)."""
+    if sys.platform.startswith("linux"):
+        return linux_group_has_live_member(pgid)
+    return not _darwin_group_has_no_live_member(pgid)
 
 
 # ------------------------------------------------------------- the process cookie

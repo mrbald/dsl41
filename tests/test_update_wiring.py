@@ -472,7 +472,7 @@ async def _barrier_scenario(
             assert await supervision.wait(engine.request_stop(), "drain-admission") == "DRAINING"
             for launch in barrier.launches.values():
                 assert launch.spec_sent
-                assert (launch.lifeline_w is None) is barrier.before_record
+                assert (launch.lifeline is None) is barrier.before_record
             barrier.resume()
             if barrier.fault == "withheld-exit":
                 await supervision.wait(barrier.exit_withheld.wait(), "exit-withheld-entered")

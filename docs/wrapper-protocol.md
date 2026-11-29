@@ -10,21 +10,33 @@ The implementation is `runner_wrapper.py` and `runner_procid.py`.
 
 ## 2. Wrapper input spec (frozen)
 
-The input is a single JSON object on the wrapper's stdin. After the
-wrapper reads the object, it points stdin at /dev/null. The spawner runs
-the wrapper **by file path** (`sys.executable <path>/runner_wrapper.py`),
-never with `-m`, so the wrapper's runtime imports stay in the standard
-library.
+The wrapper's stdin is its one channel with the spawner (DL-575). Its
+first line is the input: one JSON object and a newline. The input ends at
+its newline; the wrapper does not wait for the pipe's EOF, and an EOF
+before any newline ends the input too. JSON escapes every newline inside
+a string, so the object is one line. The newline is the line's last byte.
+Until the whole line has reached the kernel, the wrapper cannot have read
+the newline and has launched nothing, so a spawner stop in that time kills
+it (DL-359). Once the line has reached the kernel, the wrapper may have
+read it or may read it later, so the spawner does not kill it. A cancel
+at the spawner's teardown, and a stop before `spawn.json` exists, close the
+pipe. A KILLJOB with selected signals keeps the pipe open until it sees
+`spawn.json`, and the engine's own ladder then ends the command (DL-462).
+The wrapper reads the line without a buffer, so the bytes after the
+newline begin the next line. It then keeps the pipe on a
+close-on-exec descriptor as the lifeline and points descriptor 0 at
+/dev/null. The spawner runs the wrapper **by file path**
+(`sys.executable <path>/runner_wrapper.py`), never with `-m`, so the
+wrapper's runtime imports stay in the standard library.
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "run_id": "uuid4 string identifying this attempt, from its dispatch (DL-428, DL-429)",
   "job": "job name",
   "run_number": 3,
   "command": "shell script (profiles already composed)",
   "run_dir": "/abs/path/runs/<job>.<run_number>/<ordinal>",
-  "lifeline_fd": 3,
   "stdout_path": "/abs/path (opened APPEND)",
   "stderr_path": "/abs/path (opened APPEND)",
   "stdin_path": null,
@@ -44,9 +56,10 @@ different ids and directories. The spawner owns the path. Path identity
 uses resolved paths, so relative, absolute and symlinked paths to the
 same directory agree.
 
-- `lifeline_fd`: the read end of a pipe. Its **write end lives in exactly
-  one process, the spawner** (fd-hygiene invariant, leak-tested). EOF on
-  this fd means that the parent died, `kill -9` included.
+- The lifeline: the wrapper's stdin after the input line. Its **write end
+  lives in exactly one process, the spawner** (fd-hygiene invariant,
+  leak-tested). Its EOF means that the parent died, `kill -9` included, or
+  that the spawner closed it.
 - `stdin_path: null` means /dev/null. The wrapper opens stdout and stderr
   for append, mode 0600 when it creates them (DL-66). Before the wrapper
   starts, the adapter truncates each explicit output whose mode is truncate
@@ -82,13 +95,15 @@ startup environment, less three groups of names:
 Only the explicit `env` overlay can supply the four instance names. That
 overlay also supplies `AUTO_JOB_NAME`, `AUTORUN=S-N` and the `DSL41_*`
 invocation values. It supplies `DSL41_SOCKET` only when the engine has a
-socket (DL-459). The input version is 1 (DL-492).
+socket (DL-459). The input version is 2. Version 1, the object read to EOF
+beside a `lifeline_fd` that named a second pipe, is retired: the wrapper
+refuses it by name with its entry (DL-575).
 
-The spawner sends every key in the JSON example and fills `lifeline_fd`
-(DL-150). The wrapper itself requires the keys §4 step 6 names and
-defaults `stdin_path` and `grace_seconds` there (DL-444). `env` is optional
-(DL-428); `shell` and `limits` are optional (DL-492). `version`,
-`run_number` and `lifeline_fd` are integers, never booleans. `run_id`, `job`, `command`, `run_dir`, `stdout_path` and
+The spawner sends every key in the JSON example (DL-150). The wrapper
+itself requires the keys §4 step 6 names and defaults `stdin_path` and
+`grace_seconds` there (DL-444). `env` is optional (DL-428); `shell` and
+`limits` are optional (DL-492). `version` and `run_number` are integers,
+never booleans. `run_id`, `job`, `command`, `run_dir`, `stdout_path` and
 `stderr_path` are strings. `stdin_path` is a string or null.
 `grace_seconds` is a **finite** number, representable as a double, zero
 or more (DL-151).
@@ -104,6 +119,23 @@ An **unknown key is refused** (the spec refusal). The object is frozen, so a key
 that this list does not name has no pinned type. This is the one
 place in the protocol where an unknown field refuses instead of being
 ignored.
+
+### 2a. The inputs after the spec line
+
+After the input line the spawner can give the wrapper three inputs. Each
+line is one JSON object with exactly one key (DL-575):
+
+| Input | The wrapper |
+| --- | --- |
+| `{"signal": [n, ...]}`, positive signal numbers | While no stop sequence runs, it sends each number to the command's process (the leader's pid, not its group), in order, at once. The command runs on, and nothing is recorded. With no command running (none started, or its exit seen), or after a stop began, also in the same read as the `kill` line, the line is ignored with one line on stderr. A signal the host refuses (EPERM) is skipped with one line on stderr. |
+| `{"kill": [n, ..., 9]}`, positive signal numbers ending with KILL | It starts the stop sequence with this list on the command's group, the signals five seconds apart (DL-462). |
+| the pipe's EOF | It starts the stop sequence TERM, then KILL after `grace_seconds`, on the command's group. |
+
+A number must be a signal of the wrapper's host. A line may arrive in
+pieces; the wrapper joins them. Any other line, one nested too deep for
+the decoder included, is ignored with one line on stderr. An attempt has one stop sequence: the first `kill` line or the
+EOF starts it, and a later `kill` line or an EOF during it changes nothing.
+The wrapper sends no reply. Its files and its exit are the answer.
 
 ## 3. Spool format (frozen)
 
@@ -180,9 +212,13 @@ Each attempt has at most one `status.json`, and it holds exactly one outcome:
 | outcome       | extra fields        | meaning                                    |
 |---------------|---------------------|--------------------------------------------|
 | `exited`      | `exit_code`         | the command exited on its own while the lifeline was open |
-| `signaled`    | `signal`            | the command was killed by a signal that the wrapper did not send, while the lifeline was open |
-| `terminated`  | `cause`, `observed` | the attempt ended with the lifeline lost (`cause: "parent lost"`) or with a spawn record that could not be built or written. `observed` carries the command's end: its own exit or signal if the wrapper saw it at either look around the lifeline read that found the lifeline lost (§4 steps 3 and 5, DL-503, DL-544), or the end the wrapper's kill caused |
+| `signaled`    | `signal`            | the command was killed by a signal that no stop sequence of the wrapper sent, while the lifeline was open; a signal a `signal` line named counts (DL-575) |
+| `terminated`  | `cause`, `observed` | the attempt ended with a stop: the lifeline lost (`cause: "parent lost"`), a `kill` line (`cause: "kill requested"`, DL-575), or a spawn record that could not be built or written. `observed` carries the command's end: its own exit or signal if the wrapper saw it at either look around the lifeline read that found the stop (§4 steps 3 and 5, DL-503, DL-544), or the end the wrapper's stop sequence caused. It is null when the stop came before the command started (§4 step 5) |
 | `spawn_failed`| `error`             | the wrapper could not open the command's stdin, stdout or stderr, could not execute the selected shell, or could not set a child limit (DL-150, DL-492) |
+
+`ended_at` is the time the wrapper observed the leader's exit; with no
+command started it is the time of the record, and the engine keeps the
+record with `launched` false (DL-575).
 
 No outcome of a command that ran is written as an absent file. The
 **absence** of `status.json` means one of four things: the recorder itself
@@ -204,6 +240,7 @@ DL-424, DL-429):
 | `signaled`, before a stop | `natural{signal}` | Feed TERMINATED (E8). |
 | Exit or signal during the attempt's stop | `stopped{cause}` | Apply the interruption rule. |
 | `terminated`, `parent lost` | `stopped{lifeline}` | Apply the interruption rule. |
+| `terminated`, `kill requested` | `natural`, with the record's outcome | Feed TERMINATED. No engine writes a `kill` line yet (DL-575). |
 | `spawn_failed`, or a spawn record that could not be built or written | `spawn_failed` | Feed FAILURE `wrapper_spawn_failed`; retain whether launch occurred. |
 | No readable record (wrapper gone, record timeout, unread version, or restart) | `unobservable` | Apply the interruption rule. |
 
@@ -294,11 +331,14 @@ On other platforms, and for an attempt dispatched without the cookie, the
    signal writes to it at delivery. A command that exits just before the
    select starts still wakes the wrapper. On every wakeup, whichever
    descriptor woke the select, the wrapper checks for child exit and THEN
-   reads the lifeline, both without blocking (DL-544). An exit seen with the
-   lifeline still open at that read is recorded as it is seen: the engine
-   outlived it. With the lifeline lost at that read, the record is
+   reads the lifeline, both without blocking (DL-544). It acts on the lines
+   it read in their order (§2a): a `signal` line's signals go to the
+   command's process. An exit seen with the lifeline still open and no
+   `kill` line at that read is recorded as it is seen: the engine outlived
+   it. With the lifeline lost at that read, the record is
    `terminated / parent lost` and an exit already seen goes inside
-   `observed`, whatever its kind (DL-503). So an exit that follows the
+   `observed`, whatever its kind (DL-503). A `kill` line read before the
+   EOF makes the cause `kill requested` (DL-575). So an exit that follows the
    engine's death, such as one the unit's TERM caused, belongs to the
    engine's loss. Two limits remain. A command that finished by itself is
    recorded the same way when the engine's death follows its exit before the
@@ -314,26 +354,47 @@ On other platforms, and for an attempt dispatched without the cookie, the
 4. On exit, the wrapper observes the exit with waitid(WNOWAIT), writes
    status.json, and then reaps. A stopped, continued or trapped report is
    not an exit: the command is still running (DL-300).
-5. On lifeline EOF, the wrapper takes an exit that is already there. When the
-   check before the lifeline read saw none, it checks once more, so the group
-   of a leader that exited between the two reads gets no signal (DL-544). Else it
-   sends SIGTERM to the command's process group and waits the grace period. It
-   sends SIGKILL only to a command that is still alive at the end of that
-   wait. A command that ends on the SIGTERM is observed, and the wait stops
-   there (DL-150). Then the wrapper writes `terminated / parent lost`, with
-   the command's end in `observed`, and exits.
+5. On a `kill` line or the lifeline's EOF, the wrapper takes an exit that is
+   already there. When the check before the lifeline read saw none, it checks
+   once more, so the group of a leader that exited between the two reads gets
+   no signal (DL-544). Else it runs the stop sequence (§2a): the line's
+   signals five seconds apart, or SIGTERM and SIGKILL after the grace period,
+   each to the command's process group. The leader stays unreaped for the
+   whole sequence, so its pid and its group id cannot pass to another
+   process. While the leader lives, a wait ends at its exit or at the next
+   signal's time. After the leader's exit the sequence goes on while the
+   group has a live member and ends as soon as it has none; the wrapper looks
+   at the group every 100 ms, a zombie is no live member, and a look that
+   cannot be made counts as one that may live. After the last signal it waits
+   for the leader's exit alone (DL-575). Then the wrapper writes `terminated`
+   with the cause of the stop and the command's end in `observed`, reaps and
+   exits. A command's own exit with the lifeline open is recorded as step 3
+   says, and nothing is looked for after it. The status is written after the
+   group's sequence, so a restart within the grace can find no status; it
+   then ends the attempt `unobservable{engine_death}`, and the interruption
+   rule applies as for `stopped{lifeline}`. Where `os.waitid` is missing
+   (macOS before Python 3.13) the look reaps the leader, which frees its pid
+   and group id: there the sequence ends at the leader's exit and signals
+   nothing after it.
+   After the wrapper opens the job's files and before it starts the command,
+   it reads the lifeline once. With a `kill` line or the EOF already there it
+   starts no command, writes `terminated` with that stop's cause and a null
+   `observed`, and exits. `spawn.json` is then never written (DL-575).
+   Where the group cannot be signalled the leader alone gets the signal (macOS
+   answers EPERM for a group that holds only the unreaped leader, and the
+   proof of that runs `ps`, DL-502).
 6. The wrapper exit code is a notification only: 0 = a status record
    exists, 1 = an unreadable spec, a missing key or any other uncaught
    error, 2 = the spec refusal, 3 = a record could not be built or written (for example
    ENOSPC). The spec refusal comes before anything spawns. It refuses a `version` that is absent or is not
-   the integer 1 (`true` and `1.0` are refused), a present `lifeline_fd`
-   that is not an integer, and a present `grace_seconds` that is not a
-   finite number of zero or more. It also refuses mistyped `shell` or
+   the integer 2 (`true` and `2.0` are refused); version 1 is refused by name
+   as retired (DL-575). It refuses a `lifeline_fd` as an unknown field, and a
+   present `grace_seconds` that is not a finite number of zero or more. It also refuses mistyped `shell` or
    `limits` (§2, DL-492). A boolean is not a number (DL-229).
    Readable JSON that is not an object is a spec refusal and exits 2 before
    any durable effect (DL-444). Malformed JSON exits 1 before any record.
    So does a spec that lacks a key the wrapper reads with no default: `run_id`,
-   `job`, `run_number`, `command`, `run_dir`, `lifeline_fd`,
+   `job`, `run_number`, `command`, `run_dir`,
    `stdout_path`, `stderr_path` (DL-150). The wrapper defaults are
    `stdin_path` (null, meaning /dev/null), `grace_seconds` (10.0), `shell`
    (`/bin/sh`) and `limits` (empty, DL-492). status.json is the sole data

@@ -15,13 +15,14 @@ one process that cannot miss the observation, writes it durably.
 
 Duties, in order (ss6a Tier 0):
 
-1. Own session via setsid() (tolerated if the spawner already made us a leader). The
-   command child gets its OWN pgid via ``process_group=0`` at spawn, so kill(-pgid)
-   never kills the recorder before it records (DL-41a).
-2. Durably write ``spawn.json`` (run_dir): run/job identity, wrapper and command (pid,
-   start-time) tokens, command pgid, boot_id, started_at. Every record uses the same
-   liturgy: temp file in the same directory, fsync(file), rename, fsync(directory). The
-   run dir must be on a local filesystem (rename-over-NFS has ambiguous crash semantics).
+1. Read the spec, the first line of stdin, with unbuffered reads; the same pipe is then the
+   lifeline and carries the engine's inputs (DL-575). It moves to a close-on-exec
+   descriptor and descriptor 0 reads /dev/null. Own session via setsid() (tolerated if the
+   spawner already made us a leader). The command child gets its OWN pgid via
+   ``process_group=0`` at spawn, so kill(-pgid) never kills the recorder before it
+   records (DL-41a).
+2. Open the job's files, then read the pipe once: a ``kill`` line or the EOF already there
+   starts no command, and ``status.json`` records the stop (DL-575).
 3. Spawn ``<shell> -c <command>`` (default /bin/sh, DL-492) with the DSL41_RUN env tag (base64url JSON: run_id,
    job, run_number, boot_id). The tag is FORENSICS ONLY (DL-41a). The spec's ``env``
    carries the engine's DSL41_COOKIE to the command and its children; on Linux the engine
@@ -30,29 +31,37 @@ Duties, in order (ss6a Tier 0):
    leader's identity is the (pid, start-time) tuple, ``proc_start_token`` /
    ``start_tokens_match`` (runner_procid), +/-2s on macOS's 1-second ``ps -o lstart=``,
    tick-exact on Linux.
-4. Portable event loop: SIGCHLD self-pipe + select over {self-pipe, lifeline}. The pipe is
+4. Durably write ``spawn.json`` (run_dir): run/job identity, wrapper and command (pid,
+   start-time) tokens, command pgid, boot_id, started_at. Every record uses the same
+   liturgy: temp file in the same directory, fsync(file), rename, fsync(directory). The
+   run dir must be on a local filesystem (rename-over-NFS has ambiguous crash semantics).
+5. Portable event loop: SIGCHLD self-pipe + select over {self-pipe, lifeline}. The pipe is
    also the interpreter's wakeup fd, so a SIGCHLD delivered just before the select still
    wakes it. On EVERY wakeup, whichever descriptor woke it, observe the command's exit,
-   then read the lifeline (DL-544). An exit seen while the lifeline is still open at that
-   read is the command's own: the engine outlived it. With the lifeline lost, any exit
-   belongs to the engine's loss and is recorded as "parent lost" (DL-503). The limit: an
-   own exit that the engine's death follows before the lifeline read is "parent lost" too,
-   and the engine's interruption rule reruns or holds it (docs/runner-design.md ss7).
-5. On child exit with the lifeline open: observe with waitid(WNOWAIT), which narrows the
+   then read the lifeline (DL-544). A ``signal`` line sends its signals to the command's
+   process, in order, and the command runs on. A ``kill`` line or the EOF stops the
+   command (duty 7). An exit seen while the lifeline is still open at that read is the
+   command's own: the engine outlived it. The limit: an own exit that the engine's death
+   follows before the lifeline read is "parent lost", and the engine's interruption rule
+   reruns or holds it (docs/runner-design.md ss7).
+6. On child exit with the lifeline open: observe with waitid(WNOWAIT), which narrows the
    observe-to-record hole to a few syscalls, durably write ``status.json``, then reap.
-6. On lifeline EOF (the parent died, kill -9 included, since the kernel closes fds):
-   take an exit already there, looking once more if the first look saw none (DL-544),
-   or SIGTERM the command pgid, grace, SIGKILL; write
-   ``status.json`` outcome=terminated cause="parent lost" with the command's end in
-   ``observed``, exit. Engine death thus terminates AND records the jobs with no polling
-   and no Linux-only mechanism.
+7. On a ``kill`` line or the lifeline's EOF (the parent died, kill -9 included, since the
+   kernel closes fds): take an exit already there, looking once more if the first look saw
+   none (DL-544), or run the attempt's one stop sequence on the command's group: the
+   line's signals five seconds apart, or TERM, grace, KILL for the EOF. The leader stays
+   unreaped throughout; after its exit the sequence ends as soon as the group has no live
+   member (DL-575). Write ``status.json`` outcome=terminated, cause "kill requested" or
+   "parent lost", with the command's end in ``observed``, then reap and exit. Engine death
+   thus terminates AND records the jobs with no Linux-only mechanism.
 
 status.json outcomes (frozen in docs/wrapper-protocol.md):
   exited(exit_code) | signaled(signal) -- how the command itself ended: the lifeline was
                                           open at the read after the exit was seen (DL-544);
-  terminated(cause="parent lost")      -- the lifeline was lost at that read: the wrapper
-                                          killed the command on EOF, or took its exit into
-                                          `observed` (DL-503, DL-544);
+  terminated(cause, observed)          -- "parent lost": the lifeline was lost at that read;
+                                          "kill requested": a `kill` line came first. The
+                                          wrapper took the exit into `observed` or stopped
+                                          the command (DL-503, DL-544, DL-575);
   spawn_failed(error)                  -- the command's stdin, stdout or stderr could
                                           not be opened, the selected shell could not execute,
                                           or a child limit could not be set (DL-150, DL-492).
@@ -68,9 +77,10 @@ run. The DL-41a accepted cases (-9 of the wrapper alone, or of the whole tree at
 are detected at reconciliation.
 
 Test scaffolding: the DSL41_WRAPPER_TEST_PAUSE env var names comma-separated pause points
-({pre_spawn, post_spawn_pre_record, post_record, post_observe_pre_lifeline,
+({pre_read, pre_spawn, post_spawn_pre_record, post_record, post_observe_pre_lifeline,
 post_wait_pre_status, post_status_pre_reap}); the wrapper SIGSTOPs itself at each so the
-kill-matrix tests (DL-42 item 8) can freeze it at a phase boundary.
+kill-matrix tests (DL-42 item 8) can freeze it at a phase boundary. pre_read holds it before
+it reads its spec line, so a large spec stays in the spawner's buffer (DL-575).
 post_observe_pre_lifeline sits between the exit look and the lifeline read and is passed
 on every wakeup (DL-544). Absent the variable the hook is inert.
 The DL-42 "post-fork pre-exec" boundary is not portably hookable from Python;
@@ -79,8 +89,9 @@ not".
 
 Wrapper input is frozen in docs/wrapper-protocol.md §2 and §4.6. Unknown keys,
 noncanonical run ids, invalid job components, mistyped values and NUL strings refuse
-before durable effects. Readable non-object JSON exits 2; malformed JSON or missing
-required keys exits 1 (DL-444). The wrapper defaults stdin and grace under §4.6.
+before durable effects; spec version 1 is refused by name as retired (DL-575). Readable
+non-object JSON exits 2; malformed JSON or missing required keys exits 1 (DL-444). The
+wrapper defaults stdin and grace under §4.6.
 Exit 0 notifies a status record; exit 3 reports a spawn or status record that could not be
 built or written (DL-229, DL-502).
 status.json is the sole outcome channel.
@@ -89,6 +100,7 @@ status.json is the sole outcome channel.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
@@ -100,7 +112,7 @@ import subprocess
 import sys
 import time
 from functools import partial
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 # DL-72: the shared process-identity helpers live in a sibling stdlib-only module.
 # sys.path[0] is this file's directory under file-path execution, except with
@@ -119,8 +131,10 @@ if _PROCID_DIR_ADDED:
     sys.path.insert(0, _PROCID_DIR)
 if TYPE_CHECKING:
     from dsl41.runner_procid import (
+        SPEC_VERSION,
         SPOOL_VERSION,
         current_boot_id,
+        group_may_have_live_member,
         invocation_tag,
         durable_write_json,
         killpg_quiet,
@@ -129,8 +143,10 @@ if TYPE_CHECKING:
     )
 else:
     from runner_procid import (  # noqa: E402
+        SPEC_VERSION,
         SPOOL_VERSION,
         current_boot_id,
+        group_may_have_live_member,
         invocation_tag,
         durable_write_json,
         killpg_quiet,
@@ -227,11 +243,194 @@ def _reap(child: subprocess.Popen[bytes]) -> None:
     child.wait()  # zombie after a WNOWAIT observation; immediate if reaped
 
 
-def _lifeline_lost(fd: int) -> bool:
-    """True when the lifeline is at EOF: its write end is closed (DL-503). Never blocks:
-    an open lifeline with nothing to read is not lost."""
-    readable, _, _ = select.select([fd], [], [], 0)
-    return bool(readable) and os.read(fd, 1) == b""
+def _note(text: str) -> None:
+    """One line on stderr. `os.write`, not `print`: a buffered line that failed to write would
+    fail again when the interpreter flushes stderr at exit, and turn exit 3 into 120. A
+    diagnostic that cannot be written changes nothing."""
+    with contextlib.suppress(OSError):
+        os.write(2, f"runner_wrapper: {text}\n".encode(errors="replace"))
+
+
+def _read_spec(fd: int) -> tuple[bytes, bytes, bool]:
+    """The spec, the pipe's first line, read without a buffer that could swallow what follows
+    (DL-575): the bytes before the first newline, the bytes after it, which begin the next
+    line, and whether the pipe reached its EOF. The EOF also ends a line."""
+    data = bytearray()
+    while b"\n" not in data:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            return bytes(data), b"", True
+        data += chunk
+    line, _, rest = bytes(data).partition(b"\n")
+    return line, rest, False
+
+
+#: the two inputs a line can carry after the spec (DL-575)
+Verb = Literal["signal", "kill"]
+
+
+def _parse_input(line: bytes) -> tuple[Verb, tuple[int, ...]] | None:
+    """One line after the spec: an object with exactly one key, `signal` with a list of signal
+    numbers, or `kill` with a list that ends with KILL. The numbers are positive signals of
+    this host. Any other line is ignored with one line on stderr (DL-575), a line nested too
+    deep for the decoder included."""
+    try:
+        doc = json.loads(line.decode("utf-8"))
+    except (ValueError, RecursionError):  # UnicodeDecodeError is a ValueError
+        doc = None
+    if isinstance(doc, dict) and len(doc) == 1:
+        [(verb, numbers)] = doc.items()
+        if (
+            verb in ("signal", "kill")
+            and isinstance(numbers, list)
+            and numbers
+            and all(_is_wire_int(n) and n > 0 and n in signal.valid_signals() for n in numbers)
+            and (verb == "signal" or numbers[-1] == signal.SIGKILL)
+        ):
+            return verb, tuple(numbers)
+    _note(f"input line ignored: {line[:200]!r}")
+    return None
+
+
+class _Channel:
+    """The pipe from the engine after the spec: lines of inputs, then its EOF (DL-575). The
+    descriptor is nonblocking and close-on-exec; `pending` holds a line that has not ended."""
+
+    def __init__(self, fd: int, pending: bytes, eof: bool) -> None:
+        self.fd, self.pending, self.eof = fd, pending, eof
+
+    def read(self) -> list[tuple[Verb, tuple[int, ...]]]:
+        """The inputs of the lines that have ended, in order, read without blocking. A line may
+        arrive in pieces; the EOF ends the last one. `eof` says when the pipe is at its end."""
+        while not self.eof:
+            try:
+                chunk = os.read(self.fd, 65536)
+            except BlockingIOError:
+                break
+            if chunk:
+                self.pending += chunk
+            else:
+                self.eof = True
+        *lines, self.pending = self.pending.split(b"\n")
+        if self.eof and self.pending:
+            lines.append(self.pending)
+            self.pending = b""
+        return [parsed for line in lines if (parsed := _parse_input(line)) is not None]
+
+
+#: the record's cause for a stop the pipe's EOF started (DL-503)
+LIFELINE_CAUSE: Final = "parent lost"
+#: the record's cause for a stop a `kill` line started (DL-575)
+KILL_CAUSE: Final = "kill requested"
+#: the seconds between the signals of a `kill` line (DL-462)
+KILL_RUNG_S: Final = 5.0
+#: how often a stop sequence looks at the command's group after the leader's exit: other
+#: members' exits give the wrapper no SIGCHLD (DL-575)
+GROUP_LOOK_S: Final = 0.1
+
+
+def _stop_of(
+    inputs: list[tuple[Verb, tuple[int, ...]]],
+    channel: _Channel,
+    leader: int | None,
+) -> tuple[str, tuple[tuple[float, int], ...] | None] | None:
+    """The stop that `inputs` and the pipe's EOF start, as (cause, the `kill` line's signals
+    with their times), or None. The first `kill` line wins over an EOF after it, and later
+    lines change nothing. A `signal` line before the stop sends its signals to `leader`, the
+    command's process, in order. With no command running (none yet, or its exit seen) or
+    after the stop, the line is ignored, and a signal that cannot be sent (EPERM after the
+    command took another uid) is skipped; each with one line on stderr (DL-575)."""
+    stop: tuple[str, tuple[tuple[float, int], ...] | None] | None = None
+    for verb, numbers in inputs:
+        if verb == "kill":
+            if stop is None:
+                stop = KILL_CAUSE, tuple((i * KILL_RUNG_S, n) for i, n in enumerate(numbers))
+        elif stop is not None:
+            _note(f"signal line ignored: a stop sequence runs ({list(numbers)})")
+        elif leader is None:
+            _note(f"signal line ignored: no command runs ({list(numbers)})")
+        else:
+            for number in numbers:
+                try:
+                    os.kill(leader, number)
+                except OSError as exc:
+                    _note(f"signal {number} not sent: {exc}")
+    if stop is None and channel.eof:
+        stop = LIFELINE_CAUSE, None
+    return stop
+
+
+def _signal_group(pgid: int, number: int) -> None:
+    """Send `number` to the command's group. Where the group cannot be signalled, the leader
+    alone gets it and a failure there is ignored: macOS answers EPERM for a group whose only
+    member is the unreaped leader, and the proof of that runs `ps` (DL-502)."""
+    try:
+        killpg_quiet(pgid, number)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.kill(pgid, number)
+
+
+def _wait(self_pipe_r: int, channel: _Channel, timeout_s: float | None, *, chld: bool) -> None:
+    """One wait of a stop sequence: until a line, the pipe's EOF, `timeout_s` or, with `chld`,
+    a SIGCHLD. After the leader's exit a SIGCHLD ends no wait: the `ps` of a group look raises
+    one of its own (macOS). An input changes nothing, since an attempt has one stop sequence;
+    a `signal` line is ignored with one line on stderr (DL-575)."""
+    watched = [] if channel.eof else [channel.fd]
+    if chld:
+        watched.append(self_pipe_r)
+    ready, _, _ = select.select(watched, [], [], timeout_s)
+    _drain(self_pipe_r)
+    if channel.fd in ready:
+        for verb, numbers in channel.read():
+            if verb == "signal":
+                _note(f"signal line ignored: a stop sequence runs ({list(numbers)})")
+
+
+def _stop_sequence(
+    child: subprocess.Popen[bytes],
+    self_pipe_r: int,
+    channel: _Channel,
+    plan: tuple[tuple[float, int], ...],
+) -> tuple[dict[str, Any], str]:
+    """The attempt's one stop sequence (DL-575): each (seconds from the start, signal) of
+    `plan` to the command's group, and the command's end with the time its exit was observed.
+
+    The leader stays unreaped throughout, so its pid and its group id cannot pass to another
+    process. While the leader lives, a wait ends by its exit (SIGCHLD through the self-pipe)
+    or at the next signal's time. After its exit the sequence goes on while the group may hold
+    a live member, looking every `GROUP_LOOK_S`, and ends as soon as it holds none. After the
+    last signal it waits for the leader's exit alone. Where `os.waitid` is missing (macOS
+    before Python 3.13) the observation reaps the leader, which frees its pid and group id:
+    there the sequence ends at the leader's exit and signals nothing after it."""
+    start = time.monotonic()
+    observed: dict[str, Any] | None = None
+    ended_at = ""
+    for at_s, number in plan:
+        while True:
+            if observed is None:
+                observed, ended_at = _observe_exit(child), utc_now_iso()
+            if observed is not None and (
+                not hasattr(os, "waitid") or not group_may_have_live_member(child.pid)
+            ):
+                return observed, ended_at
+            remaining = start + at_s - time.monotonic()
+            if remaining <= 0:
+                break
+            if observed is not None:
+                remaining = min(remaining, GROUP_LOOK_S)
+            _wait(self_pipe_r, channel, remaining, chld=observed is None)
+        _signal_group(child.pid, number)
+    while observed is None:
+        observed, ended_at = _observe_exit(child), utc_now_iso()
+        if observed is None:
+            _wait(self_pipe_r, channel, None, chld=True)
+    return observed, ended_at
+
+
+def _eof_plan(grace_s: float) -> tuple[tuple[float, int], ...]:
+    """The stop sequence of the pipe's EOF: TERM, then KILL after the grace (DL-575)."""
+    return ((0.0, signal.SIGTERM), (grace_s, signal.SIGKILL))
 
 
 def _drain(fd: int) -> None:
@@ -252,52 +451,6 @@ def _restore_default_signals() -> None:
         signal.signal(sig, signal.SIG_DFL)
 
 
-def _await_exit_after_kill(
-    child: subprocess.Popen[bytes], self_pipe_r: int, grace_s: float
-) -> dict[str, Any]:
-    """SIGTERM the command pgid, wait up to grace_s (waking on SIGCHLD via the self-pipe),
-    then SIGKILL and wait unconditionally (an unkillable process still exits on SIGKILL;
-    D-state is the machine's problem)."""
-    killpg_quiet(child.pid, signal.SIGTERM)
-    deadline = time.monotonic() + grace_s
-    while True:
-        observed = _observe_exit(child)
-        if observed is not None:
-            return observed
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        ready, _, _ = select.select([self_pipe_r], [], [], remaining)
-        if ready:
-            _drain(self_pipe_r)
-    killpg_quiet(child.pid, signal.SIGKILL)
-    while True:
-        observed = _observe_exit(child)
-        if observed is not None:
-            return observed
-        select.select([self_pipe_r], [], [], 0.05)
-        _drain(self_pipe_r)
-
-
-def _end_leader_alone(child: subprocess.Popen[bytes], self_pipe_r: int) -> dict[str, Any]:
-    """Take the leader's exit, signalling the leader alone with SIGKILL while it lives and
-    ignoring a failure of that signal, then wait for it. Used where the group kill failed
-    (DL-502); it never reaps."""
-    observed = _observe_exit(child)
-    if observed is not None:
-        return observed
-    try:
-        os.kill(child.pid, signal.SIGKILL)
-    except OSError:
-        pass
-    while True:
-        observed = _observe_exit(child)
-        if observed is not None:
-            return observed
-        select.select([self_pipe_r], [], [], 0.05)
-        _drain(self_pipe_r)
-
-
 def _is_wire_int(value: object) -> bool:
     """A JSON integer: `true` is not one (DL-151)."""
     return isinstance(value, int) and not isinstance(value, bool)
@@ -308,13 +461,21 @@ def _spec_refusal(spec: dict[str, Any]) -> str | None:
 
     Non-object JSON, unknown fields, noncanonical run ids, invalid job components,
     mistyped fields and NUL strings refuse. Missing keys retain the §4.6 exit-1 path;
-    stdin and grace retain their defaults. `version` must be the integer 1 (`true` and `1.0` are refused). A present
-    `lifeline_fd` must be an integer and a present `grace_seconds` a finite number of zero
-    or more; a boolean is neither, and an integer too large for a float is out of range
-    (DL-229). A mistyped value fails before `spawn.json` exists. An absent `lifeline_fd`
-    stays the exit-1 missing key of ss4 step 6."""
+    stdin and grace retain their defaults. `version` must be the integer 2 (`true` and
+    `2.0` are refused); version 1 is refused by name as retired, before its `lifeline_fd`
+    could read as an unknown field (DL-575). A present `grace_seconds` must be a finite
+    number of zero or more; a boolean is not one, and an integer too large for a float is
+    out of range (DL-229). A mistyped value fails before `spawn.json` exists."""
     if not isinstance(spec, dict):
         return "spec is not an object"
+    version = spec.get("version")
+    if _is_wire_int(version) and version == 1:
+        return (
+            "wrapper input spec version 1 is retired (DL-575): the spec is the first line of"
+            " stdin, and stdin is the lifeline"
+        )
+    if not (_is_wire_int(version) and version == SPEC_VERSION):
+        return f"unsupported spec version {version!r}"
     allowed = {
         "version",
         "run_id",
@@ -322,7 +483,6 @@ def _spec_refusal(spec: dict[str, Any]) -> str | None:
         "run_number",
         "command",
         "run_dir",
-        "lifeline_fd",
         "stdout_path",
         "stderr_path",
         "stdin_path",
@@ -334,11 +494,6 @@ def _spec_refusal(spec: dict[str, Any]) -> str | None:
     unknown = spec.keys() - allowed
     if unknown:
         return f"unknown spec fields: {', '.join(sorted(unknown))}"
-    version = spec.get("version")
-    if not (_is_wire_int(version) and version == SPOOL_VERSION):
-        return f"unsupported spec version {version!r}"
-    if "lifeline_fd" in spec and not _is_wire_int(spec["lifeline_fd"]):
-        return f"lifeline_fd is not an integer: {spec['lifeline_fd']!r}"
     if "run_number" in spec and not _is_wire_int(spec["run_number"]):
         return f"run_number is not an integer: {spec['run_number']!r}"
     for name in ("run_id", "job", "command", "run_dir", "stdout_path", "stderr_path", "stdin_path"):
@@ -400,11 +555,17 @@ def _spec_refusal(spec: dict[str, Any]) -> str | None:
 
 
 def main() -> int:
-    spec = json.load(sys.stdin)
-    # repoint stdin at /dev/null: nothing downstream may re-read the spec fd
+    _test_pause("pre_read")
+    line, pending, eof = _read_spec(0)
+    # duty 1 (DL-575): the pipe stays the lifeline on a close-on-exec descriptor, and
+    # descriptor 0 reads /dev/null, so nothing the wrapper starts inherits the pipe
+    lifeline_fd = os.dup(0)
     devnull = os.open(os.devnull, os.O_RDONLY)
     os.dup2(devnull, 0)
     os.close(devnull)
+    os.set_blocking(lifeline_fd, False)
+    channel = _Channel(lifeline_fd, pending, eof)
+    spec = json.loads(line.decode("utf-8"))
     refusal = _spec_refusal(spec)
     if refusal is not None:
         print(f"runner_wrapper: {refusal}", file=sys.stderr)
@@ -418,8 +579,11 @@ def main() -> int:
     for sig in _RECORDER_IGNORED:
         signal.signal(sig, signal.SIG_IGN)
 
+    # every key read with no default is read now, before any spool record (§4 step 6)
     run_dir: str = spec["run_dir"]
-    lifeline_fd: int = spec["lifeline_fd"]
+    command: str = spec["command"]
+    stdout_path: str = spec["stdout_path"]
+    stderr_path: str = spec["stderr_path"]
     identity = {
         "run_id": spec["run_id"],
         "job": spec["job"],
@@ -455,25 +619,31 @@ def main() -> int:
         # vendor APPENDS; 0600 at create, since job output may carry anything
         return os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "ab")
 
+    grace_s = float(spec.get("grace_seconds", 10.0))
+    early: tuple[str, tuple[tuple[float, int], ...] | None] | None = None
     _test_pause("pre_spawn")
     try:
         with (
-            _open_append_0600(spec["stdout_path"]) as stdout_f,
-            _open_append_0600(spec["stderr_path"]) as stderr_f,
+            _open_append_0600(stdout_path) as stdout_f,
+            _open_append_0600(stderr_path) as stderr_f,
             open(spec.get("stdin_path") or os.devnull, "rb") as stdin_f,
         ):
-            child = subprocess.Popen(
-                [spec.get("shell", "/bin/sh"), "-c", spec["command"]],
-                stdin=stdin_f,
-                stdout=stdout_f,
-                stderr=stderr_f,
-                env=env,
-                process_group=0,  # duty 1: the command's OWN pgid, not ours
-                close_fds=True,
-                preexec_fn=partial(
-                    _prepare_process_child, spec.get("limits", ())
-                ),  # single-threaded
-            )
+            # duty 2 (DL-575): a stop that arrived while the files opened starts no command
+            early = _stop_of(channel.read(), channel, None)
+            child: subprocess.Popen[bytes] | None = None
+            if early is None:
+                child = subprocess.Popen(
+                    [spec.get("shell", "/bin/sh"), "-c", command],
+                    stdin=stdin_f,
+                    stdout=stdout_f,
+                    stderr=stderr_f,
+                    env=env,
+                    process_group=0,  # duty 1: the command's OWN pgid, not ours
+                    close_fds=True,
+                    preexec_fn=partial(
+                        _prepare_process_child, spec.get("limits", ())
+                    ),  # single-threaded
+                )
     except (*_IO_FAILURE, subprocess.SubprocessError) as exc:
         error = str(exc)
         if isinstance(exc, subprocess.SubprocessError):
@@ -491,6 +661,24 @@ def main() -> int:
             )
         except _IO_FAILURE as write_exc:
             print(f"runner_wrapper: spawn AND record failed: {write_exc}", file=sys.stderr)
+            return 3
+        return 0
+    if child is None:
+        assert early is not None  # no command: the stop came first
+        try:
+            durable_write_json(
+                os.path.join(run_dir, "status.json"),
+                {
+                    "version": SPOOL_VERSION,
+                    **identity,
+                    "outcome": "terminated",
+                    "cause": early[0],
+                    "observed": None,
+                    "ended_at": utc_now_iso(),
+                },
+            )
+        except _IO_FAILURE as exc:
+            _note(f"status.json write failed: {exc}")
             return 3
         return 0
 
@@ -511,17 +699,12 @@ def main() -> int:
         }
         durable_write_json(os.path.join(run_dir, "spawn.json"), spawn_record)
     except _IO_FAILURE as exc:
-        # cannot promise observability without the spawn record: kill what we started,
-        # still try to record the outcome, and exit loudly (DL-502). Ending the group can
-        # raise when `ps` is what failed (macOS answers EPERM for a group that holds only
-        # the exited leader, and the proof of absence runs `ps`), so the leader is then
-        # ended alone. The stderr line comes last: its failure must not stop the cleanup.
-        try:
-            kill_observed = _await_exit_after_kill(
-                child, self_pipe_r, float(spec.get("grace_seconds", 10.0))
-            )
-        except _IO_FAILURE:
-            kill_observed = _end_leader_alone(child, self_pipe_r)
+        # cannot promise observability without the spawn record: end what we started with
+        # the EOF's stop sequence, still try to record the outcome, and exit loudly
+        # (DL-502, DL-575). Where the group cannot be signalled the leader is signalled
+        # alone (`_signal_group`). The stderr line comes last: its failure must not stop
+        # the cleanup.
+        kill_observed, ended_at = _stop_sequence(child, self_pipe_r, channel, _eof_plan(grace_s))
         _reap(child)
         try:
             durable_write_json(
@@ -532,47 +715,42 @@ def main() -> int:
                     "outcome": "terminated",
                     "cause": f"spawn record write failed ({exc}); killed",
                     "observed": kill_observed,
-                    "ended_at": utc_now_iso(),
+                    "ended_at": ended_at,
                 },
             )
         except _IO_FAILURE:
             pass  # absence of status.json IS the E7 signal
-        try:
-            # not `print`: a buffered line that failed to write would fail again when the
-            # interpreter flushes stderr at exit, and turn exit 3 into 120
-            os.write(2, f"runner_wrapper: spawn record failed: {exc}\n".encode(errors="replace"))
-        except OSError:
-            pass  # a diagnostic that cannot be written changes nothing
+        _note(f"spawn record failed: {exc}")
         return 3
     _test_pause("post_record")
 
-    grace_s = float(spec.get("grace_seconds", 10.0))
     status: dict[str, Any]
     while True:
         ready, _, _ = select.select([self_pipe_r, lifeline_fd], [], [])
         if self_pipe_r in ready:
             _drain(self_pipe_r)
-        # duty 4 (DL-544): observe the command's exit, then read the lifeline, on every
+        # duty 5 (DL-544): observe the command's exit, then read the lifeline, on every
         # wakeup, whichever descriptor woke the select. A lifeline still open after the
         # exit was seen means the engine outlived it: the exit is the command's own. A
-        # lifeline lost at that read makes any exit the engine's loss (DL-503).
-        observed = _observe_exit(child)
+        # `kill` line or the EOF at that read makes any exit the stop's (DL-503, DL-575).
+        observed, ended_at = _observe_exit(child), utc_now_iso()
         _test_pause("post_observe_pre_lifeline")
-        if _lifeline_lost(lifeline_fd):
-            # duty 6: parent died (EOF fires even under kill -9); the command's end, seen
-            # already or caused by the ladder, is forensics inside the record
+        stop = _stop_of(channel.read(), channel, child.pid if observed is None else None)
+        if stop is not None:
+            # duty 7: the parent died (EOF fires even under kill -9) or asked for the kill;
+            # the command's end, seen already or caused by the stop sequence, is forensics
+            # inside the record
+            cause, kill_plan = stop
             if observed is None:
                 # DL-544: an exit this look observes is taken and its group is not
                 # signalled; a leader that exits after this look can still have its group
-                # signalled by the ladder
-                observed = _observe_exit(child)
+                # signalled by the stop sequence
+                observed, ended_at = _observe_exit(child), utc_now_iso()
             if observed is None:
-                observed = _await_exit_after_kill(child, self_pipe_r, grace_s)
-            status = {
-                "outcome": "terminated",
-                "cause": "parent lost",
-                "observed": observed,  # forensics: how the group died
-            }
+                observed, ended_at = _stop_sequence(
+                    child, self_pipe_r, channel, kill_plan or _eof_plan(grace_s)
+                )
+            status = {"outcome": "terminated", "cause": cause, "observed": observed}
             break
         if observed is not None:
             status = observed  # lifeline open: the command's own exit
@@ -582,7 +760,7 @@ def main() -> int:
     try:
         durable_write_json(
             os.path.join(run_dir, "status.json"),
-            {"version": SPOOL_VERSION, **identity, **status, "ended_at": utc_now_iso()},
+            {"version": SPOOL_VERSION, **identity, **status, "ended_at": ended_at},
         )
     except _IO_FAILURE as exc:
         print(f"runner_wrapper: status.json write failed: {exc}", file=sys.stderr)

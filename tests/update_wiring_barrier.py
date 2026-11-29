@@ -203,7 +203,7 @@ class RerunBarrier(LocalCommandAdapter):
         for _, release in self.pipes.values():
             release.write(b"r")
         for launch in self.all_launches.values():
-            launch.close_lifeline()
+            launch.release()
 
     @property
     def open_fifos(self) -> list[str]:

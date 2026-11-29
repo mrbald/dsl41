@@ -58,7 +58,7 @@ from dsl41.canon import (
     is_wire_int,
 )
 from dsl41.ir import ExecSpec, FwSpec, JobIR
-from dsl41.runner_procid import SPOOL_VERSION, fsync_dir, spool_version_supported, write_all
+from dsl41.runner_procid import SPEC_VERSION, fsync_dir, spool_version_supported, write_all
 from dsl41.runner_config import FW_DEFAULT_INTERVAL_S, GRACE_TERM_S
 from dsl41.runner_clock import Clock, EngineError
 from dsl41.runner_ledger import Proof
@@ -129,40 +129,67 @@ class Launch:
     #: the attempt's spool directory, where `spawn.json` appears
     spool: Path | None = None
     proc: asyncio.subprocess.Process | None = None
-    #: True once the wrapper has its whole spec: from then on it may launch the command
-    spec_sent: bool = False
-    #: the lifeline's write end while this process holds it
-    lifeline_w: int | None = None
+    #: True once the spec line was handed to the transport
+    spec_written: bool = False
+    #: the wrapper's stdin while this process holds it: its first line is the spec, and after
+    #: it the pipe is the lifeline (DL-575)
+    lifeline: asyncio.StreamWriter | None = None
     aborted: bool = False
     wait_for_spawn: bool = False
+    #: True once `abort` killed a wrapper that had launched nothing
+    killed: bool = False
+
+    @property
+    def spec_sent(self) -> bool:
+        """Whether the whole spec line reached the kernel: written, and no byte of it left in
+        the transport's buffer. Until then the wrapper cannot hold the line's newline, its last
+        byte, so it has launched nothing (DL-359, DL-575). A lifeline this process closed was
+        closed after the line was delivered; a killed wrapper got no line."""
+        if not self.spec_written or self.killed:
+            return False
+        return self.lifeline is None or self.lifeline.transport.get_write_buffer_size() == 0
+
+    def release(self) -> bool:
+        """The one decision on the wrapper's stdin, for every way a launch lets go of it: the
+        tier's stop (`abort`), a cancel anywhere in the launch, a failed write and the launch's
+        end (DL-359, DL-575). While no byte or not every byte of the spec line reached the
+        kernel, the wrapper has launched nothing: it is killed and the transport dropped, so it
+        can be reaped at once. Once the whole line reached the kernel the pipe is closed: the
+        wrapper starts no command or runs its stop sequence, and records it. True means the
+        wrapper was killed."""
+        if self.proc is None:
+            return False
+        if not self.killed and not self.spec_sent:
+            self.killed = True
+            with contextlib.suppress(ProcessLookupError):
+                self.proc.kill()
+            if self.lifeline is not None:
+                self.lifeline.transport.abort()  # drops the queued tail; the pipe is gone
+                self.lifeline = None
+        if self.lifeline is not None:
+            self.lifeline.close()
+            self.lifeline = None
+        return self.killed
 
     def abort(self) -> bool:
         """Stop the wrapper before the tier has seen `spawn.json` (the tier's `kill_wrapper`).
-        Before the spec is sent the wrapper has launched nothing and is killed (DL-359). After
-        it, a `spawn.json` already written names the command, and the adapter's next poll
-        posts it, so the tier's ladder stops it; with none, the wrapper may be launching, so
-        the lifeline is closed: the wrapper then ends what it launched and records it, as at
-        engine death. A selected KILLJOB instead keeps the lifeline until spawn observation
-        starts its ladder (DL-462). True means that launch is still pending. A wrapper not
-        yet spawned is stopped by the adapter as soon as it exists."""
+        Until the whole spec line reached the kernel `release` kills the wrapper, which has
+        launched nothing (DL-359, DL-575). After it, a `spawn.json` already written names the
+        command, and the adapter's next poll posts it, so the tier's ladder stops it. A
+        selected KILLJOB keeps the lifeline until spawn observation starts its ladder (DL-462).
+        Otherwise `release` closes the lifeline: the wrapper starts no command, or ends what it
+        launched, and records it, as at engine death. True means that launch is still pending.
+        A wrapper not yet spawned is stopped by the adapter as soon as it exists."""
         self.aborted = True
         if self.proc is None:
             return False
-        if not self.spec_sent:
-            with contextlib.suppress(ProcessLookupError):
-                self.proc.kill()
-            return False
-        if self.wait_for_spawn:
-            return self.proc.returncode is None
-        if self.spool is not None and (self.spool / "spawn.json").exists():
-            return False
-        self.close_lifeline()
+        if self.spec_sent:
+            if self.wait_for_spawn:
+                return self.proc.returncode is None
+            if self.spool is not None and (self.spool / "spawn.json").exists():
+                return False
+        self.release()
         return False
-
-    def close_lifeline(self) -> None:
-        if self.lifeline_w is not None:
-            os.close(self.lifeline_w)
-            self.lifeline_w = None
 
 
 @runtime_checkable
@@ -336,7 +363,7 @@ def _build_run_spec(
     *,
     grace_seconds: float,
 ) -> tuple[Path, dict[str, Any]]:
-    """Build the live CMD wrapper input except the caller's lifeline_fd (ss6a, DL-492)."""
+    """Build the live CMD wrapper input (ss6a, DL-492, DL-575)."""
     # wire_from_profile gives the live CMD adapter a run root (spec-wiring 2b).
     assert ctx.run_root is not None
     spec_ir = job_ir.exec_
@@ -378,7 +405,7 @@ def _build_run_spec(
             defaults={"std_out_file": str(out), "std_err_file": str(err)},
         )
     spec = {
-        "version": SPOOL_VERSION,
+        "version": SPEC_VERSION,
         # the engine's mint when there is one (PR-36a); the local fallback covers only a caller
         # with no journal (AdapterContext). `is None`, not falsy: an empty-string id, which the
         # journal gates refuse, must fail loudly downstream
@@ -442,10 +469,12 @@ class LocalCommandAdapter:
     runs it with -c; the child applies job limits before exec.
     PENDING: E5 vendor parity for profile failure.
 
-    The attempt tier stops the command (`stop_ladder`, `Launch.abort`). A cancel before the spec
-    reaches the wrapper SIGKILLs the wrapper, which has launched nothing. The lifeline write end
-    lives in this process ONLY and is closed in a finally: engine death EOFs every wrapper
-    (tethered semantics, ss6a)."""
+    The attempt tier stops the command (`stop_ladder`, `Launch.abort`). `Launch.release` decides
+    for every way out of a launch: before the whole spec line reached the kernel it SIGKILLs the
+    wrapper, which has launched nothing, and after it it closes the pipe. The wrapper's stdin is its
+    one channel: the spec line, then the lifeline (DL-575). Its write end lives in this
+    process ONLY and is closed in a finally: engine death EOFs every wrapper (tethered
+    semantics, ss6a)."""
 
     def __init__(self, *, grace_seconds: float = GRACE_TERM_S) -> None:
         self.grace_seconds = grace_seconds
@@ -459,8 +488,9 @@ class LocalCommandAdapter:
         and decides the outcome; this method only observes. Every spool record must name this
         attempt's run id (DL-118).
 
-        Cancelled, the engine is leaving: the lifeline is closed, so the wrapper ends its
-        command and records it as at engine death, and the wait for that is bounded."""
+        Cancelled, the engine is leaving: `Launch.release` kills a wrapper that has not got
+        its whole spec line, which is reaped at once, or closes the lifeline, so the wrapper
+        ends its command and records it as at engine death, and the wait for that is bounded."""
         run_dir, spec = _build_run_spec(job_ir, run_number, ctx, grace_seconds=self.grace_seconds)
         if not launch.aborted:
             try:
@@ -469,9 +499,7 @@ class LocalCommandAdapter:
                 launch.observer.spawn_failed(f"output preparation failed: {exc}")
                 return
         run_id = str(spec["run_id"])
-        lifeline_r, launch.lifeline_w = os.pipe()
         try:
-            spec["lifeline_fd"] = lifeline_r
             # the wrapper carries the attempt's cookie too; every reading of what is left leaves
             # it out by the pid `spawn.json` names (docs/wrapper-protocol.md)
             cookie = ctx.env.get(_procid.COOKIE_ENV)
@@ -480,7 +508,6 @@ class LocalCommandAdapter:
                     sys.executable,
                     str(_WRAPPER_PATH),
                     stdin=asyncio.subprocess.PIPE,
-                    pass_fds=(lifeline_r,),
                     env={
                         **inherited_environment(
                             os.environ if ctx.startup_env is None else ctx.startup_env
@@ -491,32 +518,40 @@ class LocalCommandAdapter:
             except OSError as exc:
                 launch.observer.spawn_failed(f"wrapper spawn failed: {exc}")
                 return
-            finally:
-                os.close(lifeline_r)
             launch.proc = proc
+            assert proc.stdin is not None
+            launch.lifeline = proc.stdin  # the one channel to the wrapper (DL-575)
             if launch.aborted:
-                # a stop before the wrapper existed: it has the spec of nothing yet (DL-359)
-                await self._stop_unlaunched(proc)
+                # a stop before the wrapper existed: no byte of the spec is written (DL-359)
+                launch.release()
+                await proc.wait()
                 launch.observer.wrapper_exited(None)
                 return
             try:
-                assert proc.stdin is not None
-                proc.stdin.write(json.dumps(spec).encode("utf-8"))
+                # one line: JSON escapes every newline inside a string (DL-575)
+                proc.stdin.write(json.dumps(spec).encode("utf-8") + b"\n")
+                launch.spec_written = True
                 await proc.stdin.drain()
-                proc.stdin.close()
             except OSError as exc:
+                # the wrapper left before it read its spec; a stop's kill drops the transport,
+                # so it never ends here
+                launch.release()
                 await proc.wait()
                 launch.observer.spawn_failed(f"wrapper spawn failed: {exc}")
                 return
-            except asyncio.CancelledError:
-                await self._stop_unlaunched(proc)
-                raise
-            launch.spec_sent = True
             if launch.aborted:
                 launch.abort()  # the stop came while the spec was on its way
             await self._watch(run_dir, run_id, proc, launch)
+        except asyncio.CancelledError:
+            # the engine is leaving: a wrapper killed by `release` is reaped at once; one that
+            # holds its spec line ends its command at the closed lifeline, in a bounded wait
+            if launch.proc is not None:
+                exited = asyncio.ensure_future(launch.proc.wait())
+                bound = None if launch.release() else self.grace_seconds + SPOOL_EXIT_MARGIN_S
+                await asyncio.wait({exited}, timeout=bound)
+            raise
         finally:
-            launch.close_lifeline()
+            launch.release()
 
     async def _watch(
         self, run_dir: Path, run_id: str, proc: asyncio.subprocess.Process, launch: Launch
@@ -524,18 +559,13 @@ class LocalCommandAdapter:
         """Poll for `spawn.json` while the wrapper runs, then read its record."""
         exited = asyncio.ensure_future(proc.wait())
         spawn: dict[str, Any] | None = None
-        try:
-            while spawn is None and not exited.done():
-                spawn = spool_record(run_dir / "spawn.json", run_id)
-                if spawn is not None:
-                    launch.observer.spawn_recorded(spawn)
-                else:
-                    await asyncio.wait({exited}, timeout=SPOOL_POLL_S)
-            await asyncio.wait({exited})
-        except asyncio.CancelledError:
-            launch.close_lifeline()
-            await asyncio.wait({exited}, timeout=self.grace_seconds + SPOOL_EXIT_MARGIN_S)
-            raise
+        while spawn is None and not exited.done():
+            spawn = spool_record(run_dir / "spawn.json", run_id)
+            if spawn is not None:
+                launch.observer.spawn_recorded(spawn)
+            else:
+                await asyncio.wait({exited}, timeout=SPOOL_POLL_S)
+        await asyncio.wait({exited})
         if spawn is None:
             spawn = spool_record(run_dir / "spawn.json", run_id)
             if spawn is not None:
@@ -545,19 +575,6 @@ class LocalCommandAdapter:
             launch.observer.status_recorded(status)
         else:
             launch.observer.wrapper_exited(spawn)
-
-    @staticmethod
-    async def _stop_unlaunched(proc: asyncio.subprocess.Process) -> None:
-        """A kill that lands before the spec reached the wrapper (DL-359): SIGKILL the wrapper so
-        it never launches the command.
-
-        The wrapper launches only after reading its spec to EOF, and EOF needs the stdin close this
-        path has not reached, so it has launched nothing and has nothing to record. A cancel inside
-        `create_subprocess_exec` gets the same treatment from asyncio, and one before the task's
-        first step spawns nothing."""
-        with contextlib.suppress(ProcessLookupError):
-            proc.kill()
-        await proc.wait()
 
 
 #: how often an observed attempt's spool is read for `spawn.json` while its wrapper runs

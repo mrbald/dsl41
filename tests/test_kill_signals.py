@@ -343,7 +343,7 @@ def test_non_killjob_stops_keep_term(short_root, stop, owned_processes):
             elif stop == "drain":
                 await engine.request_stop()
             elif stop == "parent_loss":
-                facts.launch.close_lifeline()
+                facts.launch.release()
             elif stop == "status":
                 engine.inject(
                     Event(

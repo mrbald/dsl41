@@ -56,6 +56,7 @@ from dsl41.runner_adapters import (
 from dsl41.runner_clock import EngineError, RealClock, VirtualClock
 from dsl41.runner_journal import read_records
 from dsl41.runner_startup import start_run
+from dsl41.runner_wrapper import PAUSE_ENV
 
 if not sys.platform.startswith(("linux", "darwin")):  # pragma: no cover
     pytest.skip("the adapters/wrapper tier is POSIX-only", allow_module_level=True)
@@ -365,9 +366,8 @@ def test_truncation_precedes_wrapper_launch(tmp_path, monkeypatch):
             "stdin_path",
             "grace_seconds",
             "env",
-            "lifeline_fd",
         }
-        assert specs[0]["version"] == 1
+        assert specs[0]["version"] == _procid.SPEC_VERSION
         return await spawn(*args, **kwargs)
 
     monkeypatch.setattr(runner_adapters, "_build_run_spec", capture)
@@ -587,7 +587,7 @@ def test_preaborted_launch_preserves_output(tmp_path):
     assert out.read_text() == "keep\n" and not witness.exists()
     assert not (tmp_path / "runs" / "j.1" / "1" / "spawn.json").exists()
     assert launch.proc is not None and launch.proc.returncode == -signal.SIGKILL
-    assert launch.lifeline_w is None
+    assert launch.lifeline is None
 
 
 def test_dl356_a_kill_before_the_adapter_first_runs_spawns_nothing(tmp_path: Path) -> None:
@@ -608,20 +608,92 @@ def test_dl356_a_kill_before_the_adapter_first_runs_spawns_nothing(tmp_path: Pat
     assert not (tmp_path / "runs").exists()
 
 
+def _pad(size: int) -> dict[str, str]:
+    """Four environment values that make a spec line about `size` bytes long, each under
+    Linux's limit on one argument or environment string."""
+    return {f"DSL41_TEST_PAD_{n}": "x" * (size // 4) for n in range(4)}
+
+
+def _pipe_capacity() -> int:
+    """What one write into a fresh pipe with no reader takes: the first write of the spec."""
+    read_end, write_end = os.pipe()
+    try:
+        os.set_blocking(write_end, False)
+        return os.write(write_end, b"x" * (1 << 20))
+    finally:
+        os.close(read_end)
+        os.close(write_end)
+
+
+@pytest.mark.parametrize("size", ["over_high_water", "tail"])
 def test_dl356_a_kill_before_the_spec_is_handed_over_prevents_the_launch(
+    tmp_path: Path, monkeypatch, size: str
+) -> None:
+    """A cancel that lands while part of the wrapper's spec line is still queued must stop the
+    wrapper before it can launch the command. The wrapper launches only once it reads the
+    line's newline, its last byte, which has not reached it, so the adapter kills and reaps the
+    wrapper at once, which launched nothing (DL-359, DL-575).
+
+    The wrapper is held before it reads. Over the transport's high-water mark the real `drain`
+    waits and the cancel lands there; under it `drain` returns and the cancel lands while the
+    launch watches the spool, the tail still queued."""
+    marker = tmp_path / "ran"
+    job = lower_source(f"insert_job: j\njob_type: c\ncommand: touch {marker}\n").jobs["j"]
+    pad = _pad(4 * 65_536 if size == "over_high_water" else _pipe_capacity() + 32_768)
+    ctx = AdapterContext(clock=RealClock(), run_root=tmp_path, run_id=str(uuid.uuid4()), env=pad)
+    run_dir = tmp_path / "runs" / "j.1" / "1"
+    monkeypatch.setenv(PAUSE_ENV, "pre_read")
+    launch = _launch()
+    watching: list[bool] = []
+    watch = LocalCommandAdapter._watch
+
+    async def watched(self: LocalCommandAdapter, *args: Any) -> None:
+        watching.append(True)  # `drain` returned
+        await watch(self, *args)
+
+    monkeypatch.setattr(LocalCommandAdapter, "_watch", watched)
+
+    async def scenario() -> None:
+        task = asyncio.create_task(
+            LocalCommandAdapter(grace_seconds=1.0).observe(job, 1, ctx, launch)
+        )
+        try:
+            await _until(lambda: launch.spec_written, "the spec line is written")
+            if size == "tail":
+                await _until(lambda: bool(watching), "the launch watches the spool")
+            assert launch.lifeline is not None
+            queued = launch.lifeline.transport.get_write_buffer_size()
+            assert queued > 0 and (queued <= 65_536) is (size == "tail")
+            assert not launch.spec_sent
+            start = time.monotonic()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=20.0)
+            assert time.monotonic() - start < 3.0  # no grace and no margin
+            assert launch.proc is not None
+            assert launch.proc.returncode == -signal.SIGKILL, "the wrapper outlived the cancel"
+        finally:
+            # a red run leaves the wrapper stopped before its read; reap it here
+            if launch.proc is not None and launch.proc.returncode is None:
+                launch.proc.kill()
+                await launch.proc.wait()
+
+    asyncio.run(scenario())
+    assert not (run_dir / "spawn.json").exists() and not marker.exists()
+
+
+def test_a_cancel_after_the_spec_line_reached_the_wrapper_closes_its_lifeline(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """A cancel that lands while the adapter writes the wrapper's spec must
-    stop the wrapper before it can launch the command. The wrapper launches
-    only after it reads its spec to EOF, and EOF comes only when the adapter
-    closes stdin, so a wrapper killed before that close never launches.
-    Left alone, the wrapper waits on stdin past the cancelled start, and it
-    launches the command whenever the engine's end of the pipe closes.
+    """A cancel that lands once the whole spec line is in the pipe: the wrapper may hold it and
+    launch, so it is not killed, which could leave a command with no recorder. The adapter
+    closes the lifeline instead, and the wrapper starts no command or ends the one it started,
+    records `parent lost` and exits 0, within the adapter's bounded wait (DL-575).
 
-    `drain` is the one await on this stretch. It suspends for real only when
-    the spec overfills the pipe buffer, so the test holds it open instead."""
+    `drain` is the one await on this stretch. It suspends for real only when the spec
+    overfills the pipe buffer, so the test holds it open instead."""
     job = lower_source("insert_job: j\njob_type: c\ncommand: sleep 30\n").jobs["j"]
-    ctx = AdapterContext(clock=RealClock(), run_root=tmp_path, run_id="rid-drain")
+    ctx = AdapterContext(clock=RealClock(), run_root=tmp_path, run_id=str(uuid.uuid4()))
     run_dir = tmp_path / "runs" / "j.1" / "1"
     procs: list[asyncio.subprocess.Process] = []
     real_exec = asyncio.create_subprocess_exec
@@ -640,18 +712,22 @@ def test_dl356_a_kill_before_the_spec_is_handed_over_prevents_the_launch(
 
         monkeypatch.setattr(asyncio, "create_subprocess_exec", recording_exec)
         monkeypatch.setattr(asyncio.StreamWriter, "drain", held_drain)
+        launch = _launch()
         task = asyncio.create_task(
-            LocalCommandAdapter(grace_seconds=1.0).observe(job, 1, ctx, _launch())
+            LocalCommandAdapter(grace_seconds=1.0).observe(job, 1, ctx, launch)
         )
         try:
             await asyncio.wait_for(in_drain.wait(), timeout=20.0)
+            assert launch.spec_sent  # the whole line is in the kernel's buffer
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(task, timeout=20.0)
             (proc,) = procs
-            assert proc.returncode == -signal.SIGKILL, "the wrapper outlived the cancelled start"
-            # after the reap: killed before EOF, it never recorded a launch
-            assert not (run_dir / "spawn.json").exists()
+            assert proc.returncode == 0, "the wrapper outlived the cancelled start"
+            status = json.loads((run_dir / "status.json").read_text())
+            assert (status["outcome"], status["cause"]) == ("terminated", "parent lost")
+            # a command it started was ended by the EOF's TERM before the record
+            assert (status["observed"] is None) is not (run_dir / "spawn.json").exists()
         finally:
             # a red run leaves the wrapper waiting on stdin; reap it here
             for proc in procs:

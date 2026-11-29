@@ -97,7 +97,7 @@ def test_an_observed_launch_reports_spawn_then_record(tmp_path: Path) -> None:
     launch = Launch(seen, ctx.spool)
     asyncio.run(LocalCommandAdapter(grace_seconds=1.0).observe(_job("true"), 1, ctx, launch))
     assert seen.names() == ["spawn", "status"]
-    assert seen.calls[1][1]["outcome"] == "exited" and launch.lifeline_w is None
+    assert seen.calls[1][1]["outcome"] == "exited" and launch.lifeline is None
 
 
 def test_a_wrapper_that_cannot_start_is_a_failed_spawn(
@@ -113,22 +113,40 @@ def test_a_wrapper_that_cannot_start_is_a_failed_spawn(
     assert seen.calls == [("spawn_failed", "wrapper spawn failed: [Errno 24] Too many open files")]
 
 
-class _Proc:
-    """A wrapper stand-in: `stdin` fails or cancels as told; `kill` and `wait` are recorded."""
+class _Transport:
+    """The stand-in stdin's transport: `queued` bytes of the spec line not yet in the pipe."""
 
-    def __init__(self, fail: BaseException | None = None) -> None:
+    def __init__(self, queued: int = 0) -> None:
+        self.queued, self.aborted = queued, False
+
+    def get_write_buffer_size(self) -> int:
+        return self.queued
+
+    def abort(self) -> None:
+        self.aborted, self.queued = True, 0
+
+
+class _Proc:
+    """A wrapper stand-in: the spec's `drain` fails or cancels as told, with `queued` bytes of
+    the line left in the transport; `kill`, `wait` and the close of `stdin` are recorded."""
+
+    def __init__(self, fail: BaseException | None = None, queued: int = 0) -> None:
         self.killed = False
         self.returncode = 0
         fail_with = fail
 
         class _Stdin:
-            def write(self, *_: bytes) -> None:
+            closed = False
+            transport = _Transport(queued)
+
+            def write(self, *_: bytes) -> None: ...
+
+            async def drain(self) -> None:
                 if fail_with is not None:
                     raise fail_with
 
-            async def drain(self) -> None: ...
-
-            def close(self) -> None: ...
+            def close(self) -> None:
+                self.closed = True
 
         self.stdin = _Stdin()
 
@@ -140,20 +158,29 @@ class _Proc:
 
 
 @pytest.mark.parametrize(
-    ("fail", "expected"),
+    ("fail", "queued", "expected"),
     [
         (
             BrokenPipeError(32, "Broken pipe"),
+            0,
             [("spawn_failed", "wrapper spawn failed: [Errno 32] Broken pipe")],
         ),
-        (asyncio.CancelledError(), "cancelled"),
+        (asyncio.CancelledError(), 0, "cancelled"),
+        (asyncio.CancelledError(), 4096, "cancelled"),
     ],
-    ids=["spec_write_failed", "cancelled_during_the_spec"],
+    ids=["spec_write_failed", "cancelled_with_the_line_delivered", "cancelled_with_bytes_queued"],
 )
 def test_a_wrapper_lost_while_its_spec_is_written(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail: BaseException, expected: Any
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fail: BaseException,
+    queued: int,
+    expected: Any,
 ) -> None:
-    proc = _Proc(fail)
+    """A cancel while the whole line is in the pipe closes the lifeline: the wrapper may hold
+    the line, so it is never killed. A cancel while part of the line is still queued kills the
+    wrapper, which cannot hold the newline, and drops the pipe (DL-359, DL-575)."""
+    proc = _Proc(fail, queued)
 
     async def spawn(*_: Any, **__: Any) -> Any:
         return proc
@@ -165,7 +192,9 @@ def test_a_wrapper_lost_while_its_spec_is_written(
     if expected == "cancelled":
         with pytest.raises(asyncio.CancelledError):
             asyncio.run(run)
-        assert proc.killed and seen.calls == []  # DL-359: nothing launched, nothing to report
+        assert proc.killed is bool(queued) and seen.calls == []
+        assert proc.stdin.closed is not bool(queued)
+        assert proc.stdin.transport.aborted is bool(queued)
     else:
         asyncio.run(run)
         assert seen.calls == expected
@@ -190,17 +219,18 @@ def test_a_stop_before_the_wrapper_exists_kills_it_unlaunched(
 
 class _StoppedAsTheSpecGoes(Launch):
     """A launch whose stop lands while the spec is written: `aborted` turns true as the
-    adapter marks the spec sent, before `spawn.json` exists."""
+    adapter hands the line to the transport, before `spawn.json` exists."""
 
     def __setattr__(self, name: str, value: Any) -> None:
-        if name == "spec_sent" and value:
+        if name == "spec_written" and value:
             object.__setattr__(self, "aborted", True)
         object.__setattr__(self, name, value)
 
 
 def test_a_stop_while_the_spec_is_on_its_way_closes_the_lifeline(tmp_path: Path) -> None:
     """A stop that lands during the spec write, before `spawn.json`: the lifeline is closed as
-    soon as the spec is sent, so the wrapper ends what it launches and records it."""
+    soon as the spec is sent, so the wrapper starts no command or ends what it launched, and
+    records it (DL-575)."""
     seen = _Seen()
     ctx = _ctx(tmp_path)
     launch = _StoppedAsTheSpecGoes(seen, ctx.spool)
@@ -216,18 +246,24 @@ def test_launch_abort_branches(tmp_path: Path) -> None:
     disk it leaves the ladder to the tier; with neither it closes the lifeline once."""
     launch = Launch(_Seen(), tmp_path)
     launch.abort()
-    assert launch.aborted and launch.lifeline_w is None
-    read, write = os.pipe()
-    launch = Launch(_Seen(), tmp_path, proc=_Proc(), spec_sent=True, lifeline_w=write)  # type: ignore[arg-type]
+    assert launch.aborted and launch.lifeline is None
+    proc = _Proc()
+    launch = Launch(_Seen(), tmp_path, proc=proc, spec_written=True, lifeline=proc.stdin)  # type: ignore[arg-type]
     (tmp_path / "spawn.json").write_text("{}")
     launch.abort()
-    assert launch.lifeline_w == write
+    assert launch.lifeline is proc.stdin and not proc.stdin.closed
     (tmp_path / "spawn.json").unlink()
     launch.abort()
-    launch.close_lifeline()
-    assert launch.lifeline_w is None and os.read(read, 1) == b""
-    os.close(read)
-    gone = Launch(_Seen(), None, proc=_Proc(), spec_sent=False)  # type: ignore[arg-type]
+    launch.release()
+    assert launch.lifeline is None and proc.stdin.closed and not proc.killed
+    # DL-359, DL-575: part of the line still queued, so the wrapper cannot hold its newline
+    queued = _Proc(queued=4096)
+    launch = Launch(_Seen(), tmp_path, proc=queued, spec_written=True, lifeline=queued.stdin)  # type: ignore[arg-type]
+    assert not launch.spec_sent and not launch.abort()
+    assert queued.killed and queued.stdin.transport.aborted and launch.lifeline is None
+    queued.killed = False
+    assert not launch.abort() and not queued.killed  # killed once
+    gone = Launch(_Seen(), None, proc=_Proc(), spec_written=False)  # type: ignore[arg-type]
 
     class _Gone(_Proc):
         def kill(self) -> None:
@@ -235,15 +271,21 @@ def test_launch_abort_branches(tmp_path: Path) -> None:
 
     gone.proc = _Gone()  # type: ignore[assignment]
     gone.abort()  # a wrapper already gone is not an error
-    unspooled = Launch(_Seen(), None, proc=_Proc(), spec_sent=True)  # type: ignore[arg-type]
+    unspooled = Launch(_Seen(), None, proc=_Proc(), spec_written=True)  # type: ignore[arg-type]
     unspooled.abort()
 
 
-@pytest.mark.parametrize("barrier", ["before_wrapper", "before_eof", "after_eof"])
+@pytest.mark.parametrize(
+    "barrier", ["before_wrapper", "line_queued", "during_the_write", "after_the_write"]
+)
 def test_selected_abort_across_spec_delivery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, barrier: str
 ) -> None:
-    """The selected stop cannot launch before EOF or become parent loss after EOF."""
+    """A selected stop before the whole spec line reached the kernel kills the wrapper, which
+    has launched nothing: before the wrapper exists, or with part of the line still queued in
+    the transport. Once the whole line is in the pipe the wrapper may launch, so it is never
+    killed and the lifeline stays open until spawn observation starts the ladder (DL-359,
+    DL-462, DL-575)."""
     seen = _Seen()
     ctx = _ctx(tmp_path)
     launch = Launch(seen, ctx.spool, wait_for_spawn=True)
@@ -251,19 +293,26 @@ def test_selected_abort_across_spec_delivery(
     proc.returncode = None
     written = []
     watched = []
+    killed = barrier in ("before_wrapper", "line_queued")
 
     class Stdin:
+        closed = False
+        transport = _Transport(4096 if barrier == "line_queued" else 0)
+
         def write(self, data):
             written.append(data)
+            if barrier == "after_the_write":
+                # No task switch separates the write and spec_written in observe.
+                launch.aborted = True
 
         async def drain(self):
-            if barrier == "before_eof":
-                launch.abort()
+            if barrier == "during_the_write":
+                assert launch.abort()  # the launch is still pending
+            elif barrier == "line_queued":
+                assert not launch.abort()  # killed: nothing is pending
 
         def close(self):
-            if barrier == "after_eof":
-                # No task switch separates EOF and spec_sent in observe.
-                launch.aborted = True
+            self.closed = True
 
     async def spawn(*args, **kwargs):
         if barrier == "before_wrapper":
@@ -273,18 +322,46 @@ def test_selected_abort_across_spec_delivery(
     async def watch(self, run_dir, run_id, wrapper, pending):
         watched.append(True)
         assert pending.aborted and pending.wait_for_spawn
-        assert pending.lifeline_w is not None
-        os.fstat(pending.lifeline_w)
-        assert wrapper.killed == (barrier == "before_eof")
+        if barrier == "line_queued":
+            assert pending.killed and not pending.spec_sent and pending.lifeline is None
+            assert wrapper.killed
+        else:
+            assert pending.spec_sent and pending.lifeline is proc.stdin and not proc.stdin.closed
+            assert not wrapper.killed
 
     proc.stdin = Stdin()
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
     monkeypatch.setattr(LocalCommandAdapter, "_watch", watch)
     asyncio.run(LocalCommandAdapter().observe(_job(), 1, ctx, launch))
     assert bool(written) == (barrier != "before_wrapper")
+    assert all(data.endswith(b"\n") and data.count(b"\n") == 1 for data in written)
     assert bool(watched) == (barrier != "before_wrapper")
-    assert proc.killed == (barrier != "after_eof")
-    assert launch.lifeline_w is None
+    assert proc.killed == killed
+    # `release` kills, and drops the transport, wherever no whole line reached the kernel
+    assert proc.stdin.transport.aborted is killed
+    assert launch.lifeline is None and proc.stdin.closed is not killed
+
+
+def test_a_closed_lifeline_ends_the_command_as_engine_death_does(tmp_path: Path) -> None:
+    """DL-575: the wrapper's stdin is its lifeline. Closing it once `spawn.json` was seen ends
+    the command with the EOF's stop sequence, and the record is `parent lost` with the
+    command's end, as when the engine dies."""
+    ctx = _ctx(tmp_path)
+
+    class _ClosesAtSpawn(_Seen):
+        def spawn_recorded(self, spawn: Mapping[str, Any]) -> None:
+            super().spawn_recorded(spawn)
+            launch.release()
+
+    seen = _ClosesAtSpawn()
+    launch = Launch(seen, ctx.spool)
+    asyncio.run(
+        asyncio.wait_for(LocalCommandAdapter(grace_seconds=5.0).observe(_job(), 1, ctx, launch), 30)
+    )
+    assert seen.names() == ["spawn", "status"]
+    status = seen.calls[1][1]
+    assert (status["outcome"], status["cause"]) == ("terminated", "parent lost")
+    assert status["observed"] == {"outcome": "signaled", "signal": signal.SIGTERM}
 
 
 def test_a_spool_record_naming_another_run_refuses(tmp_path: Path) -> None:
@@ -934,7 +1011,7 @@ def test_a_wrapper_that_exits_with_neither_record_is_reported_gone(
     """A wrapper that exits before `spawn.json` and writes no record: `wrapper_exited` with no
     spawn, whose verdict is `wrapper_gone`."""
     stand_in = tmp_path / "wrapper.py"
-    stand_in.write_text("import sys\nsys.stdin.read()\nsys.exit(3)\n")
+    stand_in.write_text("import sys\nsys.stdin.readline()\nsys.exit(3)\n")  # the spec line
     monkeypatch.setattr(runner_adapters, "_WRAPPER_PATH", stand_in)
     seen = _Seen()
     ctx = _ctx(tmp_path)
@@ -1588,3 +1665,30 @@ def test_a_replacement_waits_for_the_ladder_of_the_attempt_it_replaces(
     assert order.index(("follow_up", "ladder_done")) < order.index(("dispatch", 2))
     [outcome] = [b for _, k, b in rows(run_root) if k == "outcome"]
     assert outcome["ladder"] == "running"
+
+
+def test_a_cancel_while_the_wrapper_is_created_reports_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cancel inside the wrapper's creation, where asyncio ends what it started: the launch
+    has no process, so `release` has nothing to stop and nothing is reported (DL-359)."""
+    entered = asyncio.Event()
+
+    async def held(*_: Any, **__: Any) -> Any:
+        entered.set()
+        await asyncio.get_running_loop().create_future()  # only a cancel ends it
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", held)
+    seen = _Seen()
+    ctx = _ctx(tmp_path)
+    launch = Launch(seen, ctx.spool)
+
+    async def scenario() -> None:
+        task = asyncio.create_task(LocalCommandAdapter().observe(_job(), 1, ctx, launch))
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
+    assert launch.proc is None and not launch.killed and seen.calls == []

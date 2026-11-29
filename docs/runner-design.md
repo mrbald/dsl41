@@ -405,9 +405,12 @@ no verified target remains. `dsl41 sendevent KILLJOB -J job -k 9 --socket PATH`
 overrides one command and its causal kills, never unrelated time-half kills.
 Other stops use TERM, the command grace, then KILL. The wrapper
 observes the deaths and durably records the outcome like any other
-completion. A cancel before the spec is handed over SIGKILLs the
-wrapper, which has launched nothing. After spec delivery, a selected kill
-keeps the lifeline open until the existing spawn observation starts its ladder.
+completion. A stop or a cancel before the whole spec line reached the
+kernel SIGKILLs the wrapper, which has launched nothing (DL-359). Once the
+line is in the pipe the wrapper may launch, so a cancel closes the
+lifeline instead (DL-575). After spec
+delivery, a selected kill keeps the lifeline open until the existing spawn
+observation starts its ladder.
 The attempt stays unsettled while that launch is pending. A broken wrapper
 that stays alive without writing its spawn record can hold the attempt; the
 ordinary drain deadline still bounds engine exit (DL-462).
@@ -573,6 +576,9 @@ third-party imports into the recorder. The shim is parent-agnostic (DL-41a).
 Its import boundary is stdlib-only sibling modules by top-level name:
 `runner_procid` (DL-42, DL-72). It imports nothing through the dsl41
 package, and a test pins the import set.
+The wrapper's stdin is its one channel (DL-575). Its first line is the
+spec; after it the pipe is the lifeline, which carries `signal` and `kill`
+lines, and its EOF is the third input (wrapper protocol §2).
 Duties:
 
 1. `setsid()` — its own session. The command is spawned into its **own
@@ -616,7 +622,9 @@ Duties:
    inside `observed`. An own exit that the engine's death follows before
    the lifeline read is recorded the same way. The attempt is then
    `stopped{lifeline}`, and the interruption rule (§7) runs it again or
-   holds its job.
+   holds its job. A `signal` line read there sends its signals to the
+   command's process, and the command runs on. A stop that arrived while
+   the wrapper opened the job's files starts no command (DL-575).
 5. On child exit with the lifeline open: observe with `waitid(WNOWAIT)` where available, durably
    write `status.json` — the same identity fields, an `outcome`, `ended_at`,
    and whichever of `exit_code` or `signal` applies — *then* reap. This
@@ -625,20 +633,25 @@ Duties:
    which is the schema; this list is what each duty owes. The status
    file is the **authority**. The live reaping chain is only a
    notification that the file exists.
-6. On lifeline EOF: the parent died, which includes `kill -9`, because
-   the kernel closes fds regardless. Take an exit already there, checking
-   once more when the check before the read saw none (DL-544), or
-   SIGTERM the command pgid, grace, SIGKILL. Write `status.json`
-   {terminated, cause: parent lost, observed: the command's end}, exit.
-   This behavior makes "engine death ⇒ jobs terminate AND are recorded"
-   hold with no polling and no Linux-only mechanism (DL-357).
+6. On a `kill` line or lifeline EOF: the EOF means the parent died, which
+   includes `kill -9`, because the kernel closes fds regardless, or the
+   engine closed it. Take an exit already there, checking once more when
+   the check before the read saw none (DL-544). Else run the attempt's one
+   stop sequence on the command pgid: the line's signals five seconds
+   apart, or SIGTERM, grace, SIGKILL for the EOF. The leader stays unreaped
+   throughout; after its exit the sequence ends as soon as the group has no
+   live member (DL-575). Write `status.json` {terminated, cause: kill
+   requested or parent lost, observed: the command's end}, then reap and
+   exit. This behavior makes "engine death ⇒ jobs terminate AND are
+   recorded" hold with no Linux-only mechanism (DL-357).
 
 **Lifeline fd hygiene (invariant, tested):** the pipe's write end exists
 in exactly one process — the parent. One write end that leaks into any
 other process silently disables parent-loss detection for that wrapper.
-Python's default non-inheritable fds enforce this rule: the engine's
-adapter passes only the read end by `pass_fds`. Tests hold it for this
-path (test_lifeline_write_end_leaks_nowhere,
+Python's default non-inheritable fds enforce this rule: the pipe is the
+wrapper's stdin, the wrapper moves it to a close-on-exec descriptor, and
+every other child the engine starts closes it at exec (DL-575). Tests hold
+it for this path (test_lifeline_write_end_leaks_nowhere,
 test_sigkill_engine_midrun_then_resume).
 
 **Containment honesty:** pgid kill does not catch `setsid`/double-fork

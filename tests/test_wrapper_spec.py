@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -11,6 +10,8 @@ from pathlib import Path
 import pytest
 
 from dsl41 import runner_wrapper
+from dsl41.runner_procid import SPEC_VERSION
+from wrapper_harness import run_wrapper
 
 RUN_ID = "00000000-0000-4000-8000-000000000001"
 
@@ -85,33 +86,20 @@ RUN_ID = "00000000-0000-4000-8000-000000000001"
 )
 def test_frozen_spec_refuses_before_any_effect(tmp_path: Path, field: str, value: object) -> None:
     """O, wrapper-protocol §2: exit 2 names the field; no log, spool or command effect."""
-    read_fd, write_fd = os.pipe()
     spec = {
-        "version": 1,
+        "version": SPEC_VERSION,
         "run_id": RUN_ID,
         "job": "synthetic",
         "run_number": 1,
         "command": f"touch {tmp_path / 'effect'}",
         "run_dir": str(tmp_path),
-        "lifeline_fd": read_fd,
         "stdout_path": str(tmp_path / "out"),
         "stderr_path": str(tmp_path / "err"),
         "stdin_path": None,
         "grace_seconds": 0,
     }
     spec[field] = value
-    try:
-        result = subprocess.run(
-            [sys.executable, runner_wrapper.__file__],
-            input=json.dumps(spec).encode(),
-            pass_fds=(read_fd,),
-            capture_output=True,
-            timeout=10,
-            check=False,
-        )
-    finally:
-        os.close(read_fd)
-        os.close(write_fd)
+    result = run_wrapper(spec, timeout=10)
     assert result.returncode == 2, result.stderr
     assert field.encode() in result.stderr
     assert list(tmp_path.iterdir()) == []
@@ -122,13 +110,12 @@ def test_frozen_spec_accepts_component_and_optional_defaults() -> None:
     assert (
         runner_wrapper._spec_refusal(
             {
-                "version": 1,
+                "version": SPEC_VERSION,
                 "run_id": RUN_ID,
                 "job": "synthetic.name-1",
                 "run_number": 1,
                 "command": "true",
                 "run_dir": "/synthetic",
-                "lifeline_fd": 3,
                 "stdout_path": "/synthetic/out",
                 "stderr_path": "/synthetic/err",
                 "env": {"X": ""},
@@ -157,7 +144,7 @@ def test_non_object_spec_refuses(tmp_path: Path, value: object) -> None:
 def test_alternate_separator_is_not_a_job_component(monkeypatch: pytest.MonkeyPatch) -> None:
     """O, wrapper-protocol §2: an alternate separator also splits directory components."""
     monkeypatch.setattr(runner_wrapper.os, "altsep", "\\")
-    assert "job" in runner_wrapper._spec_refusal({"version": 1, "job": "a\\b"})
+    assert "job" in runner_wrapper._spec_refusal({"version": SPEC_VERSION, "job": "a\\b"})
 
 
 def test_malformed_json_keeps_exit_one(tmp_path: Path) -> None:
@@ -173,33 +160,47 @@ def test_malformed_json_keeps_exit_one(tmp_path: Path) -> None:
     assert result.returncode == 1 and list(tmp_path.iterdir()) == []
 
 
-@pytest.mark.parametrize("version", [2, None, True, 1.0])
-def test_wrapper_input_dispatcher_refuses_unsupported_version(tmp_path, version):
-    read_fd, write_fd = os.pipe()
-    spec = {
+def _versioned_spec(tmp_path: Path, version: object) -> dict[str, object]:
+    return {
         "version": version,
         "run_id": RUN_ID,
         "job": "synthetic",
         "run_number": 1,
         "command": f"touch {tmp_path / 'effect'}",
         "run_dir": str(tmp_path),
-        "lifeline_fd": read_fd,
         "stdout_path": str(tmp_path / "out"),
         "stderr_path": str(tmp_path / "err"),
         "shell": "/bin/sh",
         "limits": [],
     }
-    try:
-        result = subprocess.run(
-            [sys.executable, runner_wrapper.__file__],
-            input=json.dumps(spec),
-            capture_output=True,
-            text=True,
-            pass_fds=(read_fd,),
-            timeout=10,
-        )
-    finally:
-        os.close(read_fd)
-        os.close(write_fd)
-    assert result.returncode == 2 and "unsupported spec version" in result.stderr
+
+
+@pytest.mark.parametrize("version", [3, None, True, 2.0, "2"])
+def test_wrapper_input_dispatcher_refuses_unsupported_version(tmp_path, version):
+    """protocol-evolution §7 case 4: a version this wrapper does not read is an unknown one."""
+    result = run_wrapper(_versioned_spec(tmp_path, version), timeout=10)
+    assert result.returncode == 2 and b"unsupported spec version" in result.stderr
     assert list(tmp_path.iterdir()) == []
+
+
+def test_wrapper_input_dispatcher_refuses_the_retired_version_by_name(tmp_path):
+    """protocol-evolution §7 case 2 (DL-575): version 1, the spec read to EOF beside a
+    `lifeline_fd`, is refused by name with its retiring entry, before its `lifeline_fd` could
+    read as an unknown field."""
+    spec = {**_versioned_spec(tmp_path, 1), "lifeline_fd": 3}
+    result = run_wrapper(spec, timeout=10)
+    assert result.returncode == 2
+    assert b"version 1 is retired (DL-575)" in result.stderr
+    assert b"unsupported" not in result.stderr and b"unknown" not in result.stderr
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_wrapper_input_dispatcher_accepts_the_current_version(tmp_path):
+    """protocol-evolution §7 case 1: the current version, one line on stdin, runs the command."""
+    status_dir = tmp_path / "run"
+    status_dir.mkdir()
+    spec = {**_versioned_spec(tmp_path, SPEC_VERSION), "run_dir": str(status_dir)}
+    result = run_wrapper(spec, timeout=10)
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "effect").exists()
+    assert json.loads((status_dir / "status.json").read_text())["outcome"] == "exited"

@@ -1837,7 +1837,7 @@ def test_pre_spawn_killjob_waits_for_record_then_uses_selected_ladder(
             generation = engine.machines.generation(engine.attempts.key(run_id), RECORD_TIMEOUT)
             engine.attempts.record_timeout(run_id, generation)
             assert engine.attempts.state(run_id) == "STOPPING"
-            assert launch.lifeline_w is not None
+            assert launch.lifeline is not None
             assert run_id in engine.stops._timers and not log.exists()
             engine.inject(Event(at=engine.clock.now(), kind="STARTJOB", payload={"job": "j"}))
             await _until(lambda: bool(_kinds(root, "dispatch_pending")))
