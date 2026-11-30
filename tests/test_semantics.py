@@ -1043,8 +1043,11 @@ def test_replay_refuses_a_store_whose_configuration_does_not_read(tmp_path: Path
         tmp_path, "--semantics", "ice-lookback=ordinary", "--run-root", str(run_root)
     )
     assert recorded.exit_code == 0, recorded.output
+    import hashlib
+
+    digest = "sha256:" + hashlib.sha256(b"{}").hexdigest()  # the row's own digest: it is read
     with closing(sqlite3.connect(run_root / "engine.db", isolation_level=None)) as db:
-        db.execute("UPDATE configs SET data = ?", (b"{}",))
+        db.execute("UPDATE configs SET data = ?, digest = ?", (b"{}", digest))
     replayed = CliRunner().invoke(app, ["journal", str(run_root)])
     assert replayed.exit_code == 2
     assert "unreadable configuration row" in replayed.stderr

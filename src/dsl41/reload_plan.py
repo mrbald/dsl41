@@ -501,11 +501,27 @@ def read_plan(plans_dir: Path, token: str) -> dict[str, Any] | None:
     directory with the listed sha256, and the token recomputed from those bytes and the
     recorded live revision is this token. A crash before `plan.json` leaves no plan.
     Raises RereadRefused for a retired or unsupported plan version (DL-486)."""
+    found = read_plan_parts(plans_dir, token)
+    return found[0] if isinstance(found, tuple) else None
+
+
+def read_plan_parts(
+    plans_dir: Path, token: str
+) -> tuple[dict[str, Any], list[tuple[str, bytes]]] | str | None:
+    """`read_plan`'s document with the bytes of each part, in the plan's order: the bytes whose
+    sha256 was checked, which a reader decodes, so no part is read twice. None when there is no
+    `plan.json`; else, for a plan that is not complete, why, naming the file (DL-585)."""
     plan_dir = plans_dir / token
     try:
-        document = decode((plan_dir / PLAN_JSON).read_bytes())
+        raw = (plan_dir / PLAN_JSON).read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return f"{plan_dir / PLAN_JSON}: {exc}"
+    try:
+        document = decode(raw)
         if not isinstance(document, dict) or document.get("token") != token:
-            return None
+            return f"{plan_dir / PLAN_JSON} does not name the plan {token}"
         version = document.get("plan_format_version", 1)
         if type(version) is int and version == 1:
             raise RetiredPlan(["reload plan version 1 is retired (DL-486)"])
@@ -519,16 +535,16 @@ def read_plan(plans_dir: Path, token: str) -> dict[str, Any] | None:
                 or Path(name).is_absolute()
                 or any(p in ("", ".", "..") for p in name.split("/"))
             ):
-                return None
-            data = (plan_dir / part["name"]).read_bytes()
+                return f"{plan_dir / PLAN_JSON} lists a part {name!r} outside the plan"
+            data = (plan_dir / name).read_bytes()
             if hashlib.sha256(data).hexdigest() != part["sha256"]:
-                return None
-            parts.append((part["name"], data))
+                return f"{plan_dir / name} does not match the sha256 {PLAN_JSON} records for it"
+            parts.append((name, data))
         if plan_token(parts, document["live_rev"]) != token:
-            return None
-    except (OSError, CanonError, KeyError, TypeError):
-        return None
-    return document
+            return f"the parts {PLAN_JSON} lists, with its live_rev, are not the plan {token}"
+    except (OSError, CanonError, KeyError, TypeError) as exc:
+        return f"{plan_dir}: {type(exc).__name__}: {exc}"
+    return document, parts
 
 
 __all__ = [
@@ -541,6 +557,7 @@ __all__ = [
     "estate_settings",
     "membership_changes",
     "read_plan",
+    "read_plan_parts",
     "reread",
     "spec_texts",
     "stop_runs",

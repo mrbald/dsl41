@@ -44,20 +44,22 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import hashlib
 import json
 import re
 import sys
 
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final
 
 from dsl41.canon import CanonError, canonical_bytes, decode, hash_over, is_wire_int, naive_utc
 from dsl41.engine_charts import UPDATE_STOP
 from dsl41.oracle import Oracle, update_seeds, update_wakes
-from dsl41.oracle_state import CarriedRows, Event, TraceEntry
+from dsl41.oracle_state import CarriedRows, Event, TraceEntry, check_carried_rows
 from dsl41.runner_admission import (
     RUN_NUMBER_END,
     RUN_NUMBER_MIN,
@@ -69,6 +71,7 @@ from dsl41.runner_admission import (
     apply_attempt,
     describe_input,
     dispatch_plan,
+    fresh_event,
 )
 from dsl41.runner_clock import EngineError
 from dsl41.runner_codes import STORED_CODES
@@ -83,6 +86,7 @@ from dsl41.runner_store import (
     SqliteStore,
     Store,
     StoreError,
+    UnreadableRecord,
 )
 from dsl41.state_machine import (
     Context,
@@ -167,6 +171,19 @@ OUTCOMES: Final[frozenset[str]] = frozenset({"natural", "spawn_failed", "stopped
 #: The plans the interruption rule chooses (spec-wiring 2b).
 PLANS: Final[frozenset[str]] = frozenset({"complete", "hold", "rerun", "none"})
 
+#: What a refusal of stored state tells the operator (incident-triage, DL-585).
+STORED_REMEDY: Final = (
+    "nothing was changed: keep the run root as it is and escalate this line as a dsl41 fault"
+    " (incident-triage)"
+)
+
+#: What the engine's refusal of a snapshot it is about to write tells the operator: the start
+#: that follows runs from the earlier snapshot (incident-triage, DL-585).
+UNWRITTEN_REMEDY: Final = (
+    "this snapshot was not stored and the earlier one stays; the engine stops: report this line"
+    " as a dsl41 fault (incident-triage)"
+)
+
 
 def check_dispatch(body: Mapping[str, Any]) -> None:
     """Require the durable invocation and literal paths of state version 28 (DL-447)."""
@@ -213,7 +230,8 @@ def check_dispatch(body: Mapping[str, Any]) -> None:
         ):
             raise ValueError("DSL41_RUN disagrees with dispatch")
         datetime.fromisoformat(env["DSL41_SCHEDULED_AT"])
-        datetime.fromisoformat(body["started_at"])
+        # a start time the history converts to UTC (DL-585)
+        _utc(body["started_at"], "started_at")
         if set(body["inherited"]) & (set(env) | GENERATED_NAMES | INSTANCE_NAMES):
             raise ValueError("invalid referenced inherited names")
         cwd = body["cwd"]
@@ -255,18 +273,172 @@ def _check_dispatch_seq(
         raise EngineError("version-28 replacement changes S (DL-447)")
 
 
-def _check_steps(steps: Any, plan: str | None) -> None:
+#: The kind of a plan's one step, by plan (`runner_attempts.follow_up_plan`, DL-426); a `none`
+#: plan has no step.
+STEP_OF_PLAN: Final = MappingProxyType({"complete": "feed", "hold": "hold", "rerun": "dispatch"})
+
+#: The keys of a `dispatch` step, and of a `feed` or `hold` step (`Engine._step_body`).
+_DISPATCH_STEP: Final = frozenset({"step", "attempt", "ordinal", "env", "after"})
+_STATUS_STEP: Final = frozenset({"step", "payload"})
+
+#: The instant a step's STATUS payload is checked at: the schema does not read it.
+_ANY_INSTANT: Final = datetime(2000, 1, 1)
+
+
+def _parsed(value: str, field: str) -> datetime:
+    """`value` read as an ISO 8601 instant, or ValueError naming `field`."""
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        raise ValueError(f"{field} {value!r} is not an ISO 8601 timestamp") from None
+
+
+def _naive(value: object, field: str) -> str:
+    """`value`, a timestamp with no zone: the end a restart compares with its naive frontier
+    (`Engine.perform_plan`), or ValueError naming `field`."""
+    if _parsed(_timestamp(value, field), field).tzinfo is not None:
+        raise ValueError(f"{field} {value!r} carries a zone; the engine's instants carry none")
+    return str(value)
+
+
+def _rev(value: object) -> int:
+    """A configuration rev: an integer from 1, not a boolean, or ValueError."""
+    if not is_wire_int(value) or value < 1:
+        raise ValueError(f"config_rev is {value!r}, not an integer from 1")
+    return value
+
+
+def check_intent(intent: Mapping[str, Any]) -> None:
+    """An update's `config intent` in the form the restart's resume reads it
+    (`runner_update.EngineUpdate.resume`, `admitted_of`), or ValueError naming the field
+    (DL-432, DL-585): its token as text; `live_rev`, when present, an integer from 1; each stop
+    entry an object naming a job, a run number from 0, the attempt's run id or none, and its
+    cause as text or none; the filter a list of names; `request_id`, when present, text.
+    `restart_boxes` is the record check's (`check_restart_boxes`)."""
+    token = intent.get("token")
+    if not isinstance(token, str) or not token:
+        raise ValueError(f"config intent token is {token!r}, not text")
+    live = intent.get("live_rev", 1)
+    if not is_wire_int(live) or live < 1:
+        raise ValueError(f"config intent live_rev is {live!r}, not an integer from 1")
+    stop = intent.get("stop", [])
+    if not isinstance(stop, list):
+        raise ValueError(f"config intent stop is {stop!r}, not a list")
+    for n, entry in enumerate(stop):
+        where = f"config intent stop[{n}]"
+        if not isinstance(entry, dict):
+            raise ValueError(f"{where} is {entry!r}, not an object")
+        if "attempt" not in entry:
+            raise ValueError(f"{where} has no attempt (the writer records null for none)")
+        job, run, attempt = entry.get("job"), entry.get("run_number"), entry.get("attempt")
+        if not isinstance(job, str) or not job:
+            raise ValueError(f"{where}.job is {job!r}, not a job name")
+        # a job the update names that never ran, or has no run the engine owns, is run 0
+        # (`reload_plan.stop_runs`)
+        if not is_wire_int(run) or run < 0:
+            raise ValueError(f"{where}.run_number is {run!r}, not an integer from 0")
+        if attempt is not None and not (isinstance(attempt, str) and is_valid_run_id(attempt)):
+            raise ValueError(f"{where}.attempt {attempt!r} is outside the ss11a uuid4 grammar")
+        if not isinstance(entry.get("cause"), (str, type(None))):
+            raise ValueError(f"{where}.cause is {entry.get('cause')!r}, not text")
+    held = intent.get("filter", [])
+    if not isinstance(held, list) or not all(isinstance(name, str) for name in held):
+        raise ValueError(f"config intent filter is {held!r}, not a list of job names")
+    if not isinstance(intent.get("request_id", ""), str):
+        raise ValueError(f"config intent request_id is {intent.get('request_id')!r}, not text")
+
+
+def _utc(value: str, field: str) -> datetime:
+    """`value` read as an ISO 8601 instant and converted to naive UTC, or ValueError naming
+    `field`: a value with a zone and no UTC instant (one near the calendar's ends) is no more
+    a time than one that does not parse (DL-585)."""
+    parsed = _parsed(value, field)
+    try:
+        return naive_utc(parsed)
+    except OverflowError:
+        raise ValueError(f"{field} {value!r} has no UTC instant") from None
+
+
+def _timestamp(value: object, field: str) -> str:
+    """`value`, a string that reads as an ISO 8601 instant, or ValueError naming `field`."""
+    if not isinstance(value, str):
+        raise ValueError(f"{field} is {value!r}, not an ISO 8601 timestamp")
+    _parsed(value, field)
+    return value
+
+
+def check_plan(body: Mapping[str, Any]) -> None:
+    """A `follow_up` plan's kind and its one step, as the engine carries the step out, refused
+    by name (DL-426, DL-585). A `none` plan has no step; each other plan has the one step its
+    kind names (`STEP_OF_PLAN`). A `dispatch` step has exactly its five fields: the
+    replacement's run id in the ss11a grammar, its ordinal from 2 (it follows an attempt), an
+    environment of text whose `DSL41_SCHEDULED_AT` is a timestamp, and the text of the stop or
+    exit it follows. A `feed` or `hold` step has its payload alone: a STATUS payload the input
+    schema takes (`fresh_event`), naming the plan's job and run number, with `hold: true` on a
+    hold and none on a feed. A hold plan's evidence is an object."""
+    plan = body.get("plan")
     if plan not in PLANS:
         raise EngineError(f"follow-up plan {plan!r}: this binary knows {sorted(PLANS)}")
+    steps = body.get("steps", [])
     # follow_up_plan emits one effect, or none for plan none (DL-426).
     count = 0 if plan == "none" else 1
     if not isinstance(steps, list) or len(steps) != count:
         raise EngineError(f"follow_up plan {plan!r} must have exactly {count} steps")
+    if "evidence" in body:
+        evidence = body["evidence"]
+        if not isinstance(evidence, dict) or evidence.get("kind") not in OUTCOMES:
+            raise EngineError(f"follow_up plan evidence {evidence!r} names no interruption kind")
     for step in steps:
-        if step.get("step") == "dispatch":
-            env = step.get("env")
-            if not isinstance(env, dict) or not isinstance(env.get("DSL41_SCHEDULED_AT"), str):
-                raise EngineError("version-28 replacement env lacks DSL41_SCHEDULED_AT (DL-447)")
+        _check_step(step, STEP_OF_PLAN[plan], body.get("job"), body.get("run_number"))
+
+
+def _check_step(step: object, kind: str, job: object, run: object) -> None:
+    """One plan step (`check_plan`)."""
+    if not isinstance(step, dict) or step.get("step") != kind:
+        found = step.get("step") if isinstance(step, dict) else step
+        raise EngineError(f"follow_up step {found!r}: this plan's one step is {kind!r}")
+    if kind == "dispatch":
+        env = step.get("env")
+        if not isinstance(env, dict) or not isinstance(env.get("DSL41_SCHEDULED_AT"), str):
+            raise EngineError("version-28 replacement env lacks DSL41_SCHEDULED_AT (DL-447)")
+        if any(not isinstance(k, str) or not isinstance(v, str) for k, v in env.items()):
+            raise EngineError("replacement env holds a name or a value that is not text")
+        _parsed(env["DSL41_SCHEDULED_AT"], "replacement env DSL41_SCHEDULED_AT")
+        attempt, ordinal = step.get("attempt"), step.get("ordinal")
+        if not isinstance(attempt, str) or not is_valid_run_id(attempt):
+            raise EngineError(
+                f"replacement run id {attempt!r} is outside the ss11a uuid4 grammar (DL-118)"
+            )
+        if not is_wire_int(ordinal) or ordinal < 2:
+            raise EngineError(f"replacement ordinal {ordinal!r}: a replacement's is from 2")
+        if not isinstance(step.get("after"), str):
+            raise EngineError(f"replacement after {step.get('after')!r} is not text")
+        if set(step) != _DISPATCH_STEP:
+            raise EngineError(
+                f"dispatch step fields {sorted(step)}: it has {sorted(_DISPATCH_STEP)}"
+            )
+        return
+    if set(step) != _STATUS_STEP:
+        raise EngineError(f"{kind} step fields {sorted(step)}: it has {sorted(_STATUS_STEP)}")
+    payload = step["payload"]
+    if not isinstance(payload, dict):
+        raise EngineError(f"{kind} step payload {payload!r} is not an object")
+    if not isinstance(job, str) or payload.get("job") != job:
+        raise EngineError(f"{kind} step payload job {payload.get('job')!r}: the plan's is {job!r}")
+    if (
+        not is_wire_int(run)
+        or not is_wire_int(payload.get("run_number"))
+        or payload.get("run_number") != run
+    ):
+        raise EngineError(
+            f"{kind} step payload run_number {payload.get('run_number')!r}: the plan's is {run!r}"
+        )
+    if (payload.get("hold") is True) != (kind == "hold") or (kind == "feed" and "hold" in payload):
+        raise EngineError(f"{kind} step payload hold {payload.get('hold')!r}")
+    if kind == "hold" and payload.get("status") != "FAILURE":
+        # the interruption hold is one FAILURE transition (`runner_attempts.HOLD_INPUT`)
+        raise EngineError(f"hold step payload status {payload.get('status')!r}: a hold is FAILURE")
+    fresh_event(Event(at=_ANY_INSTANT, kind="STATUS", payload=payload))
 
 
 def check_restart_boxes(intent: Mapping[str, Any]) -> None:
@@ -300,7 +472,7 @@ def check_record(record: Record) -> None:
     if kind == "dispatch":
         check_dispatch(body)
     if kind == "follow_up" and body.get("event") == "plan":
-        _check_steps(body.get("steps", []), body.get("plan"))
+        check_plan(body)
     if kind not in KINDS:
         raise EngineError(f"record kind {kind!r}: this binary knows {sorted(KINDS)}")
     if kind == "engine" and body.get("event") not in ENGINE_EVENTS:
@@ -689,9 +861,19 @@ def _check_replay(record: Record, wire: dict[str, Any] | None, inputs: dict[Any,
         for key in ("woken", "seeded"):
             if not all(isinstance(name, str) for name in wire.get(key, ())):
                 raise TypeError(f"segment {key} names are not all text")
+        changed_jobs(body)
     elif record.kind == "config" and body.get("event") == "intent":
-        for entry in body.get("stop") or ():
-            entry["attempt"], str(entry["job"]), int(entry["run_number"])
+        check_intent(body)
+
+
+def changed_jobs(body: Mapping[str, Any]) -> list[str]:
+    """The jobs a `config applied` record names changed (`runner_update.application_body`),
+    which a file watch taken up at a restart reads (DL-566): a list of names, none when the key
+    is absent, or ValueError (DL-585)."""
+    changed = body.get("changed", [])
+    if not isinstance(changed, list) or not all(isinstance(job, str) for job in changed):
+        raise ValueError(f"config applied changed is {changed!r}, not a list of job names")
+    return changed
 
 
 # ---------------------------------------------------------------- the open table
@@ -728,6 +910,19 @@ class PendingDispatch:
     scheduled_at: str
 
 
+def _pending(seq: object, job: object, run_number: object, scheduled_at: object) -> PendingDispatch:
+    """A pending start as the open table holds it, from a `dispatch_pending` record or a
+    snapshot, or ValueError naming the field (DL-585): its seq and run number are integers from
+    1, its job a name, and its instant a timestamp, which the start's invocation names."""
+    if not is_wire_int(seq) or seq < 1:
+        raise ValueError(f"pending seq is {seq!r}, not an integer from 1")
+    if not isinstance(job, str) or not job:
+        raise ValueError(f"pending job is {job!r}, not a job name")
+    if not is_wire_int(run_number) or run_number < 1:
+        raise ValueError(f"pending run_number is {run_number!r}, not an integer from 1")
+    return PendingDispatch(seq, job, run_number, _timestamp(scheduled_at, "pending scheduled_at"))
+
+
 @dataclass
 class OpenPlan:
     """A follow-up plan whose one effect is not done (DL-426). `done` stays empty and keeps the
@@ -743,6 +938,23 @@ class OpenPlan:
     #: the end its `outcome` record holds (the wrapper's, or the completion's instant), which a
     #: restart stamps the plan's steps with; None when the outcome holds none
     ended: str | None = None
+
+
+def _open_plan(seq: int, body: Mapping[str, Any], ended: object) -> OpenPlan:
+    """A plan with its one step not done, from a `follow_up` record whose check passed
+    (`check_plan`) or a snapshot's, or ValueError naming the field (DL-585): its seq and run
+    number are integers from 1, its attempt and job are text, and its end is a timestamp or
+    none, which the restart's feed reads."""
+    attempt, job, run_number = body["attempt"], body["job"], body["run_number"]
+    if not is_wire_int(seq) or seq < 1:
+        raise ValueError(f"plan seq is {seq!r}, not an integer from 1")
+    if not isinstance(attempt, str) or not isinstance(job, str):
+        raise ValueError(f"plan attempt {attempt!r} or job {job!r} is not text")
+    if not is_wire_int(run_number) or run_number < 1:
+        raise ValueError(f"plan run_number is {run_number!r}, not an integer from 1")
+    end = None if ended is None else _naive(ended, "plan ended")
+    steps = [dict(step) for step in body["steps"]]
+    return OpenPlan(seq, attempt, job, run_number, str(body["plan"]), steps, ended=end)
 
 
 class OpenTable:
@@ -889,21 +1101,14 @@ class OpenTable:
                 dispatch=dict(body),
             )
         for p in payload.get("pending") or ():
-            table.pending[p["seq"]] = PendingDispatch(
+            table.pending[p["seq"]] = _pending(
                 p["seq"], p["job"], p["run_number"], p["scheduled_at"]
             )
         for p in payload.get("plans") or ():
-            _check_steps(p.get("steps", []), p.get("plan"))
-            table.plans[p["attempt"]] = OpenPlan(
-                p["seq"],
-                p["attempt"],
-                p["job"],
-                p["run_number"],
-                p["plan"],
-                [dict(step) for step in p["steps"]],
-                {int(step): seq for step, seq in p["done"]},
-                p.get("ended"),
-            )
+            check_plan(p)
+            plan = _open_plan(p["seq"], p, p.get("ended"))
+            plan.done = {int(step): seq for step, seq in p["done"]}
+            table.plans[plan.attempt] = plan
         return table
 
 
@@ -986,8 +1191,8 @@ class _OpenStage:
             self._note_stops(body)
         elif record.kind == "dispatch_pending":
             if body.get("event") == "pending":
-                self.pending[seq] = PendingDispatch(
-                    seq, str(body["job"]), int(body["run_number"]), str(body["scheduled_at"])
+                self.pending[seq] = _pending(
+                    seq, body["job"], body["run_number"], body["scheduled_at"]
                 )
             else:
                 self.pending.discard(int(body["pending"]))
@@ -1028,17 +1233,8 @@ class _OpenStage:
     def _note_follow_up(self, seq: int, body: Mapping[str, Any]) -> None:
         attempt = str(body["attempt"])
         if body.get("event") == "plan":
-            steps = [dict(step) for step in body.get("steps") or ()]
-            if steps:
-                self.plans[attempt] = OpenPlan(
-                    seq,
-                    attempt,
-                    str(body["job"]),
-                    int(body["run_number"]),
-                    str(body["plan"]),
-                    steps,
-                    ended=self._ended.get(attempt),
-                )
+            if body.get("steps"):
+                self.plans[attempt] = _open_plan(seq, body, self._ended.get(attempt))
             return
         self.plans.discard(attempt)
 
@@ -1057,15 +1253,21 @@ def outcome_end(body: Mapping[str, Any]) -> str | None:
     journal's time; None for an interruption with no wrapper end (DL-426, DL-582, spec-restart
     §4). A wrapper end that reaches a record has passed the decoder's check."""
     ended = (body.get("status") or {}).get("ended_at")
-    if isinstance(ended, str):
-        return naive_utc(datetime.fromisoformat(ended)).isoformat()
+    if ended is not None:
+        # a present end of any type is the wrapper's; one that does not read is refused, never
+        # replaced by the record's instant (DL-585)
+        if not isinstance(ended, str):
+            raise ValueError(f"status.ended_at {ended!r} is not an ISO 8601 timestamp")
+        return _utc(ended, "status.ended_at").isoformat()
     if body.get("outcome") in ("natural", "spawn_failed") and isinstance(body.get("at"), str):
-        return str(body["at"])
+        return _timestamp(body["at"], "at")
     return None
 
 
-def _instant(value: object) -> datetime | None:
-    return datetime.fromisoformat(value) if isinstance(value, str) else None
+def _instant(value: object, field: str) -> datetime | None:
+    """A record's or a snapshot's instant: None for no text, else the timestamp, or
+    ValueError naming `field`."""
+    return _parsed(value, field) if isinstance(value, str) else None
 
 
 @dataclass
@@ -1099,8 +1301,8 @@ class Position:
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any]) -> Position:
         return cls(
-            last_at=_instant(payload.get("last_at")),
-            frontier=_instant(payload.get("frontier")),
+            last_at=_instant(payload.get("last_at"), "position last_at"),
+            frontier=_instant(payload.get("frontier"), "position frontier"),
             ticks={(str(job), str(at)) for job, at in payload.get("ticks") or ()},
         )
 
@@ -1133,14 +1335,14 @@ class _PositionStage:
         stamp: datetime | None = None
         semantic = False
         if kind == "config" and body.get("event") == "applied":
-            stamp, semantic = _instant(body.get("at")), True
+            stamp, semantic = _instant(body.get("at"), "at"), True
         elif kind == "input":
-            stamp = _instant(body.get("at"))
+            stamp = _instant(body.get("at"), "at")
             semantic = body.get("kind") is None or body.get("source") == "scheduler"
         elif kind == "drop":
-            stamp, semantic = _instant(body.get("at")), True
+            stamp, semantic = _instant(body.get("at"), "at"), True
         elif kind == "dispatch":
-            stamp = _instant(body.get("started_at"))
+            stamp = _instant(body.get("started_at"), "started_at")
         if stamp is None:
             return
         if self.last_at is None or stamp > self.last_at:
@@ -1230,7 +1432,8 @@ def encode_snapshot(
     evidence: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> bytes:
     """The snapshot's canonical bytes. The update state is the open table's update in STOPPING
-    (its `config intent`), null when none stops."""
+    (its `config intent`), null when none stops. The writer reads them back before it stores
+    them (`Engine.take_snapshot`, DL-585)."""
     return canonical_bytes(
         {
             "state_version": STATE_MACHINE_VERSION,
@@ -1251,24 +1454,52 @@ def encode_snapshot(
 
 
 def _with_update(table: OpenTable, update: Any) -> OpenTable:
-    """`table` holding the snapshot's update in STOPPING."""
-    table.update = dict(update) if isinstance(update, Mapping) else None
-    if table.update is not None:
-        try:
-            check_restart_boxes(table.update)
-        except EngineError as exc:
-            raise ValueError(str(exc)) from exc
+    """`table` holding the snapshot's update in STOPPING: none, or its intent with its seq, read
+    as the restart's resume reads it (`check_intent`). A value that is not an object is refused,
+    never read as no update (DL-585)."""
+    if update is None:
+        table.update = None
+        return table
+    if not isinstance(update, Mapping):
+        raise ValueError(f"update is {type(update).__name__}, not an object or null")
+    try:
+        check_restart_boxes(update)
+    except EngineError as exc:
+        raise ValueError(str(exc)) from exc
+    seq = update.get("seq")
+    if not is_wire_int(seq) or seq < 1:
+        raise ValueError(f"update seq is {seq!r}, not an integer from 1")
+    check_intent(update)
+    table.update = dict(update)
     return table
 
 
 def _with_revs(runs: dict[str, Any]) -> dict[str, Any]:
     """A snapshot's retained run history, every run with the configuration rev it opened under
-    (`rev`, required: a reader never derives one), or ValueError."""
+    (`rev`, required: a reader never derives one), each read as the next snapshot's writer
+    reads it (`runner_history.history_windows`), or ValueError."""
+    from dsl41.runner_history import history_windows
+
     for job, kept in runs.items():
         for run in kept:
             if not is_wire_int(run.get("rev")):
                 raise ValueError(f"retained run {job}.{run.get('run')} records no rev")
+    history_windows(runs)
     return runs
+
+
+def _held(evidence: object) -> dict[str, dict[str, Any]]:
+    """A snapshot's held evidence: job -> the evidence its hold shows, with the run number it
+    holds for, an integer from 1 (spec-crash), or ValueError naming the job (DL-585)."""
+    if not isinstance(evidence, dict):
+        raise ValueError(f"evidence is {type(evidence).__name__}, not an object")
+    for job, held in evidence.items():
+        run = held.get("run_number") if isinstance(held, dict) else None
+        if not is_wire_int(run) or run < 1:
+            raise ValueError(f"evidence[{job!r}] holds no run_number from 1: {held!r}")
+        if held.get("kind") not in OUTCOMES:
+            raise ValueError(f"evidence[{job!r}] holds no interruption kind: {held!r}")
+    return {str(job): dict(held) for job, held in evidence.items()}
 
 
 def check_root_ir_version(store: Store, *, where: str) -> None:
@@ -1290,7 +1521,10 @@ def read_snapshot(store: Store, *, where: str) -> Snapshot | None:
     the root's IR-F is checked before the snapshot is read (`check_root_ir_version`, DL-561); a
     snapshot another state version wrote is refused by name (DL-424)."""
     check_root_ir_version(store, where=where)
-    stored = store.latest_snapshot()
+    try:
+        stored = store.latest_snapshot()
+    except CanonError as exc:  # text where the store keeps bytes
+        raise StoredStateRefused(where, "snapshot", exc) from exc
     if stored is None:
         return None
     if stored.state_version != STATE_MACHINE_VERSION:
@@ -1301,13 +1535,20 @@ def read_snapshot(store: Store, *, where: str) -> Snapshot | None:
     return decode_snapshot(stored.seq, stored.data, where=where)
 
 
-def decode_snapshot(seq: int, data: bytes, *, where: str) -> Snapshot:
-    """A stored snapshot read back; one that does not read is refused naming `where`."""
+def decode_snapshot(seq: int, data: bytes, *, where: str, remedy: str = STORED_REMEDY) -> Snapshot:
+    """A stored snapshot read back; one that does not read, or whose rows break an invariant
+    (`check_carried_rows`, the frontiers' indices, the open table's records, the held evidence,
+    the retained runs) is refused naming `where`, its seq and the field, with `remedy`
+    (DL-585)."""
     try:
         raw: Any = decode(data)
         if type(raw["state_version"]) is not int or raw["state_version"] != STATE_MACHINE_VERSION:
             raise ValueError("incompatible snapshot state_version")
         front = raw["frontiers"]
+        for key in ("committed_index", "applied_index"):
+            if not is_wire_int(front[key]) or front[key] < 0:
+                raise ValueError(f"frontiers.{key} is {front[key]!r}, not an integer of at least 0")
+        check_carried_rows(raw["oracle"])
         opened = OpenTable.from_payload(raw["open"])
         if any(d["seq"] > seq for d in opened.dispatches.values()):
             raise ValueError("snapshot dispatch lies beyond its sequence")
@@ -1317,17 +1558,17 @@ def decode_snapshot(seq: int, data: bytes, *, where: str) -> Snapshot:
             frontiers=Frontiers(
                 committed_index=front["committed_index"],
                 applied_index=front["applied_index"],
-                at=_instant(front["at"]),
+                at=_instant(front["at"], "frontiers.at"),
             ),
             position=Position.from_payload(raw["position"]),
-            config_rev=int(raw["config_rev"]),
+            config_rev=_rev(raw["config_rev"]),
             open=_with_update(opened, raw.get("update")),
             update=raw.get("update"),
             runs=_with_revs(dict(raw["runs"])),
-            evidence=dict(raw.get("evidence") or {}),
+            evidence=_held(raw.get("evidence") or {}),
         )
-    except (CanonError, KeyError, TypeError, ValueError) as exc:
-        raise EngineError(f"{where}: unreadable snapshot at seq {seq}: {exc}") from exc
+    except CONTENT_FAULTS as exc:
+        raise StoredStateRefused(where, f"snapshot at seq {seq}", exc, remedy=remedy) from exc
 
 
 # ---------------------------------------------------------------- the writer
@@ -1392,8 +1633,35 @@ def _gravity(fault: Exception) -> int:
 #: folds and the readers raise on a value of the wrong shape (`CanonError` and pydantic's
 #: `ValidationError` are `ValueError`s; `KeyError` and `IndexError` are `LookupError`s). Any
 #: other exception, `MemoryError` or `OSError` among them, is not the record's fault and leaves
-#: the append unchanged.
+#: the append unchanged. A read of stored state tells the two apart the same way (DL-585): a
+#: `sqlite3` error, an `OSError` or a `MemoryError` is the machine's, and keeps its code.
 CONTENT_FAULTS: Final = (EngineError, ValueError, TypeError, LookupError, AttributeError)
+
+
+class StoredStateRefused(EngineError):
+    """Authoritative state read back from a store does not read, or breaks an invariant
+    (DL-585): the text names `where` (the store file or the run root), what (a journal record
+    and its seq, a snapshot and its seq), the step that refused it when there is one, and the
+    fault, which names the field; then `remedy`, `STORED_REMEDY` unless the engine refuses its
+    own snapshot's write. A start that meets it is refused before it activates anything, exit 2.
+    The cause is chained."""
+
+    def __init__(
+        self,
+        where: str,
+        what: str,
+        cause: Exception,
+        *,
+        step: str | None = None,
+        remedy: str = STORED_REMEDY,
+    ) -> None:
+        super().__init__(f"{_unreadable(where, what, cause, step)}; {remedy}")
+
+
+def _unreadable(where: str, what: str, cause: Exception, step: str | None = None) -> str:
+    fault = str(cause) if isinstance(cause, EngineError) else f"{type(cause).__name__}: {cause}"
+    failed = "" if step is None else f", at {step}"
+    return f"{where}: unreadable {what}{failed}: {fault}"
 
 
 class AppendRefused(EngineError):
@@ -1425,6 +1693,176 @@ class _Prepared:
     position: _PositionStage
     wires: list[tuple[dict[str, Any], int]] = field(default_factory=list)
     owners: list[RecordOwner] = field(default_factory=list)
+    #: each input's request id by its index, for the decision after it (`_check_replay`)
+    inputs: dict[Any, Any] = field(default_factory=dict)
+    #: the run each STATUS input named, by its index, for its decision (`record_owner`)
+    status: dict[Any, tuple[str, int | None]] = field(default_factory=dict)
+
+    def take(self, seq: int, offset: int, record: Record) -> tuple[str, Exception] | None:
+        """Run the prepare's steps on `record` at `seq`, over what the records taken before it
+        left: its check, the open table's fold, the position's fold, its wire projection and
+        that line's encoded size, the readers of the replay and the restart (`_check_replay`),
+        and its history index row. Answers the first step whose content fault
+        (`CONTENT_FAULTS`) refused it, with the fault, or None; any other exception leaves as
+        it is (DL-584). The append and the read of a store's tail share it (DL-585)."""
+        step = "its check"
+        try:
+            check_record(record)
+            step = "the open table's fold"
+            self.open.fold(seq, record)
+            step = "the position's fold"
+            self.position.fold(record)
+            step = "its wire projection"
+            wire = _project(record)
+            if wire is not None:
+                step = "its encoded size"
+                self.wires.append((wire, _wire_size(wire)))
+            step = "the readers of the replay and the restart"
+            _check_replay(record, wire, self.inputs)
+            step = "its history index row"
+            owner = record_owner(offset, record, self.status)
+        except CONTENT_FAULTS as exc:
+            return step, exc
+        if owner is not None:
+            self.owners.append(owner)
+        return None
+
+
+@dataclass(frozen=True)
+class Tail:
+    """A store's records after a snapshot's seq (or all of them), each read as the append that
+    wrote them prepared it (`read_tail`): the records in seq order, the wire records among
+    them in order, and the open table and the position they leave."""
+
+    records: list[tuple[int, Record]]
+    wires: list[dict[str, Any]]
+    open: OpenTable
+    position: Position
+
+
+@dataclass(frozen=True)
+class OfflineRead:
+    """What an offline reader read of a store's records: the wire records, and each record it
+    left out because it does not read, by seq, as one line naming the record, the step and the
+    field (DL-585)."""
+
+    wires: list[dict[str, Any]]
+    damaged: list[tuple[int, str]]
+
+
+def _replayed(record: Record) -> bool:
+    """Whether a replay reads `record`: an input, a decision, a configuration's application."""
+    return record.kind in ("input", "decision") or (
+        record.kind == "config" and record.payload.get("event") == "applied"
+    )
+
+
+def check_seeded(body: Mapping[str, Any], configuration: Configuration) -> None:
+    """The globals a `config applied` record seeds are ones its revision declares (DL-579), or
+    ValueError naming the name and the rev (DL-585)."""
+    declared = configuration.catalog.globals_declared
+    for name in body.get("seeded") or ():
+        if name not in declared:
+            raise ValueError(
+                f"seeded {name!r} is no global configuration rev {body['rev']} declares"
+            )
+
+
+def read_offline(
+    store: Store, after: int, *, where: str, configs: Configurations | None = None
+) -> OfflineRead:
+    """The records after `after` for a replay that starts nothing (`dsl41 journal`, `dsl41
+    runs`), each read through the prepare's steps as a restart reads its tail
+    (`_Prepared.take`), over empty tables. A row that does not decode, and an input, a decision
+    or a configuration's application that does not read, refuse the read by name
+    (`StoredStateRefused`): the replay cannot do without them. With `configs`, each
+    application's seeded names are checked against its revision (`check_seeded`). Any other
+    record that does not read is left out and named, and the read goes on (DL-585)."""
+    prepared = _Prepared(_OpenStage(OpenTable()), _PositionStage(Position()))
+    damaged: list[tuple[int, str]] = []
+    try:
+        for offset, (seq, record) in enumerate(store.read_from(after)):
+            kept = len(prepared.wires)
+            failed = prepared.take(seq, offset, record)
+            if failed is None and configs is not None and record.kind == "config":
+                body = record.payload
+                if body.get("event") == "applied":
+                    try:
+                        check_seeded(body, configs(int(body["rev"])))
+                    except ValueError as fault:
+                        failed = ("its revision's globals", fault)
+            if failed is None:
+                continue
+            step, cause = failed
+            what = f"journal record at seq {seq} ({record.kind})"
+            if _replayed(record):
+                raise StoredStateRefused(where, what, cause, step=step) from cause
+            del prepared.wires[kept:]
+            damaged.append((seq, f"{_unreadable(where, what, cause, step)}; left out"))
+    except UnreadableRecord as exc:
+        raise StoredStateRefused(where, f"journal record at seq {exc.seq}", exc) from exc
+    return OfflineRead([wire for wire, _ in prepared.wires], damaged)
+
+
+def wire_records(store: Store, *, where: str, skip: Collection[int] = ()) -> OfflineRead:
+    """Every retained record's wire projection (`wire_record`), for `dsl41 runs`'s history: a
+    pruned head is read as it is, so only each record's own check runs. A row that does not
+    decode, and a record a replay reads whose check refuses it, refuse the read by name; any
+    other is left out and named. The records in `skip`, which another read left out, are left
+    out here too, so they contribute nothing (DL-585)."""
+    wires: list[dict[str, Any]] = []
+    damaged: list[tuple[int, str]] = []
+    try:
+        for seq, record in store.read_from(0):
+            if seq in skip:
+                continue
+            try:
+                wire = wire_record(record)
+            except CONTENT_FAULTS as exc:
+                what = f"journal record at seq {seq} ({record.kind})"
+                if _replayed(record):
+                    raise StoredStateRefused(where, what, exc, step="its check") from exc
+                damaged.append((seq, f"{_unreadable(where, what, exc, 'its check')}; left out"))
+                continue
+            if wire is not None:
+                wires.append(wire)
+    except UnreadableRecord as exc:
+        raise StoredStateRefused(where, f"journal record at seq {exc.seq}", exc) from exc
+    return OfflineRead(wires, damaged)
+
+
+def read_tail(
+    store: Store,
+    after: int,
+    *,
+    where: str,
+    open_table: OpenTable | None = None,
+    position: Position | None = None,
+) -> Tail:
+    """Read the records after `after` through the steps of the append's prepare
+    (`_Prepared.take`), each over what those before it left, and fold them into `open_table`
+    and `position` (a snapshot's; empty ones when not given) once every record has passed. A
+    record that does not decode or fails a step is refused with `StoredStateRefused`, naming
+    `where`, its seq, its kind and the step, and the table and the position are left as they
+    were. Any other exception (the store's I/O) leaves as it is. The restart and the offline
+    replay read a tail here (DL-584, DL-585)."""
+    open_table = OpenTable() if open_table is None else open_table
+    position = Position() if position is None else position
+    prepared = _Prepared(_OpenStage(open_table), _PositionStage(position))
+    records: list[tuple[int, Record]] = []
+    try:
+        for offset, (seq, record) in enumerate(store.read_from(after)):
+            failed = prepared.take(seq, offset, record)
+            if failed is not None:
+                step, exc = failed
+                what = f"journal record at seq {seq} ({record.kind})"
+                raise StoredStateRefused(where, what, exc, step=step) from exc
+            records.append((seq, record))
+    except UnreadableRecord as exc:
+        raise StoredStateRefused(where, f"journal record at seq {exc.seq}", exc) from exc
+    prepared.open.install()
+    prepared.position.install()
+    return Tail(records, [wire for wire, _ in prepared.wires], open_table, position)
 
 
 class Journal:
@@ -1549,30 +1987,13 @@ class Journal:
         step; any other exception leaves as it is (DL-584)."""
         prepared = _Prepared(_OpenStage(self.open), _PositionStage(self.position))
         first = self.next_seq()
-        inputs: dict[Any, Any] = {}
-        status: dict[Any, tuple[str, int | None]] = {}
         for offset, record in enumerate(records):
-            seq = first + offset
-            step = "its check"
-            try:
-                check_record(record)
-                step = "the open table's fold"
-                prepared.open.fold(seq, record)
-                step = "the position's fold"
-                prepared.position.fold(record)
-                step = "its wire projection"
-                wire = _project(record)
-                if wire is not None:
-                    step = "its encoded size"
-                    prepared.wires.append((wire, _wire_size(wire)))
-                step = "the readers of the replay and the restart"
-                _check_replay(record, wire, inputs)
-                step = "its history index row"
-                owner = record_owner(offset, record, status)
-            except CONTENT_FAULTS as exc:
-                raise AppendRefused(record, offset, len(records), seq, step, exc) from exc
-            if owner is not None:
-                prepared.owners.append(owner)
+            failed = prepared.take(first + offset, offset, record)
+            if failed is not None:
+                step, exc = failed
+                raise AppendRefused(
+                    record, offset, len(records), first + offset, step, exc
+                ) from exc
         return prepared
 
     def next_seq(self) -> int:
@@ -2254,15 +2675,28 @@ class StoreReplay:
     replay: Replay
     records: list[dict[str, Any]]
     anchor: Snapshot | None
+    #: each record the replay left out because it does not read, by seq (`read_offline`)
+    damaged: list[tuple[int, str]] = field(default_factory=list)
 
 
 def load_configuration(store: Store, rev: int, *, where: str) -> Configuration:
-    """The store's configuration row `rev`, or refused naming `where`."""
+    """The store's configuration row `rev`, read against the digest stored with it, or refused
+    naming `where` and the rev: bytes whose sha256 is not their recorded digest are not read
+    (DL-585)."""
     try:
-        data = store.get_config(rev)
+        data, digest = store.get_config_row(rev)
     except KeyError as exc:
         raise EngineError(f"{where}: the store holds no configuration rev {rev}") from exc
-    return Configuration.from_bytes(data, where=where)
+    except CanonError as exc:  # text where the store keeps bytes
+        raise EngineError(
+            f"{where}: unreadable configuration rev {rev}: {exc}; {STORED_REMEDY}"
+        ) from exc
+    if "sha256:" + hashlib.sha256(data).hexdigest() != digest:
+        raise EngineError(
+            f"{where}: configuration rev {rev} does not match its recorded digest {digest!r};"
+            f" {STORED_REMEDY}"
+        )
+    return Configuration.from_bytes(data, where=f"{where}: configuration rev {rev}")
 
 
 def replay_store(store: Store, *, where: str, fallback: Configuration | None = None) -> StoreReplay:
@@ -2272,10 +2706,14 @@ def replay_store(store: Store, *, where: str, fallback: Configuration | None = N
     snapshot, as a restart does, under the snapshot's configuration, and its trace covers what
     follows the snapshot; a pruned store with no snapshot, or with one another state version
     wrote, is refused by name. `fallback` stands in for a store that holds no configuration
-    row yet."""
-    first = next(iter(store.read_from(0)), None)
+    row yet. The records are read as a restart reads its tail (`read_offline`): a record the
+    replay needs that does not read is refused by name, any other is left out and named in
+    `damaged` (DL-585)."""
+    try:
+        first = next(iter(store.read_from(0)), None)
+    except UnreadableRecord as exc:
+        raise StoredStateRefused(where, f"journal record at seq {exc.seq}", exc) from exc
     anchor: Snapshot | None = None
-    rev = first_rev(store)
     if first is not None and first[0] > 1:
         anchor = read_snapshot(store, where=where)
         if anchor is None:
@@ -2283,7 +2721,16 @@ def replay_store(store: Store, *, where: str, fallback: Configuration | None = N
                 f"{where}: the store's oldest records are pruned and it holds no snapshot to"
                 " replay from"
             )
-        rev = anchor.config_rev
+    after = 0 if anchor is None else anchor.seq
+    # the tail is folded over empty tables, so the anchor the caller reads keeps its own
+
+    def configs(found: int) -> Configuration:
+        return load_configuration(store, found, where=where)
+
+    read = read_offline(store, after, where=where, configs=configs)
+    records = read.wires
+    # the first record has passed its check above when the replay starts at genesis
+    rev = first_rev(store) if anchor is None else anchor.config_rev
     if fallback is not None and first is None:
         # a store with no record holds no configuration of its own yet
         configuration = fallback.model_copy()
@@ -2295,16 +2742,14 @@ def replay_store(store: Store, *, where: str, fallback: Configuration | None = N
         oracle = Oracle(catalog, **reading)
     else:
         oracle = restore_oracle(catalog, anchor.rows, **reading)
-    after = 0 if anchor is None else anchor.seq
-    records = [w for _, record in store.read_from(after) if (w := wire_record(record)) is not None]
     replay = replay_inputs(
         oracle,
         records,
         frontiers=None if anchor is None else anchor.frontiers,
         rev=rev,
-        configs=lambda found: load_configuration(store, found, where=where),
+        configs=configs,
     )
-    return StoreReplay(oracle, replay, records, anchor)
+    return StoreReplay(oracle, replay, records, anchor, read.damaged)
 
 
 def first_rev(store: Store) -> int:

@@ -112,7 +112,7 @@ from dsl41.runner_journal import (
     load_configuration,
     open_reader,
     replay_store,
-    wire_record,
+    wire_records,
 )
 from dsl41.runner_ledger import STATE_MACHINE_VERSION
 from dsl41.runner_store import Interval, RunEvidence, Store
@@ -365,7 +365,7 @@ def _trace_windows_by_job(
     }
 
 
-def _history_windows(
+def history_windows(
     history: Mapping[str, Sequence[Mapping[str, Any]]],
 ) -> dict[str, list[_TraceWindow]]:
     """A snapshot's run history read back as windows, each `partial` (decision 6)."""
@@ -403,7 +403,7 @@ def run_history(
     A pruned store's reader seeds its windows from it, so a retained run that began before the
     snapshot keeps its row. Each run carries `rev`, the configuration rev it opened under
     (`start_rev` is the trace's), so a pruned store's reader labels it with its own rev."""
-    windows = _trace_windows_by_job(trace, anchor, _history_windows(history), start_rev)
+    windows = _trace_windows_by_job(trace, anchor, history_windows(history), start_rev)
     out: dict[str, list[dict[str, Any]]] = {}
     for job, runs in sorted(windows.items()):
         kept = [
@@ -1015,7 +1015,7 @@ def fold_run_rows(
     stored = _StoredRuns({}, {}) if evidence is None else _stored_runs(evidence, anchor_runs)
     trace_windows = _assigned(
         _trace_windows_by_job(
-            trace, anchor, _history_windows(history or {}), first if is_wire_int(first) else None
+            trace, anchor, history_windows(history or {}), first if is_wire_int(first) else None
         ),
         stored,
     )
@@ -1105,8 +1105,10 @@ def replay_trace(store: Store, configuration: Configuration, where: str) -> list
     return _replay(store, configuration, where).oracle.trace()
 
 
-def read_run_root(run_root: Path) -> list[RunRow]:
+def read_run_root(run_root: Path, damaged: list[str] | None = None) -> list[RunRow]:
     """One run root's history: its store's records folded under the configuration it ran.
+    Each record left out because it does not read is named in `damaged`, one line each, and
+    the rest is read (DL-585).
 
     The cost is one replay; `--job` and `--since` filter after the fold."""
     try:
@@ -1131,11 +1133,17 @@ def read_run_root(run_root: Path) -> list[RunRow]:
                     f"{run_root}: the store holds no configuration: its first start ended before"
                     " writing one"
                 )
-            configuration = Configuration.from_bytes(store.get_config(current), where=str(run_root))
-            records = [
-                w for _, record in store.read_from(0) if (w := wire_record(record)) is not None
-            ]
+            configuration = load_configuration(store, current, where=str(run_root))
             replayed = _replay(store, configuration, str(run_root))
+            # a record the replay left out contributes nothing here either: no run fact, no
+            # spool read; each left-out record is named once (DL-585)
+            read = wire_records(
+                store, where=str(run_root), skip={seq for seq, _ in replayed.damaged}
+            )
+            records = read.wires
+            if damaged is not None:
+                lines = dict(replayed.damaged) | dict(read.damaged)
+                damaged.extend(line for _, line in sorted(lines.items()))
             if replayed.anchor is not None or not records or records[0].get("rec") != "segment":
                 # a replay from a snapshot opens its trace under the snapshot's rev, and its CONFIG
                 # marks move it; a retained configuration record older than the snapshot sets no
@@ -1191,13 +1199,18 @@ def run_order(row: RunRow) -> tuple[str, datetime]:
 
 
 def read_run_roots(
-    run_roots: Sequence[Path], *, job: str | None = None, since: datetime | None = None
+    run_roots: Sequence[Path],
+    *,
+    job: str | None = None,
+    since: datetime | None = None,
+    damaged: list[str] | None = None,
 ) -> list[RunRow]:
     """Every named run root's rows, combined and filtered (`--job`, `--since`), sorted by
-    `run_order`: the shape the CLI prints."""
+    `run_order`: the shape the CLI prints. `damaged` takes a line for each record left out
+    (`read_run_root`)."""
     rows: list[RunRow] = []
     for run_root in run_roots:
-        rows.extend(read_run_root(run_root))
+        rows.extend(read_run_root(run_root, damaged))
     if job is not None:
         rows = [row for row in rows if row.job == job]
     if since is not None:

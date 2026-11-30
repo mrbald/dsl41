@@ -28957,3 +28957,39 @@ relitigate an entry; append a new one.
   the Python values; a writer that puts a tuple or a `datetime` where the store keeps a list or
   a string is the typed writers' to prevent. A record already stored is read as before: a store
   that holds a bad `ended_at` (BUG-115) waits for the stored-state checks.
+- DL-585 A start reads its stored state before it activates anything; a value that does not read
+  refuses it by name, and the offline readers name it and go on
+  (2026-11-30; owner ruling, group-01 design A3; closes BUG-74, BUG-75 and BUG-115; narrows DL-428,
+  DL-432, DL-433, DL-566 and DL-584 (7); runner_startup.py, runner_journal.py, runner_store.py,
+  oracle_state.py, runner.py, runner_update.py, reload_plan.py, runner_history.py, runner_config.py,
+  runner_ledger.py, runner_runs.py, cli_run.py; docs: runner-design §7, deploy, incident-triage,
+  control-protocol §4, blocks/capacity)
+  THE RULE. (1) Before it builds its engine, a start decodes and checks the latest snapshot, every
+  record after it through the append's prepare (DL-584), the first record and the newest stamp, the
+  configuration rows of the opening revision, the active one and each revision the tail applies,
+  each against its stored digest, each seeded name against its rev, the update in STOPPING as its
+  resume reads it (each stop entry's job in the running configuration, an open attempt's job and
+  run) and its plan from the bytes `plan.json` hashes, the held evidence, and before the snapshot
+  only the `config applied` records an open file watch needs, streamed. A value that does not read
+  is refused as an `EngineError` (most as `StoredStateRefused`), exit 2, naming the store, the
+  record (seq, rev or plan token and file) and the field. (2) Snapshot rows: allocators, run
+  numbers, revisions, spent units and frontier indices are integers, not booleans, not negative; the
+  period, a seeded rev and `config_rev` from 1; a waiter rank exactly on a QUE_WAIT row of the jobs
+  table, positive, distinct, at most `enqueue_counter`; timer tokens likewise against `timer_seq`,
+  apart from the ranks. (3) A plan has the one step its kind names (dispatch: ss11a run id, ordinal
+  from 2, `DSL41_SCHEDULED_AT`, cause; feed or hold: a STATUS payload naming the plan's job and run,
+  a hold FAILURE) and a zone-free saved end. A non-null stored end must be a timestamp convertible
+  to UTC, whatever its type, and so must a dispatch's start time. The live prepare runs these. (4)
+  The engine reads a snapshot's bytes back before storing them; one that does not read or holds no
+  `last_at` fails the write (the latch, exit 1), and the earlier snapshot stays. (5) Only a content
+  fault refuses; `sqlite3`, `OSError` and `MemoryError` keep their codes. (6) `dsl41 journal` and
+  `dsl41 runs` read the same way: a record they can do without that does not read contributes
+  nothing and is named on standard error, the rest shown; a snapshot or a row that does not decode,
+  or an input, decision, configuration application, seeded name or configuration row that does not
+  read, refuses them, exit 2. `history` shows a stored end that does not read as null.
+  THE CAUSE. A read-back failure was a traceback and exit 1, restarted in a loop (a stored bad
+  `ended_at`), or met after activation (evidence, watch changes, intent, plan steps, revs).
+  THE COST. One more decode of each snapshot on the engine's loop.
+  WHAT IT IS NOT. No change to what is stored, the wire or any version; no reader of older formats.
+  Replay's named fault and a statechart error's 7 stay; a database file SQLite cannot read keeps
+  exit 1 (BUG-132).

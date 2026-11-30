@@ -1451,6 +1451,43 @@ starting with non-empty state (DL-433):
    as not a dsl41 store, and the remedy is the same: remove it if the root has never run a
    job (DL-504).
 
+   The state the engine cannot run without is decoded and checked here, before the oracle is
+   built, a record is written, a process is signalled or the socket is bound (DL-585): the
+   latest snapshot; every record after it, read through the append's prepare (§7, DL-584); the
+   store's first record and newest instant; the configuration rows of the opening revision, the
+   active one and each revision the tail applies, each against the digest stored with it, with
+   each `seeded` name one its revision declares; the update in STOPPING as its resume reads it
+   (token, `live_rev`, stop entries, filter), from the tail or the snapshot, each stop entry's
+   job one of the running configuration and an entry naming an open attempt naming that
+   attempt's job and run, and its plan, decoded from the bytes whose sha256 `plan.json` names,
+   read once; the held evidence; and, before the snapshot, only the `config applied` records a
+   resumed file watch reads, streamed. A value that does not read or breaks an invariant
+   refuses the start as an `EngineError`, exit 2, naming the store, the record (its seq,
+   configuration rev or plan token) and the field, and telling the operator to keep the root as
+   it is and escalate. The snapshot's allocators, run numbers, revisions, spent units and
+   frontier indices are integers, not booleans and not negative, checked before a model reads
+   them. A waiter rank is held exactly by a QUE_WAIT row of the snapshot's jobs table (a
+   tombstone keeps a removed waiter's QUE_WAIT and no rank); ranks are positive, distinct and
+   at most `enqueue_counter`. Timer tokens are positive, distinct and at most `timer_seq`,
+   checked apart from the ranks. A plan, in the tail or the snapshot, has the one step its kind
+   names: a dispatch step has the replacement's run id, an ordinal from 2, a timestamp in
+   `DSL41_SCHEDULED_AT` and the cause it follows; a feed or hold step has a STATUS payload
+   naming the plan's job and run, and nothing else; a hold is FAILURE. An outcome's stored end,
+   when not null, is a timestamp convertible to UTC, whatever its type, and so is a dispatch's
+   start time. A plan's saved end is a timestamp with no zone, as the engine's instants are; a
+   pending start's instant and a record's times are timestamps. A fault of the machine (a
+   locked database, a full disk, an unreadable mount, out of memory) is not the content's: it
+   keeps its code. The engine reads a snapshot's bytes back as a restart reads them before it
+   stores them: one that does not read, or that holds no `position.last_at`, is not written,
+   and the engine fails as on a failed write, exit 1. The newest instant is read from the rows'
+   stamps alone.
+
+   `dsl41 journal` and `dsl41 runs` read a store the same way and start nothing. A record the
+   replay does not need that does not read is left out and named in one warning line on
+   standard error, and the rest is read, `dsl41 runs` taking nothing from it; a row that does
+   not decode, or an input, a decision, a configuration's application, a seeded name or a
+   configuration row that does not read, refuses the read by name, exit 2.
+
    For a legacy launch: on a root no update touched, a catalog-hash mismatch
    refuses, so semantics never drift silently; a changed estate needs a fresh
    run root. Socket reread/update refuse JIL-only launches (DL-463). A legacy

@@ -121,6 +121,12 @@ def _dispatch(job: str, attempt: str, first: int, *, at: datetime = T0, **kw: An
     return record
 
 
+def _rerun(at: datetime = T0, attempt: str = A4) -> dict[str, Any]:
+    """A `rerun` plan's dispatch step as `Engine._step_body` writes it."""
+    env = {"DSL41_SCHEDULED_AT": at.isoformat()}
+    return {"step": "dispatch", "attempt": attempt, "ordinal": 2, "env": env, "after": "exit 1"}
+
+
 def _with(record: Record, **fields: Any) -> Record:
     return replace(record, payload={**record.payload, **fields})
 
@@ -138,7 +144,7 @@ def _seed(journal: Journal) -> None:
     journal.append(_dispatch("j1", A1, 4))
     journal.append(pending_record("p", 1, T0, T0))
     ended = {"exit_code": 0, "ended_at": "2026-07-01T08:00:30+00:00"}
-    step = {"step": "dispatch", "env": {"DSL41_SCHEDULED_AT": T0.isoformat()}}
+    step = _rerun()
     journal.append(
         _dispatch("j2", A2, 6),
         outcome_record(A2, "j2", 1, "natural", ended, T0),
@@ -352,7 +358,7 @@ def test_a_refused_outcome_leaves_no_end_for_a_later_plan(tmp_path: Path) -> Non
     ended = outcome_record(A3, "j3", 1, "natural", {"ended_at": "2026-07-01T08:00:30+00:00"}, T0)
     with pytest.raises(AppendRefused):
         journal.append(ended, _rec("tally", {}))
-    step = {"step": "dispatch", "env": {"DSL41_SCHEDULED_AT": T0.isoformat()}}
+    step = _rerun()
     journal.append(plan_record(A3, "j3", 1, "rerun", [step], T0))
     assert journal.open.plans[A3].ended is None
     assert A3 in journal.open.attempts  # the refused outcome closed nothing
@@ -420,7 +426,7 @@ def test_a_later_record_reads_the_staged_effect_of_an_earlier_one(tmp_path: Path
     journal = _store(tmp_path)
     journal.append(_applied())
     ended = {"ended_at": "2026-07-01T08:00:30+00:00"}
-    step = {"step": "dispatch", "env": {"DSL41_SCHEDULED_AT": T0.isoformat()}}
+    step = _rerun()
     tick = {"kind": "STARTJOB", "payload": {"job": "j1"}, "source": "scheduler"}
     first = journal.next_seq()
     journal.append(
@@ -614,7 +620,7 @@ def _batches(draw: st.DrawFn) -> tuple[list[list[Record]], Oracle]:
                 ended.append((run_id, job))
             elif choice == 3 and ended:
                 run_id, job = ended.pop()
-                step = {"step": "dispatch", "env": {"DSL41_SCHEDULED_AT": at.isoformat()}}
+                step = _rerun(at, f"00000000-0000-4000-9000-{serial:012d}")
                 batch.append(plan_record(run_id, job, 1, "rerun", [step], at))
                 plans.append(run_id)
             elif choice == 4 and plans:

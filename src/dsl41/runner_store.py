@@ -71,6 +71,21 @@ class StoreError(Exception):
     """A constraint the store holds was violated, or the file is not a store this binary reads."""
 
 
+class UnreadableRecord(CanonError):
+    """A stored journal row whose time or payload does not decode, naming its `seq` and the
+    field (DL-585). A `CanonError`, so every reader that refuses an undecodable payload refuses
+    it too."""
+
+    def __init__(self, seq: int, cause: Exception) -> None:
+        super().__init__(f"the journal row at seq {seq} does not decode: {cause}")
+        self.seq = seq
+
+
+class UnreadableRow(CanonError):
+    """A stored snapshot or configuration row whose value is not the bytes the store keeps
+    (text where a blob belongs), naming the row (DL-585)."""
+
+
 @dataclass(frozen=True, slots=True)
 class Record:
     """One journal record. `payload` is a canon-grammar mapping; the store keeps its canonical
@@ -388,7 +403,13 @@ class Store(Protocol):
         ...
 
     def latest_at(self) -> datetime | None:
-        """The latest stamp among retained records, independent of seq order (DL-493)."""
+        """The latest stamp among retained records, independent of seq order (DL-493). A stamp
+        that does not read raises `UnreadableRecord` naming its row."""
+        ...
+
+    def read_kind(self, kind: str, after: int, upto: int) -> Iterator[tuple[int, Record]]:
+        """The records of `kind` with a seq above `after` and at most `upto`, in seq order,
+        read a chunk at a time; no record of another kind is decoded (DL-585)."""
         ...
 
     def find_request(self, request_id: str) -> Record | None:
@@ -406,6 +427,11 @@ class Store(Protocol):
 
     def get_config(self, rev: int) -> bytes:
         """The config bytes of `rev`; `KeyError` for a rev never stored."""
+        ...
+
+    def get_config_row(self, rev: int) -> tuple[bytes, str]:
+        """The config bytes of `rev` and the digest stored with them; `KeyError` for a rev
+        never stored."""
         ...
 
     def current_config_rev(self) -> int:
@@ -533,10 +559,36 @@ def _encode(record: Record) -> _Encoded:
     )
 
 
-def _record(row: _Encoded) -> Record:
-    return Record(
-        _unstamp(row.at), row.kind, row.actor, row.request_id, _decode_payload(row.payload)
-    )
+def _stamp_of_row(seq: int, at: object) -> datetime:
+    """A stored journal row's `at_utc`, or `UnreadableRecord` naming its seq and the field. Its
+    payload is not read (DL-585)."""
+    try:
+        return _unstamp(at)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise UnreadableRecord(seq, ValueError(f"at_utc {at!r} is not a timestamp")) from exc
+
+
+def _journal_row(
+    seq: int, at: str, kind: str, actor: str | None, request_id: str | None, payload: bytes
+) -> Record:
+    """One stored journal row read back, or `UnreadableRecord` naming its seq: an `at_utc`
+    that is not a timestamp, or a payload that is not canonical bytes of an object."""
+    stamp = _stamp_of_row(seq, at)
+    try:
+        return Record(stamp, kind, actor, request_id, _decode_payload(payload))
+    except (CanonError, StoreError, TypeError, ValueError) as exc:
+        raise UnreadableRecord(seq, ValueError(f"payload: {exc}")) from exc
+
+
+def _blob(value: object, what: str) -> bytes:
+    """A snapshot's or a configuration's stored value, which the store keeps as a blob."""
+    if not isinstance(value, bytes):
+        raise UnreadableRow(f"{what} holds {type(value).__name__}, not the bytes the store keeps")
+    return value
+
+
+def _record(seq: int, row: _Encoded) -> Record:
+    return _journal_row(seq, row.at, row.kind, row.actor, row.request_id, row.payload)
 
 
 @dataclass(frozen=True, slots=True)
@@ -856,17 +908,25 @@ class MemoryStore:
                 return
             entry = self._rows[at]
             after = entry.seq
-            yield entry.seq, _record(entry.row)
+            yield entry.seq, _record(entry.seq, entry.row)
 
     def last_seq(self) -> int:
         return self._next_seq - 1
 
     def latest_at(self) -> datetime | None:
-        return max((_unstamp(entry.row.at) for entry in self._rows), default=None)
+        if not self._rows:
+            return None
+        newest = max(self._rows, key=lambda entry: entry.row.at)
+        return _stamp_of_row(newest.seq, newest.row.at)
+
+    def read_kind(self, kind: str, after: int, upto: int) -> Iterator[tuple[int, Record]]:
+        for entry in list(self._rows):
+            if after < entry.seq <= upto and entry.row.kind == kind:
+                yield entry.seq, _record(entry.seq, entry.row)
 
     def find_request(self, request_id: str) -> Record | None:
         entry = self._requests.get(request_id)
-        return None if entry is None else _record(entry.row)
+        return None if entry is None else _record(entry.seq, entry.row)
 
     def put_config(self, data: bytes, digest: str) -> int:
         self._configs.append((bytes(data), digest))
@@ -879,9 +939,12 @@ class MemoryStore:
         return None
 
     def get_config(self, rev: int) -> bytes:
+        return self.get_config_row(rev)[0]
+
+    def get_config_row(self, rev: int) -> tuple[bytes, str]:
         if not 1 <= rev <= len(self._configs):
             raise KeyError(rev)
-        return self._configs[rev - 1][0]
+        return self._configs[rev - 1]
 
     def current_config_rev(self) -> int:
         return len(self._configs)
@@ -1012,7 +1075,8 @@ class MemoryStore:
         return [
             entry.seq
             for entry in self._rows
-            if entry.row.kind == "engine" and _record(entry.row).payload.get("event") == "started"
+            if entry.row.kind == "engine"
+            and _record(entry.seq, entry.row).payload.get("event") == "started"
         ]
 
     def _trim(self, first: int, last: int) -> None:
@@ -1100,7 +1164,11 @@ class MemoryStore:
 
     def _records(self, seqs: Sequence[int]) -> list[tuple[int, Record]]:
         wanted = set(seqs)
-        return [(entry.seq, _record(entry.row)) for entry in self._rows if entry.seq in wanted]
+        return [
+            (entry.seq, _record(entry.seq, entry.row))
+            for entry in self._rows
+            if entry.seq in wanted
+        ]
 
 
 def _key(row: tuple[int, int, object]) -> tuple[int, int]:
@@ -1504,7 +1572,7 @@ class SqliteStore:
             if not rows:  # a short chunk is not the end: an append may have come since the query
                 return
             for found, at, kind, actor, request_id, payload in rows:
-                yield found, Record(_unstamp(at), kind, actor, request_id, _decode_payload(payload))
+                yield found, _journal_row(found, at, kind, actor, request_id, payload)
             after = rows[-1][0]
 
     def last_seq(self) -> int:
@@ -1513,24 +1581,43 @@ class SqliteStore:
         return 0 if row is None else int(row[0])
 
     def latest_at(self) -> datetime | None:
-        (at,) = self._db.execute("SELECT max(at_utc) FROM journal").fetchone()
-        return None if at is None else _unstamp(at)
+        row = self._db.execute(
+            "SELECT seq, at_utc FROM journal ORDER BY at_utc DESC LIMIT 1"
+        ).fetchone()
+        return None if row is None else _stamp_of_row(*row)
+
+    def read_kind(self, kind: str, after: int, upto: int) -> Iterator[tuple[int, Record]]:
+        while True:
+            rows = self._db.execute(
+                "SELECT seq, at_utc, kind, actor, request_id, payload FROM journal"
+                " WHERE kind = ? AND seq > ? AND seq <= ? ORDER BY seq LIMIT ?",
+                (kind, after, upto, _CHUNK),
+            ).fetchall()
+            if not rows:
+                return
+            for row in rows:
+                yield row[0], _journal_row(*row)
+            after = rows[-1][0]
 
     def find_request(self, request_id: str) -> Record | None:
         row = self._db.execute(
-            "SELECT at_utc, kind, actor, request_id, payload FROM journal WHERE request_id = ?",
+            "SELECT seq, at_utc, kind, actor, request_id, payload FROM journal"
+            " WHERE request_id = ?",
             (request_id,),
         ).fetchone()
         if row is None:
             return None
-        at, kind, actor, found, payload = row
-        return Record(_unstamp(at), kind, actor, found, _decode_payload(payload))
+        seq, at, kind, actor, found, payload = row
+        return _journal_row(seq, at, kind, actor, found, payload)
 
     def get_config(self, rev: int) -> bytes:
-        row = self._db.execute("SELECT data FROM configs WHERE rev = ?", (rev,)).fetchone()
+        return self.get_config_row(rev)[0]
+
+    def get_config_row(self, rev: int) -> tuple[bytes, str]:
+        row = self._db.execute("SELECT data, digest FROM configs WHERE rev = ?", (rev,)).fetchone()
         if row is None:
             raise KeyError(rev)
-        return bytes(row[0])
+        return _blob(row[0], f"configuration rev {rev} data"), str(row[1])
 
     def current_config_rev(self) -> int:
         found = self._db.execute("SELECT MAX(rev) FROM configs").fetchone()[0]
@@ -1540,7 +1627,11 @@ class SqliteStore:
         row = self._db.execute(
             "SELECT seq, state_version, data FROM snapshots ORDER BY seq DESC LIMIT 1"
         ).fetchone()
-        return None if row is None else Snapshot(int(row[0]), int(row[1]), bytes(row[2]))
+        if row is None:
+            return None
+        return Snapshot(
+            int(row[0]), int(row[1]), _blob(row[2], f"the snapshot at seq {row[0]} data")
+        )
 
     def close(self) -> None:
         self._db.close()
@@ -1856,8 +1947,7 @@ class SqliteStore:
                 f" WHERE seq IN ({marks}) ORDER BY seq",
                 chunk,
             ):
-                record = Record(_unstamp(at), kind, actor, request_id, _decode_payload(payload))
-                found.append((int(seq), record))
+                found.append((int(seq), _journal_row(seq, at, kind, actor, request_id, payload)))
         return found
 
     # ---- the run history's read (DL-555)

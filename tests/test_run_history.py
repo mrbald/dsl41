@@ -239,7 +239,7 @@ def test_a_series_spanning_two_run_roots_comes_back_segmented(monkeypatch: Any) 
         clock_source="journal",
     )
     by_root = {Path("/a"): [row_a], Path("/b"): [row_b]}
-    monkeypatch.setattr(runner_history, "read_run_root", lambda root: by_root[root])
+    monkeypatch.setattr(runner_history, "read_run_root", lambda root, damaged=None: by_root[root])
     rows = read_run_roots([Path("/a"), Path("/b")])
     assert [r.catalog_hash for r in rows] == ["hA", "hB"]  # segmented, never one series
     assert rows[0].started_at < rows[1].started_at
@@ -781,8 +781,12 @@ def test_an_unreadable_configuration_row_refuses_naming_the_root(tmp_path: Path)
             "insert_job: j1\njob_type: c\ncommand: exit 0\nmachine: m1\n", run_root, ["j1"]
         )
     )
+    import hashlib
+
+    data = b'{"catalog": 1}'
+    digest = "sha256:" + hashlib.sha256(data).hexdigest()  # the row's own digest: it is read
     with closing(sqlite3.connect(run_root / "engine.db", isolation_level=None)) as db:
-        db.execute("UPDATE configs SET data = ?", (b'{"catalog": 1}',))
+        db.execute("UPDATE configs SET data = ?, digest = ?", (data, digest))
     with pytest.raises(RunHistoryError, match="unreadable configuration row") as refused:
         read_run_root(run_root)
     assert str(run_root) in str(refused.value)

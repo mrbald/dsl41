@@ -1724,10 +1724,13 @@ check downstream effects and follow the
 
 A refused resume leaves the unit down on exit 2. Read its named refusal;
 do not erase the root to bypass it. The restart checks the lock, store
-version and identity, that the store holds a journal record, clock domain and
-any pending update's captured plan.
+version and identity, that the store holds a journal record, that its
+snapshot, its records and its configuration rows read and keep their
+invariants, the clock domain and any pending update's captured plan.
 A missing or unreadable interrupted-update plan refuses before a journal
-write or process signal.
+write or process signal. A stored value that does not read names the store,
+the record and the field (DL-585); follow
+[the incident guide](incident-triage.md#a-start-refuses-a-stored-value).
 
 The refusal `the store holds no journal record` means the first start of the
 root died before it finished. If the root has never run a job, stop the unit,

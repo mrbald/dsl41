@@ -76,7 +76,7 @@ from dsl41.reload_plan import (
     RereadRefused,
     RetiredPlan,
     estate_settings,
-    read_plan,
+    read_plan_parts,
     tree_active,
 )
 from dsl41.reload_diff import catalog_hash_v2, diff
@@ -274,16 +274,17 @@ def open_plan(run_root: Path, token: str) -> OpenedPlan:
 
     plans = run_root / PLANS
     try:
-        plan = read_plan(plans, token)
+        found = read_plan_parts(plans, token)
     except RereadRefused as exc:
         raise PlanUnreadable(str(exc)) from exc
-    if plan is None:
+    if found is None:
         raise PlanUnreadable(f"no complete plan {token} under {plans}: run reread first")
-    plan_dir = plans / token
+    if isinstance(found, str):
+        raise PlanUnreadable(f"plan {token} is not complete: {found}")
+    plan, parts = found
     try:
-        estate = verified_from_parts(
-            [(p["name"], (plan_dir / p["name"]).read_bytes()) for p in plan["parts"]]
-        )
+        # the bytes whose sha256 the plan checked, read once (DL-585)
+        estate = verified_from_parts(parts)
         return OpenedPlan(plan, estate, Exceptions(estate.metadata["non_idempotent"]))
     except (RereadRefused, OSError, KeyError, TypeError) as exc:
         raise PlanUnreadable(f"plan {token} does not load: {exc}") from exc
@@ -1013,7 +1014,9 @@ def reopen_plan(run_root: Path, token: str, *, configuration: Configuration) -> 
                 " Finish the update using the binary that began it, then upgrade. (DL-468)"
             )
         return opened
-    except (PlanUnreadable, KeyError, TypeError) as exc:
+    except (PlanUnreadable, LookupError, TypeError, ValueError, AttributeError) as exc:
+        # a plan document whose content does not read is refused by name, as the rest of the
+        # stored state is (DL-585)
         if isinstance(exc.__cause__, RetiredPlan):
             raise EngineError(
                 f"the update {token} was stopping and its plan cannot be read: {exc};"

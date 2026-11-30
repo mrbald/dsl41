@@ -50,7 +50,6 @@ from __future__ import annotations
 
 import contextlib
 import shutil
-import itertools
 import tempfile
 import os
 import uuid
@@ -97,6 +96,7 @@ from dsl41.runner_config import (
     with_host_settings,
 )
 from dsl41.runner_journal import (
+    CONTENT_FAULTS,
     STORE_NAME,
     best_effort,
     best_effort_report,
@@ -104,7 +104,14 @@ from dsl41.runner_journal import (
     OpenAttempt,
     Position,
     ReplayFault,
+    Snapshot,
+    StoredStateRefused,
+    Tail,
+    changed_jobs,
+    check_record,
+    check_seeded,
     read_snapshot,
+    read_tail,
     discharged_record,
     dispatched_runs,
     first_rev,
@@ -112,11 +119,10 @@ from dsl41.runner_journal import (
     pending_record,
     replay_inputs,
     restore_oracle,
-    wire_record,
 )
 from dsl41.runner_ledger import STATE_MACHINE_VERSION, LeaderLock, acquire_run_root
 from dsl41.runner_scheduler import Scheduler
-from dsl41.runner_store import Record, SqliteStore, Store, StoreError
+from dsl41.runner_store import Record, SqliteStore, Store, StoreError, UnreadableRecord
 from dsl41.runner_transitions import begin as begin_transitions
 from dsl41.runner_transitions import settle_history
 from dsl41.semantics import ADAPTER_SWITCHES, SCHEDULER_SWITCHES, check_overrides
@@ -125,6 +131,7 @@ from dsl41.state_machine import Executor
 
 if TYPE_CHECKING:
     from dsl41.runner_preflight import PreflightItem
+    from dsl41.runner_update import OpenedPlan
 
 
 def _derive_runtime_profile(
@@ -708,20 +715,23 @@ async def _resume_under_lock(
         _check_state_version(meta, path)
         _check_root_id(meta, path)
         _check_journaled(store, path)
-        snapshot = read_snapshot(store, where=str(path))
-        # the configuration the records open with, and the one the last `config applied` left
-        first = snapshot.config_rev if snapshot is not None else first_rev(store)
-        after = snapshot.seq if snapshot is not None else 0
-        tail = list(store.read_from(after))
-        rev = _applied_rev(tail, first)
-        start = (
-            _load_active_configuration(store, first, where=str(path))
-            if first == rev
-            else load_configuration(store, first, where=str(path))
-        )
-        configuration = (
-            start if rev == first else _load_active_configuration(store, rev, where=str(path))
-        )
+        # the authoritative state, decoded and checked before anything is activated (DL-585)
+        stored = _read_stored(store, path)
+        snapshot, tail, first, rev = stored.snapshot, stored.tail, stored.first, stored.rev
+        configurations = _configurations(store, tail, first, rev, path)
+        start, configuration = configurations[first], configurations[rev]
+        opened_update = None
+        if tail.open.update is not None:
+            from dsl41.runner_update import reopen_plan
+
+            # the plan of the update in STOPPING, read once (DL-432, DL-585)
+            opened_update = reopen_plan(
+                run_root, str(tail.open.update["token"]), configuration=configuration
+            )
+        if tail.open.update is not None:
+            _check_stopping(tail.open.update, tail, configuration.catalog, rev, str(path))
+        evidence = _held_evidence(snapshot, tail.records)
+        changes = _watch_changes(store, tail, stored.after, configuration.catalog, str(path))
     except BaseException:
         best_effort("the inspected store's close", store.close)
         raise
@@ -729,28 +739,18 @@ async def _resume_under_lock(
         store,
         lock=lock,
         path=path,
-        open_table=snapshot.open if snapshot is not None else None,
-        position=snapshot.position if snapshot is not None else None,
+        open_table=tail.open,
+        position=tail.position,
         # nothing is written until every refusal has had its chance and the history's row is
         # committed (`_begin_start`, DL-553)
         writable=False,
     )
     journals.append(journal)
-    for seq, record in tail:
-        journal.open.note(seq, record)
-        journal.position.note(record)
-    opened_update = None
     if stored_sources:
-        if journal.open.update is not None:
-            from dsl41.runner_update import reopen_plan
-
-            opened_update = reopen_plan(
-                run_root, str(journal.open.update["token"]), configuration=configuration
-            )
         profile = _check_configuration(
             configuration, catalog, scheduler, adapters, declared, host_settings=True
         )
-    elif rev == first_rev(store) and journal.open.update is None:
+    elif rev == stored.genesis and journal.open.update is None:
         profile = _check_configuration(configuration, catalog, scheduler, adapters, declared)
     else:
         # the store's configuration rows are the record; the estate given must be the one the
@@ -759,8 +759,7 @@ async def _resume_under_lock(
             configuration,
             rev,
             catalog,
-            journal.open.update,
-            run_root,
+            opened_update,
             scheduler,
             adapters,
             declared,
@@ -776,12 +775,6 @@ async def _resume_under_lock(
         hook_configured=hook_configured,
         lint_ignore=lint_ignore,
     )
-    if journal.open.update is not None and opened_update is None:
-        from dsl41.runner_update import reopen_plan
-
-        opened_update = reopen_plan(
-            run_root, str(journal.open.update["token"]), configuration=configuration
-        )
     if opened_update is not None:
         from dsl41.runner_update import profile_for
 
@@ -803,8 +796,8 @@ async def _resume_under_lock(
     _require_adapters(catalog, adapters, "resume")
     _require_scheduler(catalog, scheduler, "resume")
     last_at = journal.position.last_at
-    latest_at = store.latest_at() if not clock.virtual else None
-    # a store with records has a position, from them or from its snapshot (`_check_journaled`)
+    latest_at = stored.latest_at if not clock.virtual else None
+    # `_read_stored` refuses a store whose records and snapshot leave no instant
     assert last_at is not None
     engine = Engine(
         catalog,
@@ -826,8 +819,8 @@ async def _resume_under_lock(
     engine.trace_rev = first  # the trace starts at the snapshot, or at genesis
     engine.marked = frozenset(configuration.non_idempotent)
     engine.resume_at = last_at
-    wires = [wire for _, record in tail if (wire := wire_record(record)) is not None]
-    replay = _replay_into_engine(engine, wires, snapshot, start, path)
+    wires = tail.wires
+    replay = _replay_into_engine(engine, wires, snapshot, start, configurations)
     engine.unended = replay.unended
     if not clock.virtual:
         engine.frontiers = engine.frontiers.model_copy(
@@ -852,11 +845,12 @@ async def _resume_under_lock(
     for job, rt in engine.oracle.store.job.items():
         if rt.run_number:
             engine._dispatched[job] = rt.run_number
-    _fold_evidence(engine, snapshot, tail)
-    _note_watch_changes(engine, tail, after)
+    engine.evidence = evidence
+    for job, seq in changes.items():
+        engine.note_changed(seq, [job])
     # the fold: every open attempt instantiated before the loop's first step, then the start-up
     # function, then the catch-up's steps in seq order and the owed work after them (§§2-6)
-    stopping = _interrupted_drain(tail) or frozenset()
+    stopping = _interrupted_drain(tail.records) or frozenset()
     steps = _adopt_open_attempts(engine, stopping, last_at)
     found = await engine.stops.startup_scan()
     for step in steps:
@@ -872,10 +866,10 @@ async def _resume_under_lock(
     if scheduler is not None and journal.position.frontier is not None:
         sweep_upto, missed = _missed_ticks(engine, journal.position)
         # Engine records count as durable observations too (DL-476).
-        durable_at = max((record.at_utc for _, record in tail), default=last_at)
+        durable_at = max((record.at_utc for _, record in tail.records), default=last_at)
         for line in _missed_start_lines(durable_at, sweep_upto, missed, engine.oracle.store.job):
             best_effort_report(line)
-    engine.recovery = lambda: _record_start(engine, tail, missed)
+    engine.recovery = lambda: _record_start(engine, tail.records, missed)
     return engine
 
 
@@ -967,10 +961,7 @@ def active_configuration(
             _check_state_version(store.meta(), path)
             _check_root_id(store.meta(), path)
             _check_journaled(store, path)
-            snapshot = read_snapshot(store, where=str(path))
-            first = snapshot.config_rev if snapshot is not None else first_rev(store)
-            after = snapshot.seq if snapshot is not None else 0
-            rev = _applied_rev(list(store.read_from(after)), first)
+            rev = _read_stored(store, path).rev
             configuration = (
                 _load_active_configuration(store, rev, where=str(path))
                 if check_lowering
@@ -979,6 +970,63 @@ def active_configuration(
             return configuration
     except StoreError as exc:
         raise EngineError(f"{path}: {exc}") from exc
+
+
+@dataclass(frozen=True)
+class _Stored:
+    """What a start reads of a store's records, decoded and checked (`_read_stored`)."""
+
+    snapshot: Snapshot | None
+    #: the records after the snapshot, folded over its open table and position
+    tail: Tail
+    #: the snapshot's seq, 0 with none
+    after: int
+    #: the configuration rev the records open with, and the one the last `config applied` left
+    first: int
+    rev: int
+    #: the rev of the store's first retained record when it applies one, else 1 (`first_rev`)
+    genesis: int
+    #: the newest record's instant
+    latest_at: datetime | None
+
+
+def _read_stored(store: Store, path: Path) -> _Stored:
+    """The authoritative records a start reads (DL-585): the latest snapshot, checked as it is
+    decoded (`read_snapshot`), and every record after it, read through the append's prepare
+    (`read_tail`); then the store's first retained record and its newest instant. A value that
+    does not read is refused as `StoredStateRefused`, naming the file, the record and the
+    field, before the start activates anything; a fault of the store's I/O leaves as itself."""
+    where = str(path)
+    snapshot = read_snapshot(store, where=where)
+    after = snapshot.seq if snapshot is not None else 0
+    tail = read_tail(
+        store,
+        after,
+        where=where,
+        open_table=None if snapshot is None else snapshot.open,
+        position=None if snapshot is None else snapshot.position,
+    )
+    if tail.position.last_at is None:
+        # a clean stop's snapshot is followed by its marker alone, which gives no instant
+        what = "journal" if snapshot is None else f"snapshot at seq {snapshot.seq}"
+        fault = ValueError("position last_at is null, and no record after it gives an instant")
+        raise StoredStateRefused(where, what, fault)
+    try:
+        # with no snapshot the first record is the tail's, whose check has passed
+        genesis = first_rev(store)
+        latest_at = store.latest_at()
+    except CONTENT_FAULTS as exc:
+        raise StoredStateRefused(where, "store's first or newest record", exc) from exc
+    first = snapshot.config_rev if snapshot is not None else genesis
+    return _Stored(
+        snapshot,
+        tail,
+        after,
+        first,
+        _applied_rev(tail.records, first),
+        genesis,
+        latest_at,
+    )
 
 
 def _check_state_version(meta: Mapping[str, str], path: Path) -> None:
@@ -1066,8 +1114,7 @@ def _check_updated(
     configuration: Configuration,
     rev: int,
     launched: CatalogIR,
-    intent: Mapping[str, Any] | None,
-    run_root: Path,
+    opened: OpenedPlan | None,
     scheduler: Scheduler | None,
     adapters: Mapping[str, JobAdapter],
     declared: RuntimeProfile | None,
@@ -1075,7 +1122,8 @@ def _check_updated(
 ) -> tuple[RuntimeProfile, Scheduler | None, dict[str, JobAdapter]]:
     """A restart of a run root an update touched runs the store's last applied configuration,
     never the estate's files (DL-424). The estate the launch names must be the one the engine
-    runs once the resumed update applies: the open update's candidate, else the applied catalog,
+    runs once the resumed update applies: the open update's candidate (`opened`, its stored
+    plan), else the applied catalog,
     compared job by job under the settings the launch declares (`reload_diff.diff`), so a file
     path or a comment does not count and a definition or a setting does. The launch's wiring
     takes the exact path's runtime-profile check against that estate's profile (the machine
@@ -1086,15 +1134,14 @@ def _check_updated(
 
     Returns the profile, the scheduler and the adapters the engine runs."""
     from dsl41.reload_diff import diff
-    from dsl41.runner_update import profile_for, reopen_plan, settings_of
+    from dsl41.runner_update import profile_for, settings_of
 
     profile = configuration.profile
     if declared is not None:
         profile = profile.model_copy(update={"kill_signals": declared.kill_signals})
     target, target_settings = configuration.catalog, settings_of(profile, configuration.catalog)
-    if intent is not None:
-        estate = reopen_plan(run_root, str(intent["token"]), configuration=configuration).estate
-        target, target_settings = estate.catalog, dict(estate.settings)
+    if opened is not None:
+        target, target_settings = opened.estate.catalog, dict(opened.estate.settings)
     given = target_settings if declared is None else settings_of(declared, launched)
     # a restart runs exactly the stored estate: a seed-only edit counts as a change (DL-533)
     moved = diff(target, launched, target_settings, given, seed_rule=False)
@@ -1132,13 +1179,12 @@ def _replay_into_engine(
     wires: list[dict[str, Any]],
     snapshot: Any,
     start: Configuration,
-    path: Path,
+    configurations: Mapping[int, Configuration],
 ) -> Any:
     """Step 3: restore the snapshot's rows under the configuration they were taken under,
     replay the tail's inputs, swapping to each configuration an update applied where its
     `segment` stands, and install the log's position and decisions on the engine."""
     assert engine.journal is not None
-    store = engine.journal.store
     if snapshot is not None:
         engine.oracle = restore_oracle(
             start.catalog, snapshot.rows, **oracle_reading(start.profile)
@@ -1164,12 +1210,13 @@ def _replay_into_engine(
             machines=engine.machines,
             frontiers=snapshot.frontiers if snapshot is not None else None,
             rev=snapshot.config_rev if snapshot is not None else None,
-            configs=lambda rev: load_configuration(store, rev, where=str(path)),
+            # every rev the tail applies, read and checked before the engine was built
+            configs=configurations.__getitem__,
         )
     except ReplayFault as exc:
         # refuse, don't degrade: the same build raises at the same input on every restart
         raise EngineError(
-            f"{path.parent}: resume stopped: {exc}. Deploy a build that fixes the fault,"
+            f"{engine.run_root}: resume stopped: {exc}. Deploy a build that fixes the fault,"
             " or roll back to the release that wrote this store",
             code=exc.code,
         ) from exc
@@ -1182,30 +1229,100 @@ def _replay_into_engine(
 # ---------------------------------------------------------------- the fold
 
 
-def _note_watch_changes(engine: Engine, tail: list[tuple[int, Record]], after: int) -> None:
-    """The jobs each committed `config applied` record names changed, from the oldest open file
-    watch's dispatch on, for `Engine.changed_since` (DL-566). The records before the snapshot
-    are read from the store, which keeps every record from the oldest open attempt's on; the
-    rest are the tail. Nothing is read when no watch is open."""
-    assert engine.journal is not None
-    catalog = engine.oracle.catalog.jobs
-    seqs = [
-        attempt.seq
-        for attempt in engine.journal.open.attempts.values()
-        if (job_ir := catalog.get(attempt.job)) is not None and job_ir.job_type == "FW"
+def _watch_changes(
+    store: Store, tail: Tail, after: int, catalog: CatalogIR, where: str
+) -> dict[str, int]:
+    """Each job of an open file watch with the seq of the last committed `config applied`
+    record from its oldest dispatch on that names it changed, for `Engine.changed_since`
+    (DL-566). Before the snapshot the store's `config` records alone are read, a chunk at a
+    time, and each `config applied` through its check: one that does not read is refused by
+    name before the start activates anything. No record of another kind is read, and only
+    what the watches use is kept (DL-585). After it, the tail's records, already read.
+    `catalog` is the applied one."""
+    watches = [
+        attempt
+        for attempt in tail.open.attempts.values()
+        if (job_ir := catalog.jobs.get(attempt.job)) is not None and job_ir.job_type == "FW"
     ]
-    if not seqs:
-        return
-    floor = min(seqs)
-    older = (
-        itertools.takewhile(lambda item: item[0] <= after, engine.journal.store.read_from(floor))
-        if floor < after
-        else ()
-    )
-    for seq, record in itertools.chain(older, tail):
-        body = record.payload
-        if seq > floor and record.kind == "config" and body.get("event") == "applied":
-            engine.note_changed(seq, [str(job) for job in body.get("changed") or ()])
+    watched = {attempt.job for attempt in watches}
+    latest: dict[str, int] = {}
+
+    def note(seq: int, record: Record) -> None:
+        if record.kind == "config" and record.payload.get("event") == "applied":
+            latest.update((job, seq) for job in changed_jobs(record.payload) if job in watched)
+
+    if not watches:
+        return latest
+    floor = min(attempt.seq for attempt in watches)
+    try:
+        for seq, record in store.read_kind("config", floor, after):
+            try:
+                if record.payload.get("event") == "applied":
+                    check_record(record)
+                note(seq, record)
+            except CONTENT_FAULTS as exc:
+                what = f"journal record at seq {seq} ({record.kind})"
+                raise StoredStateRefused(where, what, exc) from exc
+    except UnreadableRecord as exc:
+        raise StoredStateRefused(where, f"journal record at seq {exc.seq}", exc) from exc
+    for seq, record in tail.records:
+        if seq > floor:
+            note(seq, record)
+    return latest
+
+
+def _check_stopping(
+    intent: Mapping[str, Any], tail: Tail, catalog: CatalogIR, rev: int, where: str
+) -> None:
+    """The update in STOPPING against what its resume reads with it (`EngineUpdate.resume`,
+    DL-432): each stop entry's job is a job of the configuration the engine runs, and an entry
+    that names an open attempt names the job and run that attempt's dispatch names. Refused by
+    name before the start activates anything (DL-585)."""
+    what = f"update in STOPPING (config intent at seq {intent['seq']})"
+    for n, entry in enumerate(intent.get("stop", [])):
+        job, run = entry["job"], entry["run_number"]
+        held = tail.open.attempts.get(entry["attempt"])
+        if job not in catalog.jobs:
+            fault = ValueError(f"stop[{n}].job {job!r} is no job of configuration rev {rev}")
+        elif held is not None and (held.job, held.run_number) != (job, run):
+            fault = ValueError(
+                f"stop[{n}] names {job}.{run} with attempt {entry['attempt']}, whose dispatch"
+                f" names {held.job}.{held.run_number}"
+            )
+        else:
+            continue
+        raise StoredStateRefused(where, what, fault)
+
+
+def _configurations(
+    store: Store, tail: Tail, first: int, rev: int, path: Path
+) -> dict[int, Configuration]:
+    """Every configuration revision a restart reads, by rev: the one its records open with,
+    each one the tail applies, and the active one; the first and the active with their
+    lowering checked, as the engine runs them. Each is read against its digest
+    (`load_configuration`), and the globals each `config applied` record seeds are ones its
+    revision declares (DL-579). A revision or a name that does not read is refused by name
+    before the engine is built (DL-585)."""
+    where = str(path)
+    applied = [
+        (seq, record.payload)
+        for seq, record in tail.records
+        if record.kind == "config" and record.payload.get("event") == "applied"
+    ]
+    configurations = {
+        number: (
+            _load_active_configuration(store, number, where=where)
+            if number in (first, rev)
+            else load_configuration(store, number, where=where)
+        )
+        for number in sorted({first, rev} | {int(body["rev"]) for _, body in applied})
+    }
+    for seq, body in applied:
+        try:
+            check_seeded(body, configurations[int(body["rev"])])
+        except ValueError as exc:
+            raise StoredStateRefused(where, f"journal record at seq {seq} (config)", exc) from exc
+    return configurations
 
 
 def _adopt_open_attempts(
@@ -1373,22 +1490,25 @@ def _interrupted_drain(tail: list[tuple[int, Record]]) -> frozenset[str] | None:
     return stopping
 
 
-def _fold_evidence(engine: Engine, snapshot: Any, tail: list[tuple[int, Record]]) -> None:
+def _held_evidence(
+    snapshot: Snapshot | None, tail: list[tuple[int, Record]]
+) -> dict[str, dict[str, Any]]:
     """The `Interrupted` evidence each held job shows until its next start (spec-crash): the
-    snapshot's, then the tail's hold plans and starts in seq order."""
-    if snapshot is not None:
-        engine.evidence = {job: dict(evidence) for job, evidence in snapshot.evidence.items()}
+    snapshot's, then the tail's hold plans and starts in seq order. Every value it reads was
+    checked as the snapshot and the tail were read, so it is taken before the start activates
+    anything (DL-585)."""
+    evidence = (
+        {} if snapshot is None else {job: dict(held) for job, held in snapshot.evidence.items()}
+    )
     for _, record in tail:
         body = record.payload
         if record.kind == "follow_up" and isinstance(body.get("evidence"), dict):
-            engine.evidence[str(body["job"])] = {
-                **body["evidence"],
-                "run_number": body["run_number"],
-            }
+            evidence[str(body["job"])] = {**body["evidence"], "run_number": body["run_number"]}
         elif record.kind == "dispatch":
-            held = engine.evidence.get(str(body["job"]))
+            held = evidence.get(str(body["job"]))
             if held is not None and held["run_number"] != body["run_number"]:
-                del engine.evidence[str(body["job"])]
+                del evidence[str(body["job"])]
+    return evidence
 
 
 def _resume_watch(engine: Engine, job_ir: JobIR, attempt: OpenAttempt, last_at: datetime) -> None:

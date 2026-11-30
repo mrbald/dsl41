@@ -2175,15 +2175,18 @@ def journal(
     checked against the store's catalog hash. --permit-unknown and -p
     apply only to the files you give.
 
-    Exit codes: 0 replayed; 2 refused (a catalog hash mismatch or an
-    unreadable input).
+    A stored record the replay does not need that does not read is
+    left out and named in a warning line on stderr.
+
+    Exit codes: 0 replayed; 2 refused (a catalog hash mismatch, a row
+    that does not decode, or an input, decision or configuration
+    record that does not read).
     """
     # Design: runner-design ss7, DL-142, DL-424
     from dsl41.oracle_state import OracleError
     from dsl41.runner_clock import EngineError
     from dsl41.reload_diff import catalog_hash_v2
-    from dsl41.runner_config import Configuration
-    from dsl41.runner_journal import StoreReplay, open_reader, replay_store
+    from dsl41.runner_journal import StoreReplay, load_configuration, open_reader, replay_store
     from dsl41.runner_ledger import STATE_MACHINE_VERSION
 
     supplied = load_catalog_or_exit_2(files, permit_unknown, properties) if files else None
@@ -2200,8 +2203,9 @@ def journal(
                     f" derives {STATE_MACHINE_VERSION}: one executable replays only what its"
                     " own state machine wrote (DL-424)"
                 )
-            configuration = Configuration.from_bytes(
-                store.get_config(store.current_config_rev()), where=str(journal_file)
+            # its digest and its type checked, naming the rev and the field (DL-585)
+            configuration = load_configuration(
+                store, store.current_config_rev(), where=str(journal_file)
             )
         except (OSError, EngineError) as exc:
             raise typer.Exit(refuse(exc)) from exc
@@ -2224,6 +2228,9 @@ def journal(
     finally:
         store.close()
     records, replay = replayed.records, replayed.replay
+    # a record that does not read is named and left out; the trace is what the rest gives
+    for _, line in replayed.damaged:
+        typer.echo(f"warning: {line}", err=True)
     if replayed.anchor is not None:
         since = replayed.anchor.position.last_at
         stamp = since.isoformat() if since is not None else "its first record"
@@ -2331,7 +2338,8 @@ def runs(
     sort by job and start time across all the roots given. Where the
     catalog changed between runs, the table marks the break instead of
     blending the series. A run whose definition is not known still gets
-    its row, marked, and one warning line on stderr.
+    its row, marked, and one warning line on stderr. So does a stored
+    record that does not read and is left out.
 
     This command reads files only. It needs no running engine and no
     socket.
@@ -2344,9 +2352,10 @@ def runs(
     since_at = None if since is None else _naive_utc_arg(since, "--since")
     rows: list[RunRow] = []
     unknown: list[str] = []
+    damaged: list[str] = []
     try:
         for run_root in run_roots:
-            read = read_run_roots([run_root], job=job, since=since_at)
+            read = read_run_roots([run_root], job=job, since=since_at, damaged=damaged)
             rows.extend(read)
             # one line per run whose definition is not known, naming its root (DL-555)
             unknown.extend(
@@ -2360,6 +2369,9 @@ def runs(
     except RunHistoryError as exc:
         raise typer.Exit(refuse(exc)) from exc
     rows.sort(key=run_order)
+    # a record that does not read is named and left out; the rest is shown (DL-585)
+    for line in damaged:
+        typer.echo(f"warning: {line}", err=True)
     for line in unknown:
         typer.echo(line, err=True)
 

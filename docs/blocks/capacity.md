@@ -58,6 +58,7 @@ A threshold request is checked at admission and never reserved.
 - A waiter that can never fit at runtime, such as one on a spent depletable, blocks lower priorities that name that resource. Preflight cannot see it ([DL-255](../decision-log.md)).
 - Snapshots carry held units on their rows. A carried holder absent from the catalog gives its units back at the first input (`Oracle._release_removed_holders`; [DL-256](../decision-log.md)).
 - Recovery restores the snapshot and replays the retained inputs ([runner-design §7](../runner-design.md#7-journal-and-recovery-e1-prod-grade), [DL-428](../decision-log.md)).
+- A snapshot's ranks are checked when it is read and when it is written (`oracle_state.check_carried_rows`, DL-585). A rank is held exactly by a QUE_WAIT row of the snapshot's jobs table; a tombstone keeps a removed waiter's QUE_WAIT and no rank. Ranks are positive, distinct and at most `enqueue_counter`; timer tokens likewise against `timer_seq`, checked apart. `enqueue_counter`, `timer_seq` and `consumed` are integers, not booleans and not negative. A restart refuses a snapshot that breaks one, exit 2, naming the field; the engine does not write one.
 
 ## Owning modules
 

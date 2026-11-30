@@ -30,7 +30,7 @@ from typing import Annotated, Any, Final, Literal, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from dsl41.canon import CanonError, canonical_bytes, decode, hash_over
+from dsl41.canon import canonical_bytes, decode, hash_over
 from dsl41.ir import CatalogIR, IRVersionError, check_ir_version
 from dsl41.reload_diff import catalog_hash_v2, catalog_payload
 from dsl41.runner_clock import EngineError
@@ -332,7 +332,8 @@ class Configuration(BaseModel):
                 non_idempotent=dict(raw.get("non_idempotent") or {}),
                 source_capture=dict(raw.get("source_capture") or {}),
             )
-        except (CanonError, KeyError, TypeError, ValidationError) as exc:
+        except (KeyError, TypeError, ValueError) as exc:
+            # `CanonError` and pydantic's `ValidationError` are `ValueError`s
             raise EngineError(f"{where}: unreadable configuration row: {exc}") from exc
 
 

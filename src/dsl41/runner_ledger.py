@@ -239,9 +239,11 @@ class LeaderLock:
         os.close(fd)
 
     def _holder(self) -> str:
+        """The holder's note for a refusal's text: a note that cannot be read or does not
+        decode as a JSON object gives "holder unknown". The note never decides (DL-585)."""
         try:
-            note = json.loads(self.path.read_text())
-        except (OSError, json.JSONDecodeError):
+            note = json.loads(self.path.read_bytes())
+        except (OSError, ValueError, RecursionError):  # `UnicodeDecodeError` is a `ValueError`
             return "holder unknown"
         if not isinstance(note, dict):
             return "holder unknown"

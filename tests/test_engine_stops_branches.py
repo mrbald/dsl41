@@ -17,7 +17,7 @@ from collections.abc import Mapping
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from dispatch_fixtures import dispatch_record
@@ -716,10 +716,9 @@ def test_a_record_that_names_another_run_tuple_is_quarantined(tmp_path: Path) ->
 def test_the_evidence_folds_from_the_snapshot_and_the_tail(tmp_path: Path) -> None:
     """spec-crash: a held job's evidence is shown until its next start, across a restart: from
     the snapshot, then the hold plans and the starts after it."""
-    from dsl41.runner_startup import _fold_evidence
+    from dsl41.runner_startup import _held_evidence
     from dsl41.runner_store import Record
 
-    engine = Engine(lower_source(_JIL), clock=VirtualClock(start=T0), adapters={})
     snapshot = type("S", (), {"evidence": {"j": {"run_number": 1, "attempt": "j.1.1"}}})()
 
     def record(kind: str, **body: Any) -> tuple[int, Record]:
@@ -731,10 +730,8 @@ def test_the_evidence_folds_from_the_snapshot_and_the_tail(tmp_path: Path) -> No
         record("dispatch", job="j", run_number=2),
         record("dispatch", job="x", run_number=1),
     ]
-    _fold_evidence(engine, snapshot, tail)
-    assert engine.evidence == {"k": {"attempt": "k.3.1", "run_number": 3}}
-    _fold_evidence(engine, None, [])
-    assert "k" in engine.evidence
+    assert _held_evidence(cast(Any, snapshot), tail) == {"k": {"attempt": "k.3.1", "run_number": 3}}
+    assert _held_evidence(None, []) == {}
 
 
 def test_a_dispatch_record_carries_the_cause_it_follows() -> None:

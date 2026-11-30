@@ -26,10 +26,11 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
-from typing import Final, Literal, cast, get_args
+from typing import Any, Final, Literal, cast, get_args
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from dsl41.canon import is_wire_int
 from dsl41.ir import ResourceIR
 from dsl41.scan_chart import IDLE as SCAN_IDLE
 from dsl41.scan_chart import QUEUE_SCAN, SCAN_KEY
@@ -364,6 +365,88 @@ class CarriedRows(BaseModel):
     period_id: int = 1
     #: The snapshot's oracle time. Feed times remain non-decreasing after restoration.
     now: datetime | None = None
+
+
+def _count(value: object, field: str, *, least: int = 0) -> int:
+    """`value` as a counter: an integer, not a boolean, at least `least`; else ValueError
+    naming `field`."""
+    if is_wire_int(value) and value >= least:
+        return value
+    raise ValueError(f"{field} is {value!r}, not an integer of at least {least}")
+
+
+def _entries(value: object, field: str) -> list[tuple[str, Any]]:
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{field} is {type(value).__name__}, not an object")
+    return list(value.items())
+
+
+def _row(value: object, field: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{field} is {type(value).__name__}, not a row")
+    return value
+
+
+def check_carried_rows(rows: Mapping[str, Any]) -> None:
+    """The invariants of carried rows as a snapshot holds them, before any model reads them
+    (DL-120, DL-585): the two rank allocators, each run number and revision, and each bucket's
+    spent units are integers, not booleans, and not negative; the period and each seeded
+    global's rev are integers from 1. A waiter rank is held exactly by
+    a QUE_WAIT row of the `jobs` table (a tombstone keeps a queued job's status and no rank,
+    `RuntimeState.retire_job`); ranks are positive, distinct, and at most `enqueue_counter`.
+    Timer tokens are positive, distinct, and at most `timer_seq`. Ranks and tokens are checked
+    apart. `rows` is the dump the writer encodes or the decoded value a reader holds; a key it
+    leaves out takes the model's default. Raises ValueError naming the field."""
+    waiters = _count(rows.get("enqueue_counter", 0), "enqueue_counter")
+    timer_seq = _count(rows.get("timer_seq", 0), "timer_seq")
+    for bucket, units in _entries(rows.get("consumed", {}), "consumed"):
+        _count(units, f"consumed[{bucket!r}]")
+    for name, revision in _entries(rows.get("global_tombstones", {}), "global_tombstones"):
+        _count(revision, f"global_tombstones[{name!r}]")
+    _count(rows.get("period_id", 1), "period_id", least=1)
+    for name, pair in _entries(rows.get("seeded", {}), "seeded"):
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2 or not isinstance(pair[0], str):
+            raise ValueError(f"seeded[{name!r}] is {pair!r}, not a (value, rev) pair")
+        _count(pair[1], f"seeded[{name!r}] rev", least=1)
+    for name, row in _entries(rows.get("globals_", {}), "globals_"):
+        _count(
+            _row(row, f"globals_[{name!r}]").get("state_rev", 0), f"globals_[{name!r}].state_rev"
+        )
+    ranked: dict[int, str] = {}
+    for table in ("jobs", "tombstones"):
+        for name, row in _entries(rows.get(table, {}), table):
+            where = f"{table}[{name!r}]"
+            row = _row(row, where)
+            for key in ("run_number", "state_rev"):
+                _count(row.get(key, 0), f"{where}.{key}")
+            rank = row.get("waiter_seq")
+            queued = table == "jobs" and row.get("status") == "QUE_WAIT"
+            if rank is None and not queued:
+                continue
+            if not queued:
+                raise ValueError(
+                    f"{where}.waiter_seq is {rank!r} at status {row.get('status')!r}: a rank is"
+                    " held only by a QUE_WAIT row of the jobs table"
+                )
+            rank = _count(rank, f"{where}.waiter_seq", least=1)
+            if rank > waiters:
+                raise ValueError(f"{where}.waiter_seq {rank} is above enqueue_counter {waiters}")
+            if rank in ranked:
+                raise ValueError(f"{where}.waiter_seq {rank} is also {ranked[rank]!r}'s rank")
+            ranked[rank] = name
+    timers = rows.get("timers", ())
+    if not isinstance(timers, (list, tuple)):
+        raise ValueError(f"timers is {type(timers).__name__}, not a list")
+    tokens: set[int] = set()
+    for n, entry in enumerate(timers):
+        if not isinstance(entry, (list, tuple)) or len(entry) != 3:
+            raise ValueError(f"timers[{n}] is not a (due, token, event) entry")
+        token = _count(entry[1], f"timers[{n}] token", least=1)
+        if token > timer_seq:
+            raise ValueError(f"timers[{n}] token {token} is above timer_seq {timer_seq}")
+        if token in tokens:
+            raise ValueError(f"timers[{n}] token {token} is another timer's token")
+        tokens.add(token)
 
 
 # ------------------------------------------------------------- the job's flags

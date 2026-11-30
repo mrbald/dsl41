@@ -412,6 +412,33 @@ A missing socket alone does not identify a cause;
 `access_denied` says `PRINCIPAL holds HAVE tier; ACTION needs NEED tier`.
 An armed access map writes the denial to [`$RUN_ROOT/perimeter.jsonl`](access-model.md#6-receipts-the-perimeter-journal) and syncs it; a storage failure can leave no receipt, and the request stays denied.
 
+## A start refuses a stored value
+
+The engine stays down with run exit `2`, and the unit does not restart it.
+Its last line reads `STORE: unreadable WHAT: FAULT; nothing was changed: keep the run root as it is and escalate this line as a dsl41 fault (incident-triage)`.
+`WHAT` names a journal record and its seq, a snapshot and its seq, or the store's first or newest record.
+`FAULT` names the field and the value.
+A configuration row that does not read names its rev the same way, and a stopping update's plan names its token and directory.
+The value was written once and is read at every start, so another start prints the same line (DL-585).
+
+1. Keep the root as it is. Do not edit or delete its store, plans or spool to bypass the refusal.
+2. Collect the evidence in [Escalate a dsl41 fault](#escalate-a-dsl41-fault).
+   `dsl41 journal` and `dsl41 runs` still read such a root, unless the refused value is the
+   snapshot itself: then both exit `2` and name it. A record they can leave out, such
+   as an attempt's outcome or a plan, is named in one `warning:` line on standard error, and
+   the rest is shown without it. A row that does not decode, or an input, a decision, a
+   configuration's record or row, or a seeded global that does not read, ends them with exit
+   `2` and the same kind of line. Keep their output and their warning or refusal lines.
+3. To run before the repair, [restore a backup](deploy.md#take-a-backup-for-restore) of the root taken before the named record.
+   Move the refused root aside for diagnosis, as the restore steps say.
+
+A running engine reads each snapshot back before it stores it. One it cannot read ends the
+engine with exit `1` and `engine failed: the snapshot this engine writes: unreadable snapshot
+at seq N: FAULT; this snapshot was not stored and the earlier one stays; the engine stops:
+report this line as a dsl41 fault (incident-triage)`. The unit restarts it from the earlier
+snapshot.
+Report the line as in [Escalate a dsl41 fault](#escalate-a-dsl41-fault).
+
 ## Escalate a dsl41 fault
 
 Escalate `dsl41: statechart error`, `dsl41: input quarantined`,

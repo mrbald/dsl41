@@ -314,6 +314,9 @@ def test_the_kinds_the_wire_does_not_carry_project_to_nothing() -> None:
             "follow_up",
             {
                 "event": "plan",
+                "attempt": "00000000-0000-4000-8000-000000000001",
+                "job": "j",
+                "run_number": 1,
                 "plan": "complete",
                 "steps": [
                     {"step": "feed", "payload": {"job": "j", "run_number": 1, "exit_code": 0}}
@@ -358,7 +361,8 @@ def test_the_open_table_follows_an_attempt_a_pending_start_and_a_plan() -> None:
         ),
     )
     plan = {"event": "plan", "attempt": attempt, "job": "j1", "run_number": 1, "plan": "hold"}
-    steps = [{"step": "hold", "payload": {}}]
+    held = {"status": "FAILURE", "cause": "interrupted", "hold": True}
+    steps = [{"step": "hold", "payload": {"job": "j1", "run_number": 1, **held}}]
     table.note(6, Record(T0, "follow_up", None, None, {**plan, "steps": steps}))
     table.note(7, Record(T0, "outcome", None, None, {"attempt": attempt, "outcome": "natural"}))
     assert table.floor() == 3 and list(table.attempts) == []

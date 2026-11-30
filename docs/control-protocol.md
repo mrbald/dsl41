@@ -1091,7 +1091,9 @@ stop's record keeps the command's own end inside `observed`, and its
 own. `ladder` is always null: the engine runs no stop ladder (DL-576).
 `dropped` lists the wrapper's time fields the spool reader dropped, or is
 null. With `ended_at` in it, the attempt's `ended_at` is the journal's time
-for a completion and null for an interruption (DL-582). A run
+for a completion and null for an interruption (DL-582). A recorded outcome
+whose stored end does not read as a timestamp convertible to UTC shows `ended_at` null
+(DL-585). A run
 shows at most its 50 newest attempts, and `attempts_cut` says some were left
 out.
 

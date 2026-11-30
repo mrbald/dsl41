@@ -198,6 +198,9 @@ from dsl41.runner_journal import (
     dispatch_record,
     check_dispatch,
     discharged_record,
+    UNWRITTEN_REMEDY,
+    StoredStateRefused,
+    decode_snapshot,
     encode_snapshot,
     follow_up_done,
     pending_record,
@@ -1222,7 +1225,7 @@ class Engine:
         if not plan.steps:
             self._plan_finished(attempt)
             return
-        position = 0  # _check_steps enforces one effect per non-none plan (DL-426).
+        position = 0  # a plan other than `none` has exactly one step (`check_plan`, DL-585)
         step = plan.steps[position]
         if step["step"] == "dispatch":
             if self.draining:
@@ -2688,23 +2691,34 @@ class Engine:
         wall = self.clock.now()
         now = self.now_present(remember=False, wall=wall)
         retention = None if self.settings is None else self.settings.retention_days
-        data = encode_snapshot(
-            self.oracle,
-            frontiers=self.frontiers,
-            position=journal.position,
-            config_rev=self.config_rev,
-            open_table=journal.open,
-            evidence=self.evidence,
-            runs=run_history(
-                self.restored_runs,
-                self.oracle.trace(),
-                None if retention is None else now - timedelta(days=retention),
-                self.restored_rows,
-                # an engine built bare (no restart, no genesis) runs one rev from its start
-                self.config_rev if self.trace_rev is None else self.trace_rev,
-            ),
+        runs = run_history(
+            self.restored_runs,
+            self.oracle.trace(),
+            None if retention is None else now - timedelta(days=retention),
+            self.restored_rows,
+            # an engine built bare (no restart, no genesis) runs one rev from its start
+            self.config_rev if self.trace_rev is None else self.trace_rev,
         )
-        with journal.writing():  # a failed store write fails the engine (DL-563)
+        # a failed store write fails the engine (DL-563), and so does a snapshot its own start
+        # would refuse: its bytes are read back as the restart reads them, and not written
+        # (DL-585)
+        where = "the snapshot this engine writes"
+        with journal.writing():
+            data = encode_snapshot(
+                self.oracle,
+                frontiers=self.frontiers,
+                position=journal.position,
+                config_rev=self.config_rev,
+                open_table=journal.open,
+                evidence=self.evidence,
+                runs=runs,
+            )
+            read = decode_snapshot(seq, data, where=where, remedy=UNWRITTEN_REMEDY)
+            if read.position.last_at is None:
+                # the start refuses a snapshot whose marker alone follows it with no instant
+                fault = ValueError("null last_at")
+                what = f"snapshot at seq {seq}"
+                raise StoredStateRefused(where, what, fault, remedy=UNWRITTEN_REMEDY)
             journal.store.put_snapshot(seq, STATE_MACHINE_VERSION, data)
         now = self.now_present(wall=wall)
         journal.engine("snapshot", now, seq=seq)

@@ -363,8 +363,14 @@ def _outcome(body: Mapping[str, Any]) -> dict[str, Any]:
     command's own end in `observed`, whose exit code is the fallback. `ladder` is a key of
     dialect 5 that is always null: the engine runs no ladder (DL-576). `dropped` names the
     wrapper's time fields the spool reader dropped, null for none: with `ended_at` among them,
-    `ended_at` is the journal's time or null (DL-582)."""
+    `ended_at` is the journal's time or null (DL-582). A stored end that does not read, which
+    a restart refuses and only a store an earlier build wrote can hold before its snapshot, is
+    null: unknown, never another time (DL-585)."""
     status = body.get("status") or {}
+    try:
+        ended = outcome_end(body)
+    except ValueError:
+        ended = None
     exit_code = status.get("exit_code")
     if not is_wire_int(exit_code):
         observed = status.get("observed")
@@ -372,7 +378,7 @@ def _outcome(body: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "kind": body.get("outcome"),
         "exit_code": exit_code if is_wire_int(exit_code) else None,
-        "ended_at": outcome_end(body),
+        "ended_at": ended,
         "ladder": None,
         "dropped": status.get("dropped"),
     }
