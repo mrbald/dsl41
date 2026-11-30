@@ -9,7 +9,9 @@ The four mutation exit codes (0/2/3/4) are DL-92's and are read in `cli_common.c
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Final
 
 import typer
@@ -121,22 +123,52 @@ def _kill_override(value: str) -> list[int]:
     )
 
 
+#: The vendor's event names for the events dsl41 names without the `JOB_` prefix. `sendevent`
+#: sends dsl41's name, so the engine, the journal and every reply carry it (runner-design ss10).
+VENDOR_EVENT_NAMES: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "JOB_ON_ICE": "ON_ICE",
+        "JOB_OFF_ICE": "OFF_ICE",
+        "JOB_ON_HOLD": "ON_HOLD",
+        "JOB_OFF_HOLD": "OFF_HOLD",
+        "JOB_ON_NOEXEC": "ON_NOEXEC",
+        "JOB_OFF_NOEXEC": "OFF_NOEXEC",
+    }
+)
+
+
 def sendevent(
-    event: str = typer.Argument(
-        ...,
-        metavar="EVENT",
-        help="One of STARTJOB, FORCE_STARTJOB, KILLJOB, ON_ICE, OFF_ICE,"
+    event: str | None = typer.Argument(
+        None,
+        metavar="[EVENT]",
+        help="The event, here or as -E EVENT, once."
+        " One of STARTJOB, FORCE_STARTJOB, KILLJOB, ON_ICE, OFF_ICE,"
         " ON_HOLD, OFF_HOLD, ON_NOEXEC, OFF_NOEXEC, DISARM, RELEASE_RESOURCE,"
-        " SET_GLOBAL, CHANGE_STATUS. DISARM clears the job's armed latch and"
-        " does nothing else. RELEASE_RESOURCE frees the resource units a job"
-        " still holds after its run ended.",
+        " SET_GLOBAL, CHANGE_STATUS. The vendor's names "
+        + ", ".join(VENDOR_EVENT_NAMES)
+        + " send the same events as the names without JOB_. DISARM clears the"
+        " job's armed latch and does nothing else. RELEASE_RESOURCE frees the"
+        " resource units a job still holds after its run ended.",
+    ),
+    event_option: list[str] | None = typer.Option(
+        None,
+        "--event",
+        "-E",
+        metavar="EVENT",
+        help="The event, as the vendor's sendevent -E takes it. Given once.",
     ),
     socket_path: Path = SOCKET_OPT,
     job: str = typer.Option(
         None, "--job", "-J", help="Target job. Needed by the job events and CHANGE_STATUS."
     ),
     status: str = typer.Option(None, "--status", "-s", help="CHANGE_STATUS: the new status."),
-    global_kv: str = typer.Option(None, "--global", "-G", help="SET_GLOBAL: NAME=value."),
+    global_kv: str = typer.Option(
+        None,
+        "--global",
+        "-G",
+        help="SET_GLOBAL: NAME=value. Spaces around the name and the value are dropped."
+        " The value DELETE, in capitals, deletes the global.",
+    ),
     exit_code: int = typer.Option(None, "--exit-code", help="CHANGE_STATUS: exit code to record."),
     kill_signals: str | None = typer.Option(
         None, "-k", help="KILLJOB only: ordered numeric signals, comma-separated, ending in 9."
@@ -192,7 +224,12 @@ def sendevent(
     from dsl41.runner_clock import EngineError
     from dsl41.runner_control import claimed_actor, command
 
-    verb = event.upper()
+    # one event per call, given once: positionally or as one -E; a repeated -E is refused
+    given = ([] if event is None else [event]) + list(event_option or ())
+    if len(given) != 1:
+        raise typer.Exit(refuse("give the event once: as EVENT or as -E EVENT"))
+    verb = given[0].upper()
+    verb = VENDOR_EVENT_NAMES.get(verb, verb)
     payload: dict[str, Any] = {}
     if kill_signals is not None:
         if verb != "KILLJOB":
@@ -206,7 +243,8 @@ def sendevent(
     if status is not None:
         payload["status"] = status.upper()
     if global_kv is not None:
-        name, sep, value = global_kv.partition("=")
+        # the vendor ignores leading and trailing spaces in the name and the value (SEM-08)
+        name, sep, value = (part.strip(" ") for part in global_kv.partition("="))
         if not sep or not name:
             raise typer.Exit(refuse('--global expects "NAME=value"'))
         payload["name"], payload["value"] = name, value

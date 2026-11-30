@@ -1036,7 +1036,7 @@ def oracle_rows(oracle: Oracle) -> dict[str, Any]:
     """The oracle's runtime state as the snapshot holds it: every row, the timers in `(due,
     token)` order, the three scalars no row holds, and what an update leaves behind it: the
     tombstones of removed jobs, the queue scan owed to the next input, and the definitions of
-    the ghost resources. `Oracle(catalog, carried=...)` installs it back (`restore_oracle`)."""
+    the ghost resources; and the last revision of each deleted global. `Oracle(catalog, carried=...)` installs it back (`restore_oracle`)."""
     store = oracle.store
     rows = CarriedRows(
         jobs=dict(store.job),
@@ -1046,14 +1046,16 @@ def oracle_rows(oracle: Oracle) -> dict[str, Any]:
         consumed=dict(store.consumed),
         enqueue_counter=store.enqueue_counter,
         tombstones=dict(store.tombstones),
+        global_tombstones=dict(store.global_tombstones),
         wake_owed=oracle._wake_owed,
         woken=dict(oracle._woken),
         ghosts=oracle.ghost_resources(),
         now=oracle._now,
     )
     # the owed attempts' key is written only while one is owed, so a snapshot owing none reads
-    # on a build that does not know it (DL-564)
-    dumped = _canon_ready(rows.model_dump(exclude=None if rows.woken else {"woken"}))
+    # on a build that does not know it (DL-564); the deleted globals' key likewise (SEM-08)
+    empty = {key for key in ("woken", "global_tombstones") if not getattr(rows, key)}
+    dumped = _canon_ready(rows.model_dump(exclude=empty or None))
     assert isinstance(dumped, dict)
     return dumped
 

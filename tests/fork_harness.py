@@ -90,6 +90,7 @@ STORE_COPIED = frozenset(
         "_enqueue_counter",
         "_snapshots",
         "_tombstones",
+        "_global_tombstones",
     }
 )
 #: RuntimeState attributes the fork gives its own value rather than a
@@ -137,6 +138,7 @@ def state_bytes(oracle: Oracle, since: tuple[int, int] = (0, 0)) -> bytes:
         "enqueue_counter": store.enqueue_counter,
         "snapshots": sorted(store._snapshots),
         "tombstones": {name: row.model_dump(mode="json") for name, row in store.tombstones.items()},
+        "global_tombstones": dict(store.global_tombstones),
         "trace": [entry.model_dump(mode="json") for entry in oracle._trace[traced:]],
         "emitted": [_event(ev) for ev in oracle._emitted[emitted:]],
         "kill_emissions": [index - emitted for index in oracle._kill_emissions if index >= emitted],

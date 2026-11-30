@@ -160,6 +160,26 @@ modeled universe.
 ### SEM-08 · Global variables **[V]**
 - Set via `sendevent -E SET_GLOBAL -G NAME=value`. The condition page says global variables
   are "set using the sendevent command" ("condition Attribute", AutoSys 24.2).
+- Deleted via `sendevent -E SET_GLOBAL -G NAME=DELETE`: "To delete a global variable from the
+  database, set the value variable to DELETE" ("sendevent Command -- Set or Delete a Global
+  Variable", AutoSys 12.1). The global then has no row and reads as a name never set:
+  `query global` answers it absent at revision 0, and a snapshot and a restart hold no row
+  for it. The store keeps the global's last revision, so a later set gives it the next one
+  and a positive revision read before the delete never matches again. The delete wakes the jobs
+  whose conditions read the global, as any `SET_GLOBAL` does. Deleting a name with no row
+  changes no global, and its readers are still woken.
+- The same page says the product "ignores leading and trailing spaces" in the name and the
+  value. `dsl41 sendevent` drops them around both before it sends, so `-G "G= DELETE "`
+  deletes; a space inside the value is kept. The engine stores what it receives.
+- The page writes `DELETE` in capitals and says nothing of other cases, so only `DELETE`
+  deletes: `delete` and `DELETED` are stored as values **[?]**. It says nothing of an empty
+  value either: `NAME=` stores the empty string **[?]**.
+- A global with no row, never set or deleted, makes every `value()` comparison false, `!=`
+  included. The page has a job wait for a global that "is not defined" until it is set; no
+  page says how `!=` reads such a global **[?]**.
+- A declared `insert_global` seeds a new run root only. An update that adds one does not
+  seed it (DL-427 leaves globals untouched), and a restart seeds no declared global, so one
+  that was deleted stays deleted. Set such a global with `SET_GLOBAL`.
 - `insert_global` **[?]**: dsl41 also lowers an `insert_global: NAME` statement with a `value:`
   attribute, and the value seeds the global store. No vendor page documents an
   `insert_global` or `delete_global` JIL subcommand. The statement stays a dsl41 input form,

@@ -28712,3 +28712,51 @@ relitigate an entry; append a new one.
   WHAT IT IS NOT. A new way to restart. The restart reads as before, with one change: it
   ends what the engine that died left (TERM, `grace_term_s`, KILL) before it serves,
   where DL-433 let no step of a start wait. A later entry replaces the restart's reading.
+- DL-577 `sendevent` takes `-E EVENT` and the vendor's JOB_ names of the flag events
+  (2026-11-29; owner ruling; FEAT-60; cli_control.py; docs: runner-design)
+  THE RULE. `dsl41 sendevent` takes the event once: positionally or as one `-E EVENT`
+  (`--event`). Both forms, neither, or a repeated `-E` is refused with exit 2 before
+  anything is read. The client uppercases the name and maps JOB_ON_ICE, JOB_OFF_ICE,
+  JOB_ON_HOLD, JOB_OFF_HOLD, JOB_ON_NOEXEC and JOB_OFF_NOEXEC to the event of the same
+  name without `JOB_`, before the request is built. The control protocol, the engine, the
+  store, the audit and every reply therefore carry dsl41's name. The help lists both forms.
+  Any other name is sent uppercased as given; the engine answers an otherwise valid
+  request with `unknown_verb`.
+  THE REASON. The six are the vendor's names for events dsl41 has with the same meaning
+  ("Events", AutoSys 12.1 and 24.2), and `-E` is the vendor's option. An operator's habit
+  or runbook line works as typed.
+  WHAT IT IS NOT. No other door takes the vendor names: the control socket, the TUI's
+  event console and a rehearsal scenario keep dsl41's names. The console has its own verb
+  table, help and completion, and a scenario uses the oracle's kinds (STATUS, not
+  CHANGE_STATUS). Other AutoSys command syntax still has no shim.
+- DL-578 `SET_GLOBAL NAME=DELETE` deletes the global
+  (2026-11-29; owner ruling; BUG-130; oracle.py, oracle_state.py, oracle_reads.py,
+  runner_journal.py, cli_control.py, rehearse_check.py; docs: autosys-semantics SEM-08,
+  operations, runner-design, simulation-coverage)
+  THE RULE. `sendevent` drops spaces around the name and the value of `-G`. A SET_GLOBAL
+  whose value is then exactly `DELETE` removes the global's row. Any other value, `delete`
+  and `DELETED` included, is stored, and `NAME=` stores "". A global with no row, never set
+  or deleted, makes every `value()` comparison false, `!=` included. The delete wakes the
+  jobs whose conditions read the global, as any SET_GLOBAL does, also when the name had no
+  row; that delete changes no global. A deleted global reads absent at revision 0 in
+  `query global`, `explain` (`actual: null`), the TUI (`(unset)`) and the decision's
+  revisions map, and `--expect 0` means absent. The store, the carried rows and the
+  snapshot keep its last revision in a tombstone. A later set gives it that revision plus
+  one, so a positive revision read before the delete never matches again, as for a job an
+  update removes and adds back (DL-427). The journal records the event as sent. A declared
+  `insert_global` seeds a new run root only: a restore from a snapshot seeds none, and an
+  update that adds one does not seed it (DL-427 leaves globals untouched). Such a global is
+  set with SET_GLOBAL. The rehearsal's wake bound reads a scripted DELETE as unset.
+  THE REASON. The vendor: "To delete a global variable from the database, set the value
+  variable to DELETE", and the product "ignores leading and trailing spaces" ("sendevent
+  Command -- Set or Delete a Global Variable", AutoSys 12.1). dsl41 stored the word as a
+  value. The restore seeding would have brought a deleted declared global back at the
+  next restart.
+  WHAT IT IS NOT. No state version step. A snapshot of this build without a deleted global
+  is byte-identical to before. An earlier snapshot has no tombstone key and reads as none.
+  A run root written before this build that holds `X=DELETE` may refuse at restart, since
+  the replay derives revisions its decisions do not hold. It may also carry the text on
+  from a later snapshot. Such a root is of an earlier state version and is refused at start
+  anyway (DL-576); the remedy is a fresh run root. Case and the empty value are dsl41's
+  choices; the vendor page does not settle them. The rehearsal's assignment search may
+  still pick the literal DELETE where a condition compares a global with that text.

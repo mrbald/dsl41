@@ -525,15 +525,37 @@ def test_pr09_an_injected_timer_without_a_check_is_a_start_attempt() -> None:
 # ------------------------------------------------------------ carried rows
 
 
-def test_a_carried_global_keeps_its_value_over_the_catalogs_declaration() -> None:
-    """ss7 phase 3 step 4: only genuinely new rows are seeded. A global the carried rows
-    hold keeps its value over the catalog's `insert_global`; one only the catalog
-    declares is seeded from it."""
+def test_sem08_a_restore_takes_the_carried_globals_and_seeds_no_declared_one() -> None:
+    """SEM-08: declared globals seed genesis only. A global the carried rows hold keeps its
+    value over the catalog's `insert_global`; one the carried rows lack stays absent, as the
+    live engine that deleted it, or that an update declared it to, holds it."""
     catalog = lower_source("insert_global: G\nvalue: declared\n\ninsert_global: H\nvalue: h\n")
     carried = CarriedRows(globals_={"G": GlobalRuntime(value="carried")}, now=T0)
     o = Oracle(catalog, carried=carried)
     assert o.store.globals_["G"].value == "carried"
-    assert o.store.globals_["H"].value == "h"
+    assert "H" not in o.store.globals_
+    assert o.store.revision("global:H") == 0
+
+
+def test_sem08_a_deleted_declared_global_stays_deleted_through_a_snapshot_and_a_replay() -> None:
+    """SEM-08: a snapshot taken after `G=DELETE` holds no row for G but its last revision, and
+    its restore does not seed the declared value again. A replay from genesis applies the same input to the seed
+    and ends in the same rows."""
+    from dsl41.runner_journal import oracle_rows, restore_oracle
+
+    catalog = lower_source("insert_global: G\nvalue: go\n\ninsert_global: K\nvalue: k\n")
+    delete = Event(at=T0, kind="SET_GLOBAL", payload={"name": "G", "value": "DELETE"})
+    live = Oracle(catalog)
+    live.feed(delete)
+    rows = oracle_rows(live)
+    assert rows["globals_"] == {"K": {"value": "k", "state_rev": 1}}
+    assert rows["global_tombstones"] == {"G": 1}
+    restored = restore_oracle(catalog, CarriedRows.model_validate(rows))
+    assert dict(restored.store.globals_) == dict(live.store.globals_)
+    assert dict(restored.store.global_tombstones) == {"G": 1}
+    replayed = Oracle(catalog)
+    replayed.feed(delete)
+    assert oracle_rows(replayed) == rows
 
 
 _MOVE_C1 = (

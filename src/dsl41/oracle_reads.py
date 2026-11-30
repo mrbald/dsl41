@@ -100,10 +100,12 @@ class OracleReads:
                 on_ice=initial == "ON_ICE",
                 on_noexec=initial == "ON_NOEXEC",
             )
-        for name, value in catalog.globals_declared.items():
-            if carried is not None and name in carried.globals_:
-                continue  # only GENUINELY NEW rows are seeded (ss7 phase 3 step 4)
-            self.store.set_global(name, value)
+        # SEM-08: declared globals seed genesis only. Carried rows lack a declared name only when
+        # SET_GLOBAL deleted it or an update declared it, and the live engine holds no row for
+        # either, so a restore seeds none.
+        if carried is None:
+            for name, value in catalog.globals_declared.items():
+                self.store.set_global(name, value)
         self.store.commit_input()
         # the constructor's seed is not an input to the seed/advance latch
         self.store.finish_genesis()

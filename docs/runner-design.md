@@ -1785,6 +1785,12 @@ frozen inventory; what follows is what each is for.
   ON_NOEXEC/OFF_NOEXEC, DISARM (DL-158), RELEASE_RESOURCE (DL-256),
   SET_GLOBAL, CHANGE_STATUS (inject STATUS). KILLJOB accepts `-k LIST` through
   control v5; an older server refuses it without a downgrade (DL-462, DL-498).
+  The `sendevent` command takes the event positionally or as `-E EVENT`, and it
+  also takes the vendor's names JOB_ON_ICE, JOB_OFF_ICE, JOB_ON_HOLD, JOB_OFF_HOLD,
+  JOB_ON_NOEXEC and JOB_OFF_NOEXEC. It sends the name without `JOB_`, so the
+  engine, the store and every reply carry dsl41's name. It drops the spaces around
+  the name and the value of `-G`. SET_GLOBAL with the value `DELETE` deletes the
+  global (SEM-08).
 - **Queries**: `status [job]`, `trace [--since seq]`, `explain <job>` — the
   job's condition shown with per-atom truth over the current store (the
   Cond IR makes this nearly free), `spec <job>` — the preserve-rendered

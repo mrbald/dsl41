@@ -48,7 +48,7 @@ from dsl41.conditions import (
 )
 from dsl41.derive import DerivedGraph, cycles, local_producer, start_gates
 from dsl41.ir import CatalogIR, JobIR
-from dsl41.oracle_state import Event, seeded_status
+from dsl41.oracle_state import GLOBAL_DELETE, Event, seeded_status
 from dsl41.runner import Engine
 from dsl41.runner_adapters import FakeAdapter
 from dsl41.runner_clock import EngineError, VirtualClock, ZeroDelayCycleError
@@ -538,9 +538,9 @@ def flag_cases(
       assignment (every global atom true) and one FALSIFYING assignment, found by a bounded
       lexicographic search over the region product (DL-184), deduplicated, each in both variants.
 
-    The unset None representative is excluded (SET_GLOBAL cannot produce it; the happy path plays
-    it). Whole components past FLAG_CASE_CEILING, and consumers whose bounded search finds no
-    satisfying assignment, land their globals in `uncovered`."""
+    The unset None representative is excluded: the happy path plays it, and only a SET_GLOBAL of
+    DELETE produces it (SEM-08). Whole components past FLAG_CASE_CEILING, and consumers whose
+    bounded search finds no satisfying assignment, land their globals in `uncovered`."""
     from dsl41.equiv import global_regions
 
     conds = [
@@ -875,7 +875,8 @@ def expected_bounds(
         # global buys one wake exactly when the whole condition can then be true. Job atoms read
         # their genesis truth for at-start sets (bare n() is true there; an ON_ICE seed reads the
         # iced row) and are optimistic-true for mid-window sets (latches can be true by then).
-        # Globals start at their declared values, as the oracle's genesis seeds them (DL-87)
+        # Globals start at their declared values, as the oracle's genesis seeds them (DL-87); a
+        # set of DELETE leaves the global unset, as the oracle deletes it (SEM-08)
         values: dict[str, str] = dict(catalog.globals_declared)
         credit = 0
         for target_at_start in (True, False):
@@ -883,7 +884,10 @@ def expected_bounds(
             for gname, gvalue, at_start in scripted:
                 if at_start is not target_at_start:
                     continue
-                values[gname] = gvalue
+                if gvalue == GLOBAL_DELETE:
+                    values.pop(gname, None)
+                else:
+                    values[gname] = gvalue
                 if gname in gnames and _cond_could_fire(cond_attr.cond, values, truth):
                     credit += 1
         global_wakes[name] = credit

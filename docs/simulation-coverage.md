@@ -105,7 +105,7 @@ nothing.
 | statement:insert_blob | refused | ir._Lowerer.run, DL-29 | - |  |  |  | generic | lowering refuses insert_blob: merging and out-of-scope object classes are semantics this compiler does not model |
 | statement:insert_connectionprofile | refused | ir._Lowerer.run, DL-29 | - |  |  |  | generic | lowering refuses insert_connectionprofile: merging and out-of-scope object classes are semantics this compiler does not model |
 | statement:insert_glob | refused | ir._Lowerer.run, DL-29 | - |  |  |  | generic | lowering refuses insert_glob: merging and out-of-scope object classes are semantics this compiler does not model |
-| statement:insert_global | supported | SEM-08 | - |  |  |  | generic | a global variable's declared value seeds the oracle's global store |
+| statement:insert_global | supported | SEM-08 | - |  |  |  | generic | the declared value is the global's value on a run root's first start; an update that adds the statement and a restart set nothing (SEM-08) |
 | statement:insert_job | supported | DL-29 | - |  |  |  | generic | a job definition is lowered whole: linkage, semantics, schedule and exec spec |
 | statement:insert_job_type | refused | ir._Lowerer.run, DL-29 | - |  |  |  | generic | lowering refuses insert_job_type: merging and out-of-scope object classes are semantics this compiler does not model |
 | statement:insert_machine | supported | DL-49 | - |  |  |  | generic | a machine definition is lowered to its type, node_name and pool members |
@@ -588,7 +588,7 @@ nothing.
 | event:ON_ICE#running | supported | SEM-20, DL-254, oracle.Oracle._oob_ignored | - |  |  |  | none | ON_ICE sent to a STARTING or RUNNING job is ignored: no flag, no wake, one EVENT_IGNORED trace line; the run completes and reads normally |
 | event:ON_NOEXEC | supported | ir-design ss7, DL-254 | - |  |  |  | generic | marks a job as not executing; it completes without running. It clears a hold and takes a queued job out of the queue, then retries the start; on a box it sets the box INACTIVE with every job it holds and flags every level. Ignored on an iced job, a RUNNING job, a STARTING non-box job and a box holding an iced, live or queued job (DL-254) |
 | event:RELEASE_RESOURCE | supported | ir-design ss7, DL-256 | - |  |  |  | generic | frees every resource unit a job that is not running still holds and wakes the waiters; no status moves |
-| event:SET_GLOBAL | supported | ir-design ss7 | - |  |  |  | generic | sets a global and wakes every job whose condition reads it |
+| event:SET_GLOBAL | supported | ir-design ss7, SEM-08 | - |  |  |  | generic | stores a value, or with the value DELETE removes the global so that it reads as never set (SEM-08); either wakes every job whose condition reads the global |
 | event:STARTJOB | supported | ir-design ss7 | - |  |  |  | generic | a schedule tick or operator start; it arms must_start whether or not it starts |
 | event:STATUS | supported | ir-design ss7 | - |  |  |  | generic | sets a job's status and wakes every job whose condition names it; INACTIVE on a box cascades to every job it contains (SEM-18) |
 | event:TIMER | supported | ir-design ss7 | - |  |  |  | generic | a due deadline or deferred start firing off the timer heap |

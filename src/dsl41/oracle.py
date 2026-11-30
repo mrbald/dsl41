@@ -263,6 +263,7 @@ from dsl41.oracle_intents import Armed, Entered, Intent, ScanFacts, StatusInput
 from dsl41.oracle_schedule import DEFERRED_RESCAN_KEY, DEFERRED_TIMER_KEY
 from dsl41.oracle_state import (
     INJECTABLE_STATUSES,
+    GLOBAL_DELETE,
     LIVE,
     CarriedRows,
     CascadeDepthError,
@@ -715,7 +716,12 @@ class Oracle(OracleWriters):
             name = ev.payload.get("name")
             if not isinstance(name, str):
                 raise OracleError("SET_GLOBAL requires payload.name")
-            self.store.set_global(name, str(ev.payload.get("value")))
+            value = str(ev.payload.get("value"))
+            # SEM-08: the vendor's DELETE value removes the global; it then reads as never set
+            if value == GLOBAL_DELETE:
+                self.store.delete_global(name)
+            else:
+                self.store.set_global(name, value)
             for referencer in self._referencers.get(f"g:{name}", ()):
                 self._attempt_root(referencer, START, f"SET_GLOBAL {name}")
         else:

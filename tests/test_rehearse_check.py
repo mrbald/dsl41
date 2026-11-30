@@ -1993,6 +1993,39 @@ def test_flag_case_checked_counts_only_wake_dependent_global_consumers() -> None
     assert fcases and all(c.checked == 1 for c in fcases)  # flag_join alone
 
 
+def test_sem08_a_scripted_delete_buys_no_wake_in_the_flag_sweep() -> None:
+    """SEM-08: the oracle deletes on `G=DELETE`, so the bound reads G as unset after it and
+    credits no wake for it. A delete at the horizon starts nothing, and the sweep keeps the
+    findings it gives without the delete: three runs against a bound of two."""
+    text = FLAG_SMOKE_JIL.replace("flag_join", "J").replace("v(FLAG) = 1", "v(G) != closed")
+    horizon = START + timedelta(hours=48)
+    catalog = lower_source(text)
+    graph = derive_graph(catalog)
+    ticks = scheduled_ticks(catalog, start=START, horizon=horizon)
+    delete = Event(at=horizon, kind="SET_GLOBAL", payload={"name": "G", "value": "DELETE"})
+    details = []
+    for events in ([], [delete]):
+        adapter, parked_fw, no_success = check_adapter(catalog, FakeAdapter({}, default=(0.0, 0)))
+        _fcases, findings, _uncovered = run_flag_sweep(
+            catalog,
+            graph,
+            ticks,
+            adapter,
+            events,
+            start=START,
+            horizon=horizon,
+            parked=parked_fw,
+            no_success_exit=no_success,
+        )
+        details.append(sorted((f.case, f.detail) for f in findings))
+    assert details[0] == details[1]
+    assert ("flags:G=''", "observed 3 runs, expected at most 2 (max over wake sources)") in (
+        details[1]
+    )
+    bounds = expected_bounds(catalog, graph, ticks, scripted_globals=[("G", "DELETE", False)])
+    assert bounds["J"].expected == 2
+
+
 def test_run_flag_sweep_base_scenario_set_global_joins_the_scripted_set() -> None:
     """A base-scenario SET_GLOBAL plays in every case and joins the
     scripted set (DL-184 item 9). Since the compound-gate blocker fix, F

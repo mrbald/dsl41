@@ -604,6 +604,56 @@ def test_sem08_declared_insert_global_initial_value_satisfies_on_evaluation() ->
     assert transitions(o, "cons_flag3") == ["INACTIVE->STARTING", "STARTING->RUNNING"]
 
 
+_DELETE_JIL = (
+    "insert_global: G\nvalue: x\n\n"
+    "insert_job: z\njob_type: c\ncommand: z\nmachine: m1\ncondition: v(NEVER) = 1\n\n"
+    "insert_job: eq\njob_type: c\ncommand: e\nmachine: m1\ncondition: v(G) = x\n\n"
+    "insert_job: ne\njob_type: c\ncommand: n\nmachine: m1\ncondition: v(G) != y\n\n"
+    "insert_job: wake\njob_type: c\ncommand: w\nmachine: m1\ncondition: v(G) = x | n(z)\n\n"
+    "insert_job: nev\njob_type: c\ncommand: v\nmachine: m1\ncondition: v(NEVER) = 1 | n(z)\n"
+)
+
+
+def test_sem08_set_global_delete_removes_the_global_and_wakes_its_readers() -> None:
+    """SEM-08: `G=DELETE` removes the global. Both comparisons on it then read false, as on a
+    name never set, so `ne` does not start where a stored text `DELETE` would start it. The
+    delete looks at every reader again: `wake` starts through n(z). A later set makes the
+    global anew one revision above its last, so a revision read before the delete never
+    matches again."""
+    o = oracle(_DELETE_JIL)
+    assert o.store.global_value("G") == "x" and o.store.revision("global:G") == 1
+    o.feed(ev("SET_GLOBAL", 0, name="G", value="DELETE"))
+    assert o.store.global_value("G") is None and "G" not in o.store.globals_
+    assert o.store.revision("global:G") == 0 and o.store.global_tombstones == {"G": 1}
+    assert transitions(o, "eq") == [] and transitions(o, "ne") == []
+    assert transitions(o, "wake") == ["INACTIVE->STARTING", "STARTING->RUNNING"]
+    o.feed(ev("SET_GLOBAL", 1, name="G", value="x"))
+    assert o.store.globals_["G"].state_rev == 2 and o.store.global_tombstones == {}
+    assert transitions(o, "eq") == ["INACTIVE->STARTING", "STARTING->RUNNING"]
+    assert transitions(o, "ne") == ["INACTIVE->STARTING", "STARTING->RUNNING"]
+
+
+def test_sem08_set_global_delete_of_a_name_with_no_row_changes_no_global() -> None:
+    """SEM-08: deleting a name that has no row is no error, changes no global and leaves no
+    tombstone. Its readers are still looked at: `nev` starts through n(z), and `z` reads
+    NEVER as never set."""
+    o = oracle(_DELETE_JIL)
+    o.feed(ev("SET_GLOBAL", 0, name="NEVER", value="DELETE"))
+    assert "NEVER" not in o.store.globals_ and o.store.revision("global:NEVER") == 0
+    assert o.store.global_tombstones == {} and o.store.globals_["G"].value == "x"
+    assert transitions(o, "nev") == ["INACTIVE->STARTING", "STARTING->RUNNING"]
+    assert transitions(o, "z") == []
+
+
+@pytest.mark.parametrize("value", ["DELETED", "delete", "Delete", ""])
+def test_sem08_only_the_exact_word_delete_deletes(value: str) -> None:
+    """SEM-08: the vendor writes the word in capitals; every other value is stored as text."""
+    o = oracle(_DELETE_JIL)
+    o.feed(ev("SET_GLOBAL", 0, name="G", value=value))
+    assert o.store.globals_["G"].value == value
+    assert transitions(o, "ne") == ["INACTIVE->STARTING", "STARTING->RUNNING"]
+
+
 # --------------------------------------------------------- 7. SEM-09 max_exit_success
 
 

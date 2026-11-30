@@ -145,6 +145,11 @@ EventKind = Literal[
     "MUST_COMPLETE_ALARM",
 ]
 
+#: The SET_GLOBAL value that deletes the global instead of storing a value (SEM-08). It is
+#: matched exactly, as the vendor writes it; any other value, `delete` and `DELETED` included,
+#: is stored as text.
+GLOBAL_DELETE: Final = "DELETE"
+
 
 #: The engine's ss7 input alphabet: where an externally injected event came from. `adapter` is
 #: the stamp that makes an event a COMPLETION subject to the ss4 stale gate. Stamps live in call
@@ -339,6 +344,9 @@ class CarriedRows(BaseModel):
     enqueue_counter: int = 0
     #: the rows updates removed, by job name (`RuntimeState.retire_job`)
     tombstones: dict[str, JobRuntime] = {}
+    #: the last revision of each deleted global, by name (`RuntimeState.delete_global`); a
+    #: snapshot without the key holds none
+    global_tombstones: dict[str, int] = {}
     #: an update swapped the catalog and no input has run since: the next one scans the queue
     #: first (`Oracle._wake_after_swap`)
     wake_owed: bool = False
@@ -722,7 +730,8 @@ class RuntimeState:
 
     SEM-01 latching applies throughout. The rows are frozen, the maps are private and published
     as read-only views, and every write goes through a verb that names what changed
-    (DL-82, DL-86): `transition`, `start_run`, `move_flag`, `set_global`, `enqueue_timer`, and
+    (DL-82, DL-86): `transition`, `start_run`, `move_flag`, `set_global`, `delete_global`,
+    `enqueue_timer`, and
     the capacity verbs `reserve`, `release_reservations`, `enqueue_waiter`, `dequeue_waiter`
     (DL-120), `take_over_held` and `release_held` (DL-256). The verbs that move
     a job's status, flags or held capacity write what the `job` chart reached. `install` and
@@ -769,6 +778,10 @@ class RuntimeState:
         #: history fields, kept so a later update that adds the name back carries them. A
         #: tombstone is not a row: no verb, read or scan sees it (`retire_job`, `admit_job`).
         self._tombstones: dict[str, JobRuntime] = {}
+        #: The last revision of each deleted global (SEM-08). Not a row: the name reads absent
+        #: at revision 0; a set after the delete continues from it, so a positive revision read
+        #: before the delete never matches again (concurrency-model ss3).
+        self._global_tombstones: dict[str, int] = {}
         #: DL-87 input transaction: entity key -> its projection at first touch within the open
         #: input. Empty outside one.
         self._snapshots: dict[str, object] = {}
@@ -798,6 +811,7 @@ class RuntimeState:
         twin._consumed = dict(self._consumed)
         twin._snapshots = dict(self._snapshots)
         twin._tombstones = dict(self._tombstones)
+        twin._global_tombstones = dict(self._global_tombstones)
         return twin
 
     # ------------------------------------------------------------------- reads
@@ -854,6 +868,11 @@ class RuntimeState:
     def tombstones(self) -> Mapping[str, JobRuntime]:
         """Read-only view of the rows updates removed, by job name (spec-reload)."""
         return MappingProxyType(self._tombstones)
+
+    @property
+    def global_tombstones(self) -> Mapping[str, int]:
+        """Read-only view of the last revision of each deleted global, by name (SEM-08)."""
+        return MappingProxyType(self._global_tombstones)
 
     @property
     def consumed(self) -> Mapping[str, int]:
@@ -923,7 +942,7 @@ class RuntimeState:
             namespace, _, name = key.partition(":")
             if namespace == "job":
                 self._replace(name, state_rev=self.runtime(name).state_rev + 1)
-            else:
+            elif name in self._globals:  # a deleted global has no row: it reads 0 (SEM-08)
                 row = self._globals[name]
                 self._globals[name] = GlobalRuntime(value=row.value, state_rev=row.state_rev + 1)
         if self.job_instance is not None:
@@ -1149,12 +1168,24 @@ class RuntimeState:
 
     def set_global(self, name: str, value: str) -> None:
         """Latch a global's value (SEM-06). Only commit_input() moves the revision, and only if
-        the value changed; a same-value SET_GLOBAL is a real input."""
+        the value changed; a same-value SET_GLOBAL is a real input. A deleted name's row
+        starts from its tombstone's revision, which is dropped (SEM-08)."""
         self._touch(self.global_key(name))
         row = self._globals.get(name)
-        self._globals[name] = GlobalRuntime(
-            value=value, state_rev=0 if row is None else row.state_rev
-        )
+        if row is None:
+            base = self._global_tombstones.pop(name, 0)
+        else:
+            base = row.state_rev
+        self._globals[name] = GlobalRuntime(value=value, state_rev=base)
+
+    def delete_global(self, name: str) -> None:
+        """Remove a global's row and keep its revision in a tombstone (SEM-08). The name then
+        reads as one never set, at revision 0; deleting a name that has no row changes no
+        global."""
+        self._touch(self.global_key(name))
+        row = self._globals.pop(name, None)
+        if row is not None:
+            self._global_tombstones[name] = row.state_rev
 
     # --------------------------------------------------------- capacity (DL-120)
     #
@@ -1320,6 +1351,7 @@ class RuntimeState:
         self._consumed = dict(carried.consumed)
         self._enqueue_counter = carried.enqueue_counter
         self._tombstones = dict(carried.tombstones)
+        self._global_tombstones = dict(carried.global_tombstones)
 
     def seed_period(self, period_id: int) -> None:
         """Set the period a fresh state is being assembled into (period-model ss3.5, DL-132).

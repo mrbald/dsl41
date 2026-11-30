@@ -215,9 +215,11 @@ STATEMENT_ROWS: tuple[Row, ...] = (
     _row(
         surface="statement",
         member="insert_global",
+        revision=2,
         klass=SUPPORTED,
         cite="SEM-08",
-        effect="a global variable's declared value seeds the oracle's global store",
+        effect="the declared value is the global's value on a run root's first start; an"
+        " update that adds the statement and a restart set nothing (SEM-08)",
         trigger=_stmt("insert_global: G0\nvalue: 0"),
     ),
     _row(
@@ -2847,9 +2849,11 @@ SCENARIO_ROWS: tuple[Row, ...] = (
         _row(
             surface="event",
             member="SET_GLOBAL",
+            revision=2,
             klass=SUPPORTED,
-            cite="ir-design ss7",
-            effect="sets a global and wakes every job whose condition reads it",
+            cite="ir-design ss7, SEM-08",
+            effect="stores a value, or with the value DELETE removes the global so that it reads"
+            " as never set (SEM-08); either wakes every job whose condition reads the global",
             trigger=_scn(BASE_JIL, "0 SET_GLOBAL name=G0 value=1"),
         ),
         _row(
