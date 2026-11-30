@@ -14,6 +14,7 @@ import uuid
 from pathlib import Path
 
 import pytest
+from conftest import alive_as
 import wrapper_harness
 
 from dsl41 import main_config, runner_adapters as adapters, runner_procid as procid
@@ -321,7 +322,9 @@ def test_background_profile_process_does_not_block_wait(tmp_path: Path):
         if pid_file.exists():
             pid = int(pid_file.read_text())
             token = procid.proc_start_token(pid)
-            sent = token is not None and procid.signal_ours(pid, token, signal.SIGKILL, pidfd=False)
+            sent = token is not None and alive_as(pid, token)
+            if sent:
+                os.kill(pid, signal.SIGKILL)
             try:
                 os.waitpid(pid, 0 if sent else os.WNOHANG)
             except ChildProcessError:

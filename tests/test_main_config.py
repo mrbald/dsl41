@@ -560,15 +560,6 @@ def test_02_shell_tokens_stay_literal(tmp_path: Path) -> None:
     }
 
 
-def without_cookie_scan_notice(stderr: str) -> str:
-    """Exclude the Linux pidfd diagnostic from exact policy-output assertions (DL-436)."""
-    return "".join(
-        line
-        for line in stderr.splitlines(keepends=True)
-        if line != "dsl41: cookie scan signalling: pidfd\n"
-    )
-
-
 def boot_and_stop(path: Path, *, pending: bool = False, stderr_log: Path | None = None) -> str:
     log = path.parent / "boot.log"
     with (
@@ -970,7 +961,7 @@ def test_known_unsupported_start_journals_full_order(short_root, ignored):
     if not ignored:
         expected += "known-unsupported warn: 1 finding\n"
     expected += f"full list: dsl41 lint --config {shlex.quote(str(path))}\n"
-    assert without_cookie_scan_notice(errors.read_text()) == expected
+    assert errors.read_text() == expected
     cycle = (
         "cycle in the AND-success skeleton (A -> B -> A): legal AutoSys"
         " (edge-triggered re-runs, DL-13/L010); `plan` is disabled for this estate"
@@ -1088,7 +1079,7 @@ def test_known_unsupported_restart_reports_without_refusal(short_root, ignored):
             f"files on disk (may differ from applied estate until update): dsl41 lint --config {path}\n"
         )
     )
-    assert without_cookie_scan_notice(errors.read_text()) == (
+    assert errors.read_text() == (
         stderr + f"1 pending source changes; run dsl41 reread -S {root / 'control.sock'}\n"
     )
     assert "job A: group:" not in output

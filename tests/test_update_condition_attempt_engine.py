@@ -165,7 +165,7 @@ def test_dl564_an_update_that_stops_a_member_records_and_makes_the_attempt_at_it
     """The path through STOPPING: the update changes the running member `Z`'s command, so it
     stops `Z`, and removes the waiting member `X`'s condition. The application at the look
     that finds the stop finished records `woken: ["X"]`, and its time advance starts `X`."""
-    _Procs(monkeypatch, p4194311=(PGID, True, False))
+    _Procs(monkeypatch, p4194311=False)
     member = "box_name: P\n"
     old = OLD + _cmd("Z", member)
     new = NEW + _cmd("Z", member, command="sleep 31")

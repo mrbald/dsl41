@@ -56,7 +56,7 @@ def kill_driver(process: subprocess.Popen, root: Path) -> None:
 
 @pytest.mark.parametrize("case", CASES)
 def test_restart_fault_ordering(short_root: Path, case: str) -> None:
-    """O, runner §7/DL-431/433/436: fixed effects, record order, holds and bounded refusal."""
+    """O, runner §7, DL-433, DL-576, DL-580: fixed effects, record order, holds, refusals."""
     with subprocess.Popen(
         [sys.executable, str(DRIVER), case, str(short_root / case)],
         stdout=subprocess.PIPE,

@@ -19,6 +19,8 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
+
+import dsl41.runner_stops
 from typer.testing import CliRunner
 
 from dsl41 import main_config as main, runner_startup
@@ -35,7 +37,7 @@ from dsl41.runner_startup import active_configuration, resume_run, start_run
 from dsl41.runner_store import Record, SqliteStore
 from dsl41.runner_update import UpdateRequest, store_config
 from store_surgery import rows
-from test_main_config import JOB, config_file, estate_file, without_cookie_scan_notice
+from test_main_config import JOB, config_file, estate_file
 
 pytestmark = pytest.mark.usefixtures("cli_env")
 
@@ -461,10 +463,8 @@ def test_b3_plan_refusal_precedes_engine_journal_and_signals(
         pytest.fail("recovery effects began before the plan refusal")
 
     monkeypatch.setattr(runner_startup, "Engine", forbidden)
-    monkeypatch.setattr(runner_startup, "_first_reading", forbidden)
-    import dsl41.runner_procid
-
-    monkeypatch.setattr(dsl41.runner_procid, "signal_ours", forbidden)
+    monkeypatch.setattr(dsl41.runner_stops.EngineStops, "startup_scan", forbidden)
+    monkeypatch.setattr(dsl41.runner_stops, "_signal_each", forbidden)
     stored = active_configuration(root)
     monkeypatch.setattr(SqliteStore, "append", forbidden)
     monkeypatch.setattr(SqliteStore, "put_config", forbidden)
@@ -614,8 +614,8 @@ def test_cli_restart_rejects_invalid_capture_before_effects(
         pytest.fail("runtime effect before captured config refusal")
 
     monkeypatch.setattr(runner_startup, "Engine", forbidden)
-    monkeypatch.setattr(runner_startup, "_first_reading", forbidden)
-    monkeypatch.setattr(dsl41.runner_procid, "signal_ours", forbidden)
+    monkeypatch.setattr(dsl41.runner_stops.EngineStops, "startup_scan", forbidden)
+    monkeypatch.setattr(dsl41.runner_stops, "_signal_each", forbidden)
     result = CliRunner().invoke(app, ["run", "--config", str(path)])
     assert result.exit_code == 2, result.output
     assert field in result.output
@@ -653,8 +653,8 @@ def test_dl561_a_run_root_at_another_ir_version_is_refused_by_name_before_effect
         pytest.fail("runtime effect before the IR version refusal")
 
     monkeypatch.setattr(runner_startup, "Engine", forbidden)
-    monkeypatch.setattr(runner_startup, "_first_reading", forbidden)
-    monkeypatch.setattr(dsl41.runner_procid, "signal_ours", forbidden)
+    monkeypatch.setattr(dsl41.runner_stops.EngineStops, "startup_scan", forbidden)
+    monkeypatch.setattr(dsl41.runner_stops, "_signal_each", forbidden)
     result = CliRunner().invoke(app, ["run", "--config", str(path)])
     assert result.exit_code == 2, result.output
     output = " ".join(result.output.split())
@@ -898,8 +898,8 @@ def test_interrupted_update_refuses_compiler_definition_drift(short_root, monkey
 
     monkeypatch.setattr(main_config, "lower_catalog", drift)
     monkeypatch.setattr(runner_startup, "Engine", forbidden)
-    monkeypatch.setattr(runner_startup, "_first_reading", forbidden)
-    monkeypatch.setattr("dsl41.runner_procid.signal_ours", forbidden)
+    monkeypatch.setattr(dsl41.runner_stops.EngineStops, "startup_scan", forbidden)
+    monkeypatch.setattr("dsl41.runner_stops._signal_each", forbidden)
     with pytest.raises(
         EngineError, match="compiled job diff differs from the recorded plan"
     ) as error:
@@ -1381,7 +1381,7 @@ def test_k1_captured_compiler_changes_keep_applied_ir(
     result = CliRunner().invoke(app, ["run", "--config", str(path)])
     assert result.exit_code == 0, result.output
     assert seen == [1] and "engine up; control socket:" in result.output
-    assert without_cookie_scan_notice(result.stderr) == (
+    assert result.stderr == (
         "known-unsupported warn: 1 finding\n"
         f"files on disk (may differ from applied estate until update): dsl41 lint --config {path}\n"
     )
@@ -1438,8 +1438,8 @@ def test_k1_v2_capture_failure_names_revision_without_root_effects(
 
     monkeypatch.setattr(main, "decoded_parts", incompatible)
     monkeypatch.setattr(
-        runner_startup,
-        "_first_reading",
+        dsl41.runner_stops.EngineStops,
+        "startup_scan",
         lambda *args: pytest.fail("recovery effects on K1 refusal"),
     )
     for _ in range(2):
@@ -1494,8 +1494,8 @@ def test_k2_cli_restart_uses_stored_profile_before_any_effect(short_root, monkey
     )
     before = k_root_bytes(root)
     monkeypatch.setattr(
-        runner_startup,
-        "_first_reading",
+        dsl41.runner_stops.EngineStops,
+        "startup_scan",
         lambda *args: pytest.fail("recovery effects on K2 refusal"),
     )
     for _ in range(2):
@@ -1549,8 +1549,8 @@ def test_k2_pending_candidate_is_checked_before_update_recovery(short_root, monk
     profile.unlink()
     before = k_root_bytes(root)
     monkeypatch.setattr(
-        runner_startup,
-        "_first_reading",
+        dsl41.runner_stops.EngineStops,
+        "startup_scan",
         lambda *args: pytest.fail("recovery effects before pending validation"),
     )
     for _ in range(2):

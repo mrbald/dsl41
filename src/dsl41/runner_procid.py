@@ -1,10 +1,10 @@
 """Durable records and process identity, shared by the wrapper and the engine (DL-72).
 
 The one copy of the helpers the Tier-0 wrapper (runner_wrapper.py) and the engine both need:
-the DL-41a durability liturgy, the boot-session id, the (pid, start-time) PID-reuse guard, and
-the group-kill that tolerates an already-dead group. The stdlib-only boundary (DL-42) allows a
-shared module, and one copy cannot drift; its temp files are created 0o600 (the run_root is
-0o700 anyway).
+the DL-41a durability liturgy, the boot-session id, the process start-time token, the
+group-kill that tolerates an already-dead group, and the scan for the marker a command
+carries. The stdlib-only boundary (DL-42) allows a shared module, and one copy cannot drift;
+its temp files are created 0o600 (the run_root is 0o700 anyway).
 
 STDLIB ONLY, like the wrapper: it imports nothing from dsl41 and nothing third-party (the
 import-graph test in tests/test_runner_lifecycle.py covers both files). The wrapper runs BY
@@ -21,12 +21,11 @@ import base64
 import fcntl
 import json
 import os
-import signal
 import subprocess
 import sys
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Final, Literal
 
@@ -194,8 +193,9 @@ def durable_write_json(path: str, record: dict[str, Any]) -> None:
 
 
 def current_boot_id() -> str:
-    """Boot session identity (DL-42 item 5): a reboot recycles the whole (pid, start-time)
-    space, so a boot_id mismatch voids liveness checks AND proves nothing survived."""
+    """Boot session identity (DL-42 item 5), recorded as evidence in `spawn.json` and
+    `DSL41_RUN`: a reboot recycles the whole (pid, start-time) space. No liveness check reads
+    it, and nothing is signalled by it (DL-580)."""
     try:
         with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as f:
             return f.read().strip()
@@ -282,8 +282,8 @@ def _ps(pid: int, columns: str) -> subprocess.CompletedProcess[str]:
 
 
 def proc_start_token(pid: int) -> str | None:
-    """Opaque start-time token for the (pid, start-time) PID-reuse guard, or None when the
-    pid is gone. Linux: tick-exact starttime, field 22 of /proc/<pid>/stat. macOS:
+    """Opaque start-time token, which `spawn.json` records and `ProcessIdentity` checks, or None
+    when the pid is gone. Linux: tick-exact starttime, field 22 of /proc/<pid>/stat. macOS:
     ``ps -o lstart=`` under LC_ALL=C, 1-second resolution."""
     if sys.platform.startswith("linux"):
         fields = _linux_stat_fields(pid)
@@ -342,27 +342,6 @@ def start_tokens_match(a: str, b: str, *, tolerance_s: float = 2.0) -> bool:
     except ValueError:
         return False
     return abs(ta - tb) <= tolerance_s
-
-
-def verify_alive(pid: int, recorded_token: str) -> bool:
-    """The PID-reuse guard: a pid is 'ours' only if it exists AND its start time matches
-    the recorded token. Never signal a pid that fails this.
-
-    A zombie is not alive: its token still matches until its parent reaps it, so without
-    this check an exited command read as live wherever no init reaped it (DL-210). The token
-    and the state come from one look (`_proc_look`), so a reap between two reads cannot pass
-    a gone pid as alive."""
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        pass  # exists under another uid; the token check decides
-    look = _proc_look(pid)
-    if look is None:
-        return False
-    token, zombie = look
-    return start_tokens_match(token, recorded_token) and not zombie
 
 
 @dataclass(frozen=True)
@@ -480,12 +459,12 @@ def group_may_have_live_member(pgid: int) -> bool:
 
 # ------------------------------------------------------------- the process cookie
 
-#: The variable every process of a command attempt carries, `<root_id>.<run id>`: the engine
-#: sets it for the wrapper and the command, and the command's children inherit it, so a scan of
-#: the processes this uid can read finds the attempt's own, whatever their process group
-#: (docs/wrapper-protocol.md, an addition). `root_id` names the run root, so one prefix reads
-#: every attempt of the root, whichever engine start launched it (spec-restart §3, DL-433).
-#: Finding one proves presence; finding none proves nothing (`runner_stops.EngineStops.left`).
+#: The marker every process of a command attempt carries, `<root_id>.<run id>`: the engine puts
+#: it in the spec's `env` for the command, the command's children inherit it, and the wrapper
+#: carries none, so a scan of the processes this uid can read finds the attempt's own, whatever
+#: their process group, and never a wrapper (docs/wrapper-protocol.md, DL-580). `root_id` names
+#: the run root, so one prefix reads every attempt of the root, whichever engine start launched
+#: it (spec-restart §3, DL-433).
 COOKIE_ENV: Final[str] = "DSL41_COOKIE"
 
 
@@ -496,35 +475,37 @@ def cookie(root_id: str, run_id: str) -> str:
 
 @dataclass(frozen=True)
 class Ours:
-    """What one scan found: the run id and start token of each pid whose cookie matched, how
-    many processes of this uid it could not read, and the errno that cut the scan short (then
-    `pids` is not the whole answer)."""
+    """What one scan found: the run id of each pid whose cookie matched, how many processes of
+    this uid it could not read, and the errno that cut the scan short (then `pids` is not the
+    whole answer)."""
 
-    pids: dict[int, tuple[str, str]]
+    pids: dict[int, str]
     skipped: int = 0
     error: int | None = None
 
 
-def ours(cookie_prefix: str) -> Ours:
-    """Every live process of this uid whose `DSL41_COOKIE` starts with `cookie_prefix`, by pid
-    with its run id and start token. EngineStops gates callers on Linux (DL-431).
+def ours(cookie_prefix: str, *, me: int | None = None) -> Ours:
+    """Every live process of this uid but this one whose `DSL41_COOKIE` starts with
+    `cookie_prefix`, by pid with its run id. EngineStops gates callers on Linux (DL-431). It
+    reads each process's `environ` alone, no start token: the marker is the one proof
+    (DL-580). This process (`me`, by default `os.getpid()`) is never in the answer, so an
+    engine started by a job's descendant does not signal itself (DL-580).
 
-    Each process is read through one directory fd, so its environment and its stat are the
-    same process's even if the pid is reused meanwhile. An error on an entry is classified
-    by `proc_entry_error`: a process gone is skipped; one this uid may not open or read is
-    not ours, skipped and counted in `skipped` (another uid under `hidepid=noaccess`, or a
-    non-dumpable process, which keeps its uid on its directory, the kernel's
-    `task_dump_owner`, while its `environ` becomes unreadable); a failed reading, or a
-    listing that fails, cuts the scan short with its errno in `error`, and the caller knows
-    nothing from it. A zombie has no environment left, so it is never found."""
+    An error on an entry is classified by `proc_entry_error`: a process gone is skipped; one
+    this uid may not open or read is not ours, skipped and counted in `skipped` (another uid
+    under `hidepid=noaccess`, or a non-dumpable process, which keeps its uid on its directory,
+    the kernel's `task_dump_owner`, while its `environ` becomes unreadable); a failed reading,
+    or a listing that fails, cuts the scan short with its errno in `error`, and the caller
+    knows nothing more from it. A zombie has no environment left, so it is never found."""
     try:
         names = os.listdir(_PROC)
     except OSError as exc:
         return Ours({}, error=exc.errno)
     uid, marker = os.getuid(), f"{COOKIE_ENV}=".encode("ascii")
-    found: dict[int, tuple[str, str]] = {}
+    me = os.getpid() if me is None else me
+    found: dict[int, str] = {}
     skipped = 0
-    for name in (n for n in names if n.isdigit()):
+    for name in (n for n in names if n.isdigit() and int(n) != me):
         try:
             fd = os.open(f"{_PROC}/{name}", os.O_RDONLY | os.O_DIRECTORY)
         except OSError as exc:
@@ -542,8 +523,7 @@ def ours(cookie_prefix: str) -> Ours:
                 continue
             text = value[len(marker) :].decode("ascii", "replace")
             if text.startswith(cookie_prefix):
-                start = _stat_fields(_read_at(fd, "stat"))[19]
-                found[int(name)] = (text.partition(".")[2], f"ticks:{start}")
+                found[int(name)] = text.partition(".")[2]
         except OSError as exc:
             kind = proc_entry_error(exc)
             if kind == "failed":
@@ -563,100 +543,6 @@ def _read_at(directory: int, name: str) -> bytes:
         return b"".join(chunks)
     finally:
         os.close(fd)
-
-
-@dataclass(frozen=True)
-class Left:
-    """What is left of an attempt's command (`EngineStops.left`). `ours`: something is left;
-    `pids`, by pid with start tokens, are its processes where the cookie can be read (each may
-    be signalled by itself), empty where only the group and the leader's token can tell.
-    `unknown`: the scan failed (`reason`), so nothing is released; `pids` are the group's
-    members, still signalled. `none`: nothing is left."""
-
-    kind: Literal["ours", "unknown", "none"]
-    pids: Mapping[int, str] = field(default_factory=dict)
-    reason: str = ""
-
-    @property
-    def alive(self) -> bool:
-        return self.kind != "none"
-
-
-NOTHING_LEFT: Final = Left("none")
-
-
-def pidfd_supported() -> bool:
-    """Whether this Python and kernel can signal through a pidfd: `os.pidfd_open` and
-    `signal.pidfd_send_signal` exist, and opening and signalling this process with signal 0
-    work. An unavailable or refused primitive selects the token-checked fallback, including
-    descriptor exhaustion at the probe. The engine selects its primitive once at start
-    (DL-436)."""
-    pidfd_open = getattr(os, "pidfd_open", None)
-    send = getattr(signal, "pidfd_send_signal", None)
-    if pidfd_open is None or send is None:
-        return False
-    try:
-        fd = pidfd_open(os.getpid())
-        try:
-            send(fd, 0)
-        finally:
-            os.close(fd)
-    except OSError:
-        return False
-    return True
-
-
-def scanned_process_gone(pid: int, start_token: str) -> bool:
-    """Prove a scanned Linux target gone or replaced; unreadable is unknown (DL-431).
-
-    Only ENOENT/ESRCH proves absence. Other errors propagate so a failed KILL cannot
-    become a successful ladder. A successful stat read proves a token mismatch or zombie.
-    """
-    try:
-        with open(f"{_PROC}/{pid}/stat", "rb") as stream:
-            fields = _stat_fields(stream.read())
-    except OSError as exc:
-        if exc.errno in (errno.ENOENT, errno.ESRCH):
-            return True
-        raise
-    return f"ticks:{fields[19]}" != start_token or _linux_zombie(fields)
-
-
-def signal_ours(pid: int, start_token: str, sig: int, *, pidfd: bool | None = None) -> bool:
-    """Send `sig` to `pid` while it is still the process a scan found (`start_token`); True
-    when it was sent. A pidfd pins the process before the token is read again, so a pid
-    reused after the scan is never signalled. Without pidfd support, os.kill follows the
-    same token check; the race between that check and the signal is accepted because the
-    engine is an orchestrator, not a jail (DL-436). A process gone
-    or a signal refused sends nothing; nothing raises. `pidfd` selects the primitive the
-    engine probed at start; None probes for a standalone caller."""
-    if pidfd is None:
-        pidfd = pidfd_supported()
-    if not pidfd:
-        try:
-            if proc_start_token(pid) != start_token:
-                return False
-            os.kill(pid, sig)
-        except OSError:
-            return False
-        return True
-    pidfd_open = getattr(os, "pidfd_open", None)
-    send = getattr(signal, "pidfd_send_signal", None)
-    # EngineStops selects pidfd only after pidfd_supported proves both APIs (DL-436).
-    assert pidfd_open is not None and send is not None
-    try:
-        fd = pidfd_open(pid)
-    except OSError:
-        return False
-    try:
-        if proc_start_token(pid) != start_token:
-            return False
-        send(fd, sig)
-    except OSError:
-        return False
-    finally:
-        os.close(fd)
-    return True
 
 
 def utc_now_iso() -> str:

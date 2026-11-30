@@ -16,6 +16,8 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 import pytest
+
+import dsl41.runner_stops
 from typer.testing import CliRunner
 
 from dsl41.cli import app
@@ -511,7 +513,6 @@ def test_missing_lock_refusal_has_no_signal_or_lock_creation(
     short_root: Path, monkeypatch: pytest.MonkeyPatch, form: str, damage: str
 ) -> None:
     """O: DL-433 forbids any runtime effect before a missing-lock root is validated."""
-    from dsl41 import runner_procid, runner_startup
 
     args = invocation(short_root, form)
     root = short_root / "run"
@@ -532,8 +533,8 @@ def test_missing_lock_refusal_has_no_signal_or_lock_creation(
     def forbidden(*args, **kwargs):
         pytest.fail("refusal reached a runtime effect")
 
-    monkeypatch.setattr(runner_startup, "_first_reading", forbidden)
-    monkeypatch.setattr(runner_procid, "signal_ours", forbidden)
+    monkeypatch.setattr(dsl41.runner_stops.EngineStops, "startup_scan", forbidden)
+    monkeypatch.setattr(dsl41.runner_stops, "_signal_each", forbidden)
     before = _tree(short_root)
     for _ in range(2):
         result = CliRunner().invoke(app, args)

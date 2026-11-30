@@ -207,7 +207,7 @@ def test_wrapper_procid_calls_are_type_checked() -> None:
     static types describe an import that does not happen."""
     type_time, runtime = procid_import_branches(WRAPPER)
     assert type_time == runtime
-    assert "proc_start_token" in runtime  # the PID-reuse guard's own input
+    assert "proc_start_token" in runtime  # the start token `spawn.json` records
 
 
 def test_type_checking_alias_is_what_types_the_by_path_helpers(tmp_path: Path) -> None:
@@ -220,17 +220,17 @@ def test_type_checking_alias_is_what_types_the_by_path_helpers(tmp_path: Path) -
     # module graph resident for every later test. One invocation over both
     # probes, for the same reason -- a mypy run is the heaviest thing in this
     # file, and the textual pilot tests downstream are timing-sensitive.
-    bad_call = 'verify_alive("not-an-int", 42)\n'
+    bad_call = 'killpg_quiet("not-an-int", "nor-this")\n'
     (tmp_path / "aliased.py").write_text(
         "from typing import TYPE_CHECKING\n"
         "if TYPE_CHECKING:\n"
-        "    from dsl41.runner_procid import verify_alive\n"
+        "    from dsl41.runner_procid import killpg_quiet\n"
         "else:\n"
-        "    from runner_procid import verify_alive\n" + bad_call,
+        "    from runner_procid import killpg_quiet\n" + bad_call,
         encoding="utf-8",
     )
     (tmp_path / "bare.py").write_text(
-        "from runner_procid import verify_alive  # type: ignore[import-not-found]\n" + bad_call,
+        "from runner_procid import killpg_quiet  # type: ignore[import-not-found]\n" + bad_call,
         encoding="utf-8",
     )
     report = mypy_report(tmp_path, tmp_path / "aliased.py", tmp_path / "bare.py")

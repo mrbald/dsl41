@@ -781,8 +781,8 @@ bound before the catch-up, so every verb is served from the restart's
 first loop step, and `query` and `status` show the folded state as it
 is, attempts still open included. An `interrupted` block carries
 `note` when the restart quarantined the attempt: the reason its records
-could not be trusted and the pids the restart's first reading found. The other keys and their types are
-unchanged.
+could not be trusted and the pids the restart's start-up scan found carrying its cookie (DL-580).
+The other keys and their types are unchanged.
 
 While `transitions` declines for the run (§4 `transitions`), the answer
 carries `transitions_unavailable`, the reason text; it is absent otherwise.
@@ -1400,7 +1400,8 @@ does not read them keeps working (§2):
   does. A failed reading of what is left is never a quarantine: the
   record decides the outcome. A restart neither awaits nor
   watches a previous engine's wrapper: a record that lands after the
-  attempt's observation is read by nobody.
+  attempt's observation cannot revise the journal's outcome or the
+  follow-up; offline history can still read its end time.
 - An engine-made `input` that holds an interrupted attempt is a `STATUS`
   whose payload is `{"job", "run_number", "status": "FAILURE", "cause":
   "interrupted", "hold": true}`: one oracle transition sets the job's

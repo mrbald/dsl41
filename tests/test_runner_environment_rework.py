@@ -430,7 +430,7 @@ def test_invalid_dispatch_identity_refuses_before_effects(tmp_path, case):
 def test_damaged_store_refuses_before_recovery_effects(tmp_path, monkeypatch, damage):
     import sqlite3
     from contextlib import closing
-    from dsl41 import runner_startup
+    from dsl41 import runner_startup, runner_stops
     from dsl41.runner_clock import VirtualClock
     from store_surgery import rows, update
 
@@ -465,8 +465,8 @@ def test_damaged_store_refuses_before_recovery_effects(tmp_path, monkeypatch, da
             update(root, seq, body)
         before = (root / "engine.db").read_bytes()
         monkeypatch.setattr(
-            runner_startup,
-            "_first_reading",
+            runner_stops.EngineStops,
+            "startup_scan",
             lambda *args: pytest.fail("recovery effect before refusal"),
         )
         with pytest.raises(EngineError, match="dispatch|SCHEDULED|snapshot"):
@@ -494,22 +494,6 @@ def test_waitid_unavailable_observations_are_portable(monkeypatch, reply):
     fake.waitid = waitid
     monkeypatch.setattr(runner_wrapper, "os", fake)
     assert runner_wrapper._observe_exit(SimpleNamespace(pid=1234)) is None
-
-
-def test_first_reading_skips_watches_and_commands_with_nothing_left(monkeypatch):
-    from types import SimpleNamespace as NS
-    from dsl41 import runner_startup, runner_procid
-
-    scan = runner_procid.Ours({})
-    attempts = {"watch": NS(seq=1, attempt="watch"), "cmd": NS(seq=2, attempt="cmd")}
-    engine = NS(
-        journal=NS(open=NS(attempts=attempts)),
-        stops=NS(scan=lambda: scan, left=lambda *args: NS(pids={})),
-        attempts=NS(knows=lambda key: key == "cmd"),
-    )
-    monkeypatch.setattr(runner_startup, "_spawn_record", lambda attempt: None)
-    monkeypatch.setattr(runner_startup, "_ended_by_its_record", lambda attempt, stopping: False)
-    assert runner_startup._first_reading(engine, [], frozenset()) == scan
 
 
 def test_update_rechecks_a_candidate_against_the_engine_environment(tmp_path, monkeypatch):

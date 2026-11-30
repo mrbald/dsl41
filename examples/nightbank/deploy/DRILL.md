@@ -61,7 +61,7 @@ synthetic stores and wrapper spools. A wait polls with a deadline.
 | `kill-engine` | SIGKILL of the engine with a job running | The unit restarts it; attempt 1 ended (`lifeline` or `engine_death`) and attempt 2 of the same run runs |
 | `drain` | `systemctl stop` with a job that ignores TERM | The stop waits the TERM grace, `ExecStop` exits 0, `clean_shutdown`, no `engine_down`; after the start the rerun follows `engine_stop` |
 | `reload` | `dsl41 reread -S SOCK`, then `dsl41 update -S SOCK NAME --wait` with the read it staged and a changed running job | Preview exit 1, config_rev + 1, same-run rerun after update_stop, new definition |
-| `leak` | A job leaves a child in its own session | Both images require that nothing signals the child while the engine runs and that the restart's cookie scan TERMs it; the startup log names the image's expected primitive (DL-431, DL-433, DL-436, DL-576) |
+| `leak` | A job leaves a child in its own session | Both images require that nothing signals the child while the engine runs and that the restart's start-up function TERMs it; its log line names the child (DL-576, DL-580) |
 | `restart-faults` | Runs the [listed synthetic fault cases](restart_faults.py) under the installed interpreter in transient systemd units | Independent process witnesses, effect counts and record order pin interrupted attempts, quarantine, deadlines, holds and FW progress |
 | `refusal` | Restarts with pending source edits, then with an unsupported store version | Source edits stay pending at the same revision; the store mismatch exits 2 and stays failed; one `engine_refused` and one `engine_down` are delivered; restoring the version recovers |
 | `start-limit` | SIGKILL of the engine until the unit gives up | Failed at the sixth kill, `repeated too quickly`, `engine_down` delivered; `reset-failed` and a start recover |
@@ -121,13 +121,10 @@ failure.
 - The restart half of `leak` adds a drop-in, `KillMode=process`, under
   `/run`. The shipped `KillMode=control-group` ends every process of the unit
   when the engine dies, so the restart would find nothing left.
-- The `leak` row takes its expectation from the image's `/etc/os-release`,
-  never from the engine's log. Both images require that a child a command
-  leaves is not signalled while the engine runs, and the cookie scan's TERM
-  at restart (DL-576). For the current and restarted serving invocations,
-  the row checks `cookie scan signalling: <primitive>` in the journal:
-  `pidfd` on Ubuntu 24.04 and `os.kill (start-token check)` through `/proc`
-  on Rocky Linux 8. Another image fails until it gets an expectation.
+- Both images require that a child a command leaves is not signalled while
+  the engine runs (DL-576), and that the restarted engine's start-up function
+  TERMs it before it serves: the child records the TERM, and the start-up
+  line in the restarted invocation's journal names its pid (DL-580).
 - A container restart keeps the underlying Linux kernel's boot identity.
   The driver compares that identity outside the container; on macOS it reads
   the Podman VM. It records the container-visible IDs separately because

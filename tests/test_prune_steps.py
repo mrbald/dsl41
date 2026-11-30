@@ -1061,7 +1061,7 @@ def test_dl557_every_plan_stays_while_an_update_stops_its_jobs(
 ) -> None:
     from test_update_settlement import PGID, RUN_ID, _adopt, _engine, _estate, _jil, _plan, _Procs
 
-    _Procs(monkeypatch, p4194311=(PGID, True, True))
+    _Procs(monkeypatch, p4194311=True)
 
     async def scenario() -> None:
         engine = _engine(tmp_path, _jil({"j": "sleep 30"}))

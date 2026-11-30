@@ -1,15 +1,16 @@
 """The restart: the live engine starting with a non-empty state (spec-restart, DL-433).
 
 The engine is always up, an engine death ends every running attempt, and at restart the engine
-owns nothing alive. The restart refuses before its first write, folds the store, takes one cookie
-scan as its first reading and ends what it found with its ladder before the loop's first step,
-and then the single-writer loop catches up: one observation of each open attempt, in seq order,
-before any time advance; the owed plans and the pending starts; then the time jump, after which
-the barrier lifts and `engine started` is recorded. No step waits on a wrapper or a record.
+owns nothing alive. The restart refuses before its first write, folds the store, ends what
+carries the run root's marker before the loop's first step (the start-up function, DL-580), and
+then the single-writer loop catches up: one reading of each open attempt's spool, in seq order,
+with no wait and before any time advance; the owed plans and the pending starts; then the time
+jump, after which the barrier lifts and `engine started` is recorded. No step waits on a wrapper
+or a record; the one wait is the start-up function's grace.
 
 Every order is asserted on record seqs, never on elapsed time. The units drive the restart over
 hand-written spools and FakeAdapter; the process cases run against real processes on Linux, where
-the cookie can be read.
+the marker can be read.
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from store_surgery import append, rows, update
+from store_surgery import append, rows
 from test_runner_control import _control_call
 
 from dsl41 import runner_procid, runner_startup, runner_stops
@@ -423,29 +424,21 @@ def test_an_unreadable_spool_is_quarantined(tmp_path: Path) -> None:
     _release_runs(run_root, text, "j")
 
 
-def test_a_failed_first_reading_lets_the_record_decide_and_signals_nothing(
+def test_a_failed_scan_lets_the_record_decide_and_signals_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """spec-restart §7 (Opus round 1, R2-R4): a failed reading is never a quarantine. The scan
-    fails with EIO; the SUCCESS the wrapper recorded decides the outcome, `natural`, and the
-    run completes. Nothing is looked for after an attempt that ended by its own record, so
-    nothing is held and nothing is signalled (DL-576)."""
+    """spec-restart §7 (Opus round 1, R2-R4), DL-580: a failed scan is never a quarantine. The
+    scan fails with EIO and finds nothing, so nothing is signalled and nothing waits; the SUCCESS
+    the wrapper recorded decides the outcome, `natural`, and the run completes."""
     run_root = tmp_path / "run"
     text = _jil("j")
     [dispatch] = _open(run_root, text, ["j"])
-    _set_cookie(run_root)
     _write(dispatch, "status.json", outcome="exited", exit_code=0)
-    sent: list[int] = []
-
-    def signal_ours(pid: int, *_: object, **_kwargs: Any) -> bool:
-        sent.append(pid)
-        return True
-
+    sent: list[object] = []
     failed = runner_procid.Ours({}, error=errno.EIO)
     monkeypatch.setattr(runner_procid, "ours", lambda *_: failed)
-    monkeypatch.setattr(runner_procid, "signal_ours", signal_ours)
+    monkeypatch.setattr(runner_stops, "_signal_each", lambda *args: sent.append(args))
     monkeypatch.setattr(runner_stops, "sys", SimpleNamespace(platform="linux"))
-    monkeypatch.setattr(runner_procid, "pidfd_supported", lambda: True)
 
     async def scenario() -> tuple[str, tuple[str, ...]]:
         engine = await _resume(run_root, text)
@@ -660,8 +653,8 @@ def test_legacy_root_with_retired_update_refuses_before_writes_and_signals(
 
     monkeypatch.setattr(SqliteStore, "append", forbidden)
     monkeypatch.setattr(SqliteStore, "put_config", forbidden)
-    monkeypatch.setattr(runner_procid, "signal_ours", forbidden)
-    monkeypatch.setattr(runner_startup, "_first_reading", forbidden)
+    monkeypatch.setattr(runner_procid, "ours", forbidden)
+    monkeypatch.setattr(runner_stops, "_signal_each", forbidden)
     monkeypatch.setattr(runner_startup, "Engine", forbidden)
     with pytest.raises(EngineError) as error:
         asyncio.run(
@@ -681,21 +674,16 @@ def test_legacy_root_with_retired_update_refuses_before_writes_and_signals(
     assert effects == [] and rows(run_root) == before
 
 
+def _root_id(run_root: Path) -> str:
+    with closing(sqlite3.connect(run_root / "engine.db")) as db:
+        (root_id,) = db.execute("SELECT value FROM meta WHERE key = 'root_id'").fetchone()
+    return str(root_id)
+
+
 def _cookied(run_root: Path, run_id: str, script: str) -> subprocess.Popen[bytes]:
-    """A process in a group of its own carrying the cookie of `run_id` in `run_root`."""
-    with closing(sqlite3.connect(run_root / "engine.db")) as db:
-        (root_id,) = db.execute("SELECT value FROM meta WHERE key = 'root_id'").fetchone()
-    env = {**os.environ, "DSL41_COOKIE": runner_procid.cookie(root_id, run_id)}
+    """A process in a session of its own carrying the marker of `run_id` in `run_root`."""
+    env = {**os.environ, "DSL41_COOKIE": runner_procid.cookie(_root_id(run_root), run_id)}
     return subprocess.Popen(["/bin/sh", "-c", script], env=env, start_new_session=True)
-
-
-def _set_cookie(run_root: Path) -> None:
-    with closing(sqlite3.connect(run_root / "engine.db")) as db:
-        (root_id,) = db.execute("SELECT value FROM meta WHERE key = 'root_id'").fetchone()
-    for seq, kind, body in rows(run_root):
-        if kind == "dispatch":
-            cookie = runner_procid.cookie(root_id, body["attempt"])
-            update(run_root, seq, {**body, "env": {**body["env"], "DSL41_COOKIE": cookie}})
 
 
 async def _ready(path: Path) -> None:
@@ -704,20 +692,43 @@ async def _ready(path: Path) -> None:
             await asyncio.sleep(0.01)
 
 
+class _Marked:
+    """Stand-in processes carrying the run root's marker: pid -> (run id, ignores TERM). The
+    scans and the start-up function's signals read and act on it, so a signal changes what the
+    next scan finds; nothing real is read or signalled."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, **procs: tuple[str, bool]) -> None:
+        self.procs = {int(k[1:]): v for k, v in procs.items()}
+        self.sent: list[tuple[int, int]] = []
+        monkeypatch.setattr(runner_stops, "sys", SimpleNamespace(platform="linux"))
+        monkeypatch.setattr(runner_procid, "ours", self._ours)
+        monkeypatch.setattr(runner_stops, "_signal_each", self._signal)
+
+    def _ours(self, *_: object) -> runner_procid.Ours:
+        return runner_procid.Ours({p: run for p, (run, _i) in self.procs.items()})
+
+    def _signal(self, pids: Any, sig: int) -> tuple[set[int], dict[int, str]]:
+        sent = set(pids)
+        for pid in sorted(sent):
+            self.sent.append((pid, sig))
+            if sig == signal.SIGKILL or not self.procs[pid][1]:
+                del self.procs[pid]
+        return sent, {}
+
+
 @linux_cookie
 @pytest.mark.parametrize("spawn", [True, False], ids=["spawn_json", "no_spawn_json"])
 def test_a_live_command_with_no_record_ends_engine_death_and_the_loop_stops_it(
     tmp_path: Path, spawn: bool
 ) -> None:
-    """spec-restart §3, §4: the command outlived its engine and its wrapper. The first reading
-    TERMs it (it ignores TERM), and the restart's ladder KILLs it after the grace, before the
-    loop's first step; the attempt then ends `engine_death`, and the rerun is dispatched. A
-    record written after the observation is read by nobody. With no `spawn.json` the cookie
-    alone names it."""
+    """spec-restart §3, §4, DL-580: the command outlived its engine and its wrapper. The
+    start-up function TERMs it (it ignores TERM) and KILLs it after the grace, before the loop's
+    first step; the attempt then ends `engine_death`, and the rerun is dispatched. A record
+    written after the reading is read by nobody. `spawn.json` changes nothing: the marker alone
+    names the process."""
     run_root = tmp_path / "run"
     text = _jil("j")
     [dispatch] = _open(run_root, text, ["j"])
-    _set_cookie(run_root)
     ready = tmp_path / "ready"
     child = _cookied(run_root, dispatch["attempt"], f"trap '' TERM; touch {ready}; sleep 60")
     try:
@@ -737,13 +748,13 @@ def test_a_live_command_with_no_record_ends_engine_death_and_the_loop_stops_it(
 
         async def scenario() -> None:
             engine = await _resume(run_root, text)
+            assert child.wait(5) == -signal.SIGKILL  # KILLed before the loop's first step
             await engine.run_until_quiescent(engine.clock.now())
             _write(dispatch, "status.json", outcome="exited", exit_code=0)  # too late
             await engine.run_until_quiescent(engine.clock.now())
             await _close(engine)
 
         asyncio.run(scenario())
-        assert child.wait(5) == -signal.SIGKILL
     finally:
         if child.poll() is None:
             child.kill()
@@ -756,19 +767,16 @@ def test_a_live_command_with_no_record_ends_engine_death_and_the_loop_stops_it(
 
 @linux_cookie
 def test_two_roots_under_one_uid_do_not_cross_read(tmp_path: Path) -> None:
-    """spec-restart §3: the first reading reads this root's cookies only. A process the
-    previous engine of this root launched for an open attempt is found and TERMed; another
-    root's process, under the same uid and for an attempt open there, is never touched."""
+    """spec-restart §3, DL-580: the start-up function reads this root's marker only. A process
+    carrying it is TERMed; another root's process, under the same uid, is never touched."""
     text = _jil("j")
     one, two = tmp_path / "one", tmp_path / "two"
     [mine] = _open(one, text, ["j"])
     [theirs] = _open(two, text, ["j"])
-    _set_cookie(one)  # the first reading reads each open attempt through its cookie
-    _set_cookie(two)
     a = _cookied(one, mine["attempt"], f"touch {tmp_path / 'a'}; exec sleep 60")
     b = _cookied(two, theirs["attempt"], f"touch {tmp_path / 'b'}; exec sleep 60")
     try:
-        for ready in ("a", "b"):  # each has exec'd with its cookie
+        for ready in ("a", "b"):  # each has exec'd with its marker
             asyncio.run(_ready(tmp_path / ready))
 
         async def scenario() -> None:
@@ -783,6 +791,90 @@ def test_two_roots_under_one_uid_do_not_cross_read(tmp_path: Path) -> None:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
+
+
+@linux_cookie
+def test_an_escape_that_ignores_term_gets_kill_by_a_plain_os_kill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DL-580: a process that left its group with `setsid` and ignores TERM carries the marker;
+    the start-up function TERMs it, then KILLs it after the grace, each with `os.kill`, before
+    the loop's first step."""
+    run_root = tmp_path / "run"
+    text = _jil("j")
+    [dispatch] = _open(run_root, text, ["j"])
+    marker = runner_procid.cookie(_root_id(run_root), dispatch["attempt"])
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import os,signal,time;os.setsid();"
+            "signal.signal(signal.SIGTERM,signal.SIG_IGN);print('ready',flush=True);time.sleep(30)",
+        ],
+        env={**os.environ, "DSL41_COOKIE": marker},
+        stdout=subprocess.PIPE,
+    )
+    sent: list[int] = []
+    try:
+        assert child.stdout is not None and child.stdout.readline() == b"ready\n"
+        real_kill = os.kill
+
+        def kill(pid: int, sig: int) -> None:
+            if pid == child.pid and sig:
+                sent.append(sig)
+            real_kill(pid, sig)
+
+        monkeypatch.setattr(runner_stops.os, "kill", kill)
+
+        async def scenario() -> None:
+            engine = await _resume(run_root, text)
+            try:
+                assert child.wait(5) == -signal.SIGKILL
+                assert sent == [signal.SIGTERM, signal.SIGKILL]
+                await engine.run_until_quiescent(engine.clock.now())
+            finally:
+                await _close(engine)
+
+        asyncio.run(scenario())
+    finally:
+        child.kill()
+        child.wait()
+        assert child.stdout is not None
+        child.stdout.close()
+
+
+@linux_cookie
+def test_a_helper_an_ended_attempt_left_is_ended_at_the_next_start(tmp_path: Path) -> None:
+    """DL-580, against a real process: the command recorded a natural exit and left a helper
+    carrying its marker. The start-up function asks nothing about attempts: the helper gets TERM
+    before the loop's first step, and the record still decides the outcome."""
+    run_root = tmp_path / "run"
+    text = _jil("j")
+    [dispatch] = _open(run_root, text, ["j"])
+    _write(dispatch, "status.json", outcome="exited", exit_code=0)
+    ready, termed = tmp_path / "ready", tmp_path / "termed"
+    child = _cookied(
+        run_root,
+        dispatch["attempt"],
+        f"trap 'touch {termed}; exit 0' TERM; touch {ready}; while :; do sleep 0.1; done",
+    )
+    try:
+        asyncio.run(_ready(ready))
+
+        async def scenario() -> None:
+            engine = await _resume(run_root, text)
+            assert termed.exists()  # before the loop's first step
+            await engine.run_until_quiescent(engine.clock.now())
+            await _close(engine)
+
+        asyncio.run(scenario())
+        assert child.wait(5) == 0
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+    [outcome] = [b for _, k, b in rows(run_root) if k == "outcome"]
+    assert outcome["outcome"] == "natural" and "ladder" not in outcome
 
 
 # ------------------------------------------------------------------ the units of the fold
@@ -822,108 +914,53 @@ def test_a_watch_log_that_does_not_read_is_a_split(monkeypatch: pytest.MonkeyPat
     assert runner_startup._watch_split(attempt) is None
 
 
-def test_the_first_reading_terms_what_is_owed_and_reports_the_rest(
+def test_the_start_up_function_asks_nothing_about_attempts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
-    """spec-restart §3: of the processes carrying a cookie of this root, an open attempt's
-    without an outcome is TERMed (its ladder's first rung) unless it is already gone; one of no
-    open attempt, an attempt whose outcome is in among them, is reported once with its job and
-    run when the tail names them, and left alone (DL-576). The ladder itself is left out."""
+    """DL-580: every process carrying this root's marker is ended, before the loop's first step,
+    whatever attempt it names: `a` is open with no record, `b` is open with a natural record, and
+    a run id the store does not know. 12 ignores TERM and gets KILL after the grace. No spool
+    and no record is read for it; the catch-up then reads each open attempt once."""
     run_root = tmp_path / "run"
     text = _jil("a", "b")
-    first, second = _open(run_root, text, ["a", "b"])
-    body = {
-        "attempt": second["attempt"],
-        "job": "b",
-        "run_number": 1,
-        "status": {
-            "exit_code": 0,
-            "wrapper_outcome": "exited",
-            "launched": True,
-            "started_at": T0.isoformat(),
-            "ended_at": T0.isoformat(),
-        },
-    }
-    body |= {"at": T0.isoformat(), "outcome": "natural"}
-    append(run_root, "outcome", body, at=T0)
-    plan = plan_record(
-        second["attempt"],
-        "b",
-        1,
-        "complete",
-        [{"step": "feed", "payload": {"job": "b", "run_number": 1, "exit_code": 0}}],
-        T0,
+    a, b = _open(run_root, text, ["a", "b"])
+    _write(b, "status.json", outcome="exited", exit_code=0)
+    stranger = "00000000-0000-4000-8000-0000000000bb"
+    box = _Marked(
+        monkeypatch,
+        p11=(a["attempt"], False),
+        p12=(a["attempt"], True),
+        p13=(b["attempt"], False),
+        p14=(stranger, False),
     )
-    append(run_root, plan.kind, plan.payload, at=T0)
-    gone = "00000000-0000-4000-8000-0000000000aa"
-    append(
-        run_root,
-        "dispatch",
-        {
-            **first,
-            "attempt": gone,
-            "ordinal": 9,
-            "env": {
-                **first["env"],
-                "DSL41_ATTEMPT": "9",
-                "AUTORUN": f"{first['first_dispatch_seq']}-9",
-                "DSL41_RUN": runner_procid.invocation_tag(gone, first["job"], 1, None),
-            },
-        },
-        at=T0,
-    )
-    append(run_root, "outcome", {**body, "attempt": gone, "job": "a"}, at=T0)
-    plan = plan_record(
-        gone,
-        "a",
-        1,
-        "complete",
-        [{"step": "feed", "payload": {"job": "a", "run_number": 1, "exit_code": 0}}],
-        T0,
-    )
-    append(run_root, plan.kind, plan.payload, at=T0)
-    _set_cookie(run_root)  # the first reading reads each attempt through its cookie
-    found = {
-        11: (first["attempt"], "ticks:11"),
-        12: (first["attempt"], "ticks:12"),
-        13: (second["attempt"], "ticks:13"),
-        14: (gone, "ticks:14"),
-        15: ("00000000-0000-4000-8000-0000000000bb", "ticks:15"),
-    }
-    sent: list[tuple[int, int]] = []
+    at_the_start: list[tuple[int, int]] = []
 
-    def signal_ours(pid: int, _token: str, sig: int, **_kwargs: Any) -> bool:
-        sent.append((pid, sig))
-        return pid != 12  # 12 exited meanwhile
-
-    monkeypatch.setattr(runner_stops, "sys", SimpleNamespace(platform="linux"))
-    monkeypatch.setattr(runner_procid, "pidfd_supported", lambda: True)
-    monkeypatch.setattr(runner_procid, "ours", lambda *_: runner_procid.Ours(found))
-    monkeypatch.setattr(runner_procid, "signal_ours", signal_ours)
-
-    async def no_ladder(*_args: Any) -> None:
-        return None
-
-    monkeypatch.setattr(runner_startup, "_restart_ladders", no_ladder)
-
-    async def scenario() -> set[str]:
+    async def scenario() -> None:
         engine = await _resume(run_root, text)
-        termed = set(engine.stops.termed)
+        at_the_start.extend(box.sent)
+        await engine.run_until_quiescent(engine.clock.now())
         await _close(engine)
-        return termed
 
-    assert asyncio.run(scenario()) == {first["attempt"]}
-    assert sent == [(11, signal.SIGTERM), (12, signal.SIGTERM)]
-    err = capfd.readouterr().err
-    assert f"b.1: run id {second['attempt']} has no open attempt" in err
-    assert f"a.1: run id {gone} has no open attempt" in err
-    assert "?.?: run id 00000000-0000-4000-8000-0000000000bb has no open attempt" in err
+    capfd.readouterr()
+    asyncio.run(scenario())
+    terms = [(pid, signal.SIGTERM) for pid in (11, 12, 13, 14)]
+    assert at_the_start == [*terms, (12, signal.SIGKILL)] and box.sent == at_the_start
+    assert box.procs == {}
+    runs = ", ".join(sorted({a["attempt"], b["attempt"], stranger}))
+    assert (
+        "dsl41: start-up scan of this run root's marker: TERM sent to pids 11 12 13 14;"
+        f" KILL sent to pids 12 (run ids {runs})"
+    ) in capfd.readouterr().err
+    outcomes = {x["job"]: x for _, k, x in rows(run_root) if k == "outcome"}
+    assert outcomes["a"]["cause"] == "engine_death"
+    assert outcomes["b"]["outcome"] == "natural"
 
 
-def test_empty_command_and_file_watch_first_readings_signal_nothing(
+def test_empty_command_and_file_watch_restarts_signal_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """O, DL-433: an empty successful scan and an FW dispatch produce no signals or writes."""
+    """O, DL-433, DL-580: an empty successful scan and an FW dispatch produce no signals or
+    writes."""
     run_root = tmp_path / "run"
     text = _jil("j") + f"insert_job: w\njob_type: f\nwatch_file: {tmp_path / 'absent'}\n"
     adapters = {"CMD": FakeAdapter(default=None), "FW": FakeAdapter(default=None)}
@@ -938,12 +975,8 @@ def test_empty_command_and_file_watch_first_readings_signal_nothing(
         await _close(engine)
 
     asyncio.run(first())
-    _set_cookie(run_root)
     before = rows(run_root)
-    sent: list[object] = []
-    monkeypatch.setattr(runner_stops, "sys", SimpleNamespace(platform="linux"))
-    monkeypatch.setattr(runner_procid, "ours", lambda *_: runner_procid.Ours({}))
-    monkeypatch.setattr(runner_procid, "signal_ours", lambda *args, **_kw: sent.append(args))
+    box = _Marked(monkeypatch)
 
     async def restart() -> None:
         engine = await resume_run(
@@ -952,40 +985,15 @@ def test_empty_command_and_file_watch_first_readings_signal_nothing(
             clock=VirtualClock(start=T0),
             adapters=adapters,
         )
-        assert rows(run_root) == before and sent == []
+        assert rows(run_root) == before and box.sent == []
         await _close(engine)
 
     asyncio.run(restart())
 
 
-def test_spool_read_retains_the_spawn_boot_before_any_liveness_check(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """O, wrapper-protocol §3: an earlier boot excludes a group even if its token looks live."""
-    run_root = tmp_path / "run"
-    text = _jil("j")
-    [dispatch] = _open(run_root, text, ["j"])
-    _write(
-        dispatch,
-        "spawn.json",
-        command_pid=7,
-        command_pgid=7,
-        command_start_time="ticks:7",
-        boot_id="synthetic-earlier-boot",
-    )
-    monkeypatch.setattr(runner_procid, "verify_alive", lambda *_: True)
-
-    async def read() -> None:
-        engine = await _resume(run_root, text)  # the restart's ladder skips that group
-        assert engine.stops.left(7, "ticks:7").kind == "none"
-        await _close(engine)
-
-    asyncio.run(read())
-
-
 def test_grace_seconds_is_this_incarnation_s_grace(tmp_path: Path) -> None:
     """`resume_run(grace_seconds=...)` is the TERM grace of this incarnation, over the settings'
-    `grace_term_s`: its restart ladder's and its wrappers' closed-pipe sequence; there is no
+    `grace_term_s`: its start-up function's and its wrappers' closed-pipe sequence; there is no
     settle window (spec-restart §9)."""
     run_root = tmp_path / "run"
     text = _jil("j")
@@ -1007,233 +1015,17 @@ def test_grace_seconds_is_this_incarnation_s_grace(tmp_path: Path) -> None:
     assert asyncio.run(scenario()) == 0.7
 
 
-@linux_cookie
-@pytest.mark.parametrize("pidfd", [True, False], ids=["pidfd", "no-pidfd"])
-def test_the_restart_cookie_scan_stops_an_escape_with_either_primitive(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pidfd: bool
-) -> None:
-    """A restart finds an unrecorded escape by cookie, TERMs it, then runs the grace and KILL
-    with either primitive, all before the loop's first step (DL-433, DL-436, DL-576)."""
-    if pidfd and not runner_procid.pidfd_supported():
-        pytest.skip("this Python or kernel has no pidfd")
-    run_root = tmp_path / "run"
-    text = _jil("j")
-    [dispatch] = _open(run_root, text, ["j"])
-    _set_cookie(run_root)
-    [dispatch] = [body for _, kind, body in rows(run_root) if kind == "dispatch"]
-    child = subprocess.Popen(
-        [
-            sys.executable,
-            "-c",
-            "import os,signal,time;os.setsid();"
-            "signal.signal(signal.SIGTERM,signal.SIG_IGN);print('ready',flush=True);time.sleep(30)",
-        ],
-        env={**os.environ, **dispatch["env"]},
-        stdout=subprocess.PIPE,
-    )
-    sent: list[int] = []
-    try:
-        assert child.stdout is not None and child.stdout.readline() == b"ready\n"
-        monkeypatch.setattr(runner_procid, "pidfd_supported", lambda: pidfd)
-        if pidfd:
-            real_send = signal.pidfd_send_signal
-
-            def send(fd: int, sig: int) -> None:
-                sent.append(sig)
-                real_send(fd, sig)
-
-            monkeypatch.setattr(signal, "pidfd_send_signal", send)
-        else:
-            real_kill = os.kill
-
-            def kill(pid: int, sig: int) -> None:
-                if pid == child.pid and sig:
-                    sent.append(sig)
-                real_kill(pid, sig)
-
-            monkeypatch.setattr(os, "kill", kill)
-
-        async def scenario() -> None:
-            engine = await _resume(run_root, text)  # the TERM, the grace, then the KILL
-            try:
-                assert child.wait(5) == -signal.SIGKILL
-                assert sent == [signal.SIGTERM, signal.SIGKILL]
-                await engine.run_until_quiescent(engine.clock.now())
-            finally:
-                await _close(engine)
-
-        asyncio.run(scenario())
-    finally:
-        child.kill()
-        child.wait()
-        assert child.stdout is not None
-        child.stdout.close()
-
-
-# ------------------------------------------------------------------ §3: what ended by its record
-
-
-def test_the_first_reading_leaves_what_ended_by_its_own_record(
+def test_a_quarantine_s_marked_processes_get_grace_and_kill_before_the_catch_up(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """spec-restart §3, DL-433, DL-576: the scan finishes what the engine's death ended, and
-    nothing is looked for after an attempt that ended by its own record. `a` left a natural
-    record: its leftover 21 is never signalled. `b` (a stop's record), `c` (no record) and `d`
-    (a record that does not read) ended with the engine: 22, 23 and 24 are TERMed at the scan
-    and KILLed after the grace, before the loop's first step."""
-    run_root = tmp_path / "run"
-    text = _jil("a", "b", "c", "d")
-    a, b, c, d = _open(run_root, text, ["a", "b", "c", "d"])
-    _set_cookie(run_root)
-    _write(a, "status.json", outcome="exited", exit_code=0)
-    _write(b, "status.json", outcome="terminated", cause="parent lost")
-    _write(d, "status.json", run_id="00000000-0000-4000-8000-00000000beef", outcome="exited")
-    alive = {21: a, 22: b, 23: c, 24: d}  # each ignores TERM
-    sent: list[tuple[int, int]] = []
-
-    def ours(*_: object) -> runner_procid.Ours:
-        return runner_procid.Ours({p: (x["attempt"], f"ticks:{p}") for p, x in alive.items()})
-
-    def signal_ours(pid: int, _token: object, sig: int, **_kwargs: Any) -> bool:
-        sent.append((pid, sig))
-        if sig == signal.SIGKILL:
-            alive.pop(pid, None)
-        return True
-
-    monkeypatch.setattr(runner_stops, "sys", SimpleNamespace(platform="linux"))
-    monkeypatch.setattr(runner_procid, "pidfd_supported", lambda: True)
-    monkeypatch.setattr(runner_procid, "ours", ours)
-    monkeypatch.setattr(runner_procid, "signal_ours", signal_ours)
-    monkeypatch.setattr(runner_procid, "verify_alive", lambda pid, _t: pid in alive)
-    monkeypatch.setattr(runner_procid, "linux_group_pids", lambda _pgid: {})
-    at_the_start: list[tuple[int, int]] = []
-
-    async def scenario() -> None:
-        engine = await _resume(run_root, text)
-        at_the_start.extend(sent)
-        await engine.run_until_quiescent(engine.clock.now())
-        await _close(engine)
-
-    asyncio.run(scenario())
-    terms = [(pid, signal.SIGTERM) for pid in (22, 23, 24)]
-    assert at_the_start[:3] == terms
-    assert sorted(at_the_start[3:]) == [(pid, signal.SIGKILL) for pid in (22, 23, 24)]
-    assert sent == at_the_start and 21 in alive  # nothing after the start, nothing to 21
-    [outcome] = [x for _, k, x in rows(run_root) if k == "outcome" and x["job"] == "a"]
-    assert outcome["outcome"] == "natural" and "ladder" not in outcome
-
-
-@linux_cookie
-def test_a_leftover_of_a_natural_record_is_never_signalled(tmp_path: Path) -> None:
-    """spec-restart §3, DL-433, DL-576, against a real process: the command recorded a natural
-    exit and left a child carrying its cookie. Nothing is looked for after an attempt ended:
-    the scan sends it nothing, nor does anything after it, and the child runs on."""
+    """O, DL-433, DL-580: records that do not read quarantine the attempt as before; what
+    carries its marker was ended by the start-up function, TERM, the grace and KILL, before the
+    catch-up, and the note names the pids it found carrying the attempt's marker."""
     run_root = tmp_path / "run"
     text = _jil("j")
     [dispatch] = _open(run_root, text, ["j"])
-    _set_cookie(run_root)
-    _write(dispatch, "status.json", outcome="exited", exit_code=0)
-    ready, termed = tmp_path / "ready", tmp_path / "termed"
-    child = _cookied(
-        run_root,
-        dispatch["attempt"],
-        f"trap 'touch {termed}' TERM; touch {ready}; while :; do sleep 0.1; done",
-    )
-    try:
-        asyncio.run(_ready(ready))
-
-        async def scenario() -> None:
-            engine = await _resume(run_root, text)
-            await engine.run_until_quiescent(engine.clock.now())
-            await _close(engine)
-
-        asyncio.run(scenario())
-        assert child.poll() is None and not termed.exists()
-    finally:
-        if child.poll() is None:
-            child.kill()
-            child.wait()
-    [outcome] = [b for _, k, b in rows(run_root) if k == "outcome"]
-    assert outcome["outcome"] == "natural" and "ladder" not in outcome
-
-
-# ------------------------------------------------------------------ round 1 rework
-
-
-class _Box:
-    """Stand-in processes for the restart's readings: pid -> (group, carries the cookie of
-    `run_id`, ignores TERM). The scan, the group listing, the token check and the signals read
-    and act on it, so a signal changes what the next reading finds."""
-
-    def __init__(self, monkeypatch: pytest.MonkeyPatch, run_id: str, **procs: Any) -> None:
-        self.run_id = run_id
-        self.procs: dict[int, tuple[int, bool, bool]] = {int(k[1:]): v for k, v in procs.items()}
-        self.sent: list[tuple[int, int]] = []
-        monkeypatch.setattr(runner_stops, "sys", SimpleNamespace(platform="linux"))
-        monkeypatch.setattr(runner_procid, "pidfd_supported", lambda: True)
-        monkeypatch.setattr(runner_procid, "ours", self._ours)
-        monkeypatch.setattr(runner_procid, "linux_group_pids", self._group)
-        monkeypatch.setattr(runner_procid, "verify_alive", lambda pid, _t: pid in self.procs)
-        monkeypatch.setattr(runner_procid, "signal_ours", self._signal)
-
-    def _ours(self, *_: object) -> runner_procid.Ours:
-        found = {p: (self.run_id, f"ticks:{p}") for p, (_g, c, _i) in self.procs.items() if c}
-        return runner_procid.Ours(found)
-
-    def _group(self, pgid: int) -> dict[int, str]:
-        return {p: f"ticks:{p}" for p, (g, _c, _i) in self.procs.items() if g == pgid}
-
-    def _signal(self, pid: int, _start: str, sig: int, **_kwargs: Any) -> bool:
-        self.sent.append((pid, sig))
-        if pid in self.procs and (sig == signal.SIGKILL or not self.procs[pid][2]):
-            del self.procs[pid]
-        return True
-
-
-def test_the_first_reading_proves_the_group_before_its_term(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Astra round 1 B1 (spec-restart §3): the first reading reads as live, then TERMs. The
-    cookie member 50 of the recorded group proves it and exits on that TERM; 51, a member
-    without the cookie, ignores it. The proof holds while the group has members, so the
-    restart's ladder KILLs 51 before the loop's first step, and the rerun follows the
-    outcome."""
-    run_root = tmp_path / "run"
-    text = _jil("j")
-    [dispatch] = _open(run_root, text, ["j"])
-    _set_cookie(run_root)
-    pgid = 40000
-    _write(
-        dispatch,
-        "spawn.json",
-        command_pid=pgid,
-        command_pgid=pgid,
-        command_start_time=f"ticks:{pgid}",
-        wrapper_pid=1,
-        wrapper_start_time="ticks:1",
-        boot_id=runner_procid.current_boot_id(),
-    )
-    box = _Box(monkeypatch, dispatch["attempt"], p50=(pgid, True, False), p51=(pgid, False, True))
-    _restart(run_root, text)
-    assert box.sent[:2] == [(50, signal.SIGTERM), (51, signal.SIGTERM)]
-    assert (51, signal.SIGKILL) in box.sent and box.procs == {}
-    [(seq, _outcome)] = [(s, b) for s, k, b in rows(run_root) if k == "outcome"]
-    [rerun] = _seq(run_root, "dispatch", ordinal=2)
-    assert seq < rerun
-
-
-def test_a_quarantine_s_cookie_processes_get_grace_and_kill_at_its_cleanup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """O, DL-431/433/444: without a valid spawn, quarantine reads its cookie alone.
-    The first TERM gets its grace and KILL before the loop's first step; a valid spawn would
-    retain its guarded group. The note names the pids found by the first reading."""
-    run_root = tmp_path / "run"
-    text = _jil("j")
-    [dispatch] = _open(run_root, text, ["j"])
-    _set_cookie(run_root)
     _write(dispatch, "status.json", run_id="00000000-0000-4000-8000-00000000beef")
-    box = _Box(monkeypatch, dispatch["attempt"], p61=(61, True, True))
+    box = _Marked(monkeypatch, p61=(dispatch["attempt"], True))
     _restart(run_root, text)
     assert box.sent == [(61, signal.SIGTERM), (61, signal.SIGKILL)]
     [outcome] = [b for _, k, b in rows(run_root) if k == "outcome"]

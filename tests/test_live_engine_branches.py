@@ -200,10 +200,11 @@ def test_drain_prunes_every_decision_and_frees_its_request_id(tmp_path):
 
 
 @linux_only
-def test_restart_reports_a_left_helper_with_no_open_attempt(short_root):
-    """t2 29/30, DL-576: nothing is looked for after an attempt ended, so the attempt whose
-    command left a helper completes at once, and the restart's scan reports the helper as a
-    cookie of no open attempt, once, and leaves it alone."""
+def test_restart_ends_a_helper_an_ended_attempt_left(short_root):
+    """t2 29/30, DL-576, DL-580: nothing is looked for after an attempt ended, so the attempt
+    whose command left a helper completes at once. The next engine start ends the helper, which
+    carries the marker and ignores TERM, with TERM, the grace and KILL before it serves; the
+    attempt stays its natural end and nothing runs again."""
     childfile = short_root / "child"
     body = _stubborn(childfile)
     body += f"while [ ! -s {childfile} ]; do sleep 0.01; done\nexit 0\n"
@@ -215,15 +216,15 @@ def test_restart_reports_a_left_helper_with_no_open_attempt(short_root):
             await client.event("STARTJOB")
             child = await _written(childfile)
             await _until(lambda: bool(_plans(root, "done")))
-            attempt = _records(root, "dispatch")[0]["attempt"]
             await _kill_engine(engine)
+        assert _live(child)
+        (root / "engine.toml").write_text("grace_term_s = 1\ngrace_kill_s = 0.5\n")
         async with _cli(path) as (client, _):
+            assert not _live(child)
             assert (await client.ask("status"))["jobs"]["j"]["status"] == "SUCCESS"
-            assert _live(child) and len(_records(root, "dispatch")) == 1
-            note = f"j.1: run id {attempt} has no open attempt; its processes are left alone"
-            assert (short_root / "live-engine.log").read_text().count(note) == 1
-            _release_child(childfile)
-            await _until(lambda: not _live(child))
+            assert len(_records(root, "dispatch")) == 1
+            log = (short_root / "live-engine.log").read_text()
+            assert f"TERM sent to pids {child}; KILL sent to pids {child} (run ids " in log, log
 
     try:
         asyncio.run(scenario())

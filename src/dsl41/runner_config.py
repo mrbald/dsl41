@@ -353,7 +353,7 @@ class EngineSettings(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    #: from TERM to KILL in a stop sequence: the wrapper's at a closed pipe, a restart's ladder
+    #: from TERM to KILL: the wrapper's at a closed pipe, the start-up function's (DL-580)
     grace_term_s: Annotated[float, Field(gt=0)] = GRACE_TERM_S
     #: what the drain's deadline allows from the last KILL to the wrapper's record
     grace_kill_s: Annotated[float, Field(gt=0)] = GRACE_KILL_S

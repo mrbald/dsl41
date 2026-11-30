@@ -8,20 +8,14 @@ A running attempt is stopped only through its wrapper (DL-576). A KILLJOB writes
 line with its signals on the wrapper's pipe; every other stop closes the pipe; a wrapper that
 has not got its whole spec line is killed (`Launch.release`, DL-575). The engine sends no
 signal to the command and reads no `/proc` for it: the attempt ends when its wrapper exits,
-and nothing is looked for after that. A wrapper that exits with no record and was not killed by
-the engine is lost: on Linux the processes carrying the attempt's marker (`DSL41_COOKIE`) are
-read twice, `LOST_LOOK_GAP_S` apart, and KILLed (`end_lost`).
+and nothing is looked for after that.
 
-A restart still reads what the engine that died left, as spec-restart §3 says: one scan of the
-processes carrying a cookie of this run root (`scan`), and what is left of each open attempt
-(`left`), which its first reading TERMs. `restart_ladder` finishes that reading before the
-catch-up observes the attempts: the grace, then the KILL of what is left. Where the cookie can
-be read (`runner_procid.ours` on Linux), what is left is the union of the recorded process
-group's live members and the processes carrying the attempt's cookie, whatever their group,
-the wrapper left out. A group is proven the attempt's only by a reading (its leader passes its
-start token, a member carries the cookie), and the proof holds while the group has members. A
-reading that fails is `unknown`. Elsewhere the leader's start token and the group decide, and
-the ladder runs on the group.
+The engine reads `/proc` in two places only, on Linux, both for the marker the engine puts in
+its command's environment (`DSL41_COOKIE`), each with two scans `LOOK_GAP_S` apart and a plain
+`os.kill`. A wrapper that exits with no record and was not killed by the engine is lost: what
+carries its attempt's marker is KILLed (`end_lost`). At an engine start on a run root with a
+store, before it serves, what carries the run root's marker is ended: TERM, the grace, KILL
+(`startup_scan`, DL-580).
 
 The drain's deadline runs on the process's monotonic clock: it bounds real processes, whatever
 clock domain the engine reads (DL-426).
@@ -35,17 +29,14 @@ import os
 import signal
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final
 
 from dsl41 import runner_procid as _procid
-from dsl41.runner_procid import NOTHING_LEFT, Left
 from dsl41.engine_charts import AttemptOutcome
-from dsl41.runner_adapters import Launch, stop_ladder
-from dsl41.runner_attempts import NO_GROUP
+from dsl41.runner_adapters import Launch
 from dsl41.runner_config import EngineSettings
 from dsl41.runner_journal import best_effort_report
 from dsl41.time_watchdog import time_watchdog
@@ -53,8 +44,9 @@ from dsl41.time_watchdog import time_watchdog
 if TYPE_CHECKING:  # annotation only
     from dsl41.runner import Engine
 
-#: The gap between the two looks for the processes of a lost wrapper's attempt (DL-576).
-LOST_LOOK_GAP_S: Final = 0.05
+#: The gap between the two scans of one look for the processes carrying a marker: a process
+#: inside an `exec` at one scan is very unlikely to be inside one at both (DL-576, DL-580).
+LOOK_GAP_S: Final = 0.05
 #: The note of an attempt of an earlier run that keeps a later run of its job back.
 STOP_IN_PROGRESS: Final = "stop in progress"
 
@@ -107,12 +99,29 @@ class Observer:
         self.stops.engine.attempts.wrapper_exited(self.run_id, spawn)
 
 
-def _pids(pids: Mapping[int, Any] | set[int]) -> str:
+def _pids(pids: Iterable[int]) -> str:
     return " ".join(str(pid) for pid in sorted(pids)) or "?"
 
 
-#: a shared scan not yet made: `left` scans for itself
-_UNSCANNED: Final = object()
+def _errname(number: int | None) -> str:
+    return errno.errorcode.get(number or errno.EIO, str(number))
+
+
+def _signal_each(pids: Iterable[int], sig: int) -> tuple[set[int], dict[int, str]]:
+    """Send `sig` to each pid with a plain `os.kill`: the pids it reached, and each pid whose
+    signal failed with its error's name. A pid that is gone (ESRCH) is neither."""
+    sent: set[int] = set()
+    failed: dict[int, str] = {}
+    for pid in sorted(pids):
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:
+            continue  # it ended between the look and the signal
+        except OSError as exc:
+            failed[pid] = _errname(exc.errno)
+        else:
+            sent.add(pid)
+    return sent, failed
 
 
 class EngineStops:
@@ -120,132 +129,89 @@ class EngineStops:
 
     def __init__(self, engine: Engine) -> None:
         self.engine = engine
-        self.boot_id = _procid.current_boot_id()
-        #: Linux scans with either primitive (DL-436).
+        #: the marker is read from /proc on Linux; elsewhere nothing is looked for (DL-576)
         self.scan_available = sys.platform.startswith("linux")
-        self.pidfd = self.scan_available and _procid.pidfd_supported()
-        #: Serving starts have a run root; in-memory rehearsals log no primitive (DL-436).
-        if self.scan_available and engine.run_root is not None:
-            primitive = "pidfd" if self.pidfd else "os.kill (start-token check)"
-            best_effort_report(f"dsl41: cookie scan signalling: {primitive}")
-        #: by attempt: its cookie and the spawn record a restart read; by recorded group: its
-        #: boot and attempt
-        self._cookies: dict[str, str] = {}
-        self._spawns: dict[str, Mapping[str, Any]] = {}
-        self._boots: dict[tuple[int, str], object] = {}
-        self._runs: dict[tuple[int, str], str] = {}
-        #: the recorded groups a restart's reading proved the attempt's: every member is ours
-        #: until a reading finds the group empty. `left` alone adds to it
-        self._proven: set[tuple[int, str]] = set()
-        #: the attempts whose processes a restart's first reading TERMed: their ladder starts
-        #: at the grace (spec-restart §3)
-        self.termed: set[str] = set()
         #: the drain's deadline, while one is armed
         self._deadline: asyncio.TimerHandle | None = None
 
-    # -- what the engine knows of an attempt's processes
+    # -- the start-up function (DL-580)
 
-    def note_boot(self, spawn: Mapping[str, Any]) -> None:
-        """Keep a `spawn.json` a restart read: under its run id, and its boot and run under the
-        group it names. A record proves nothing about the group now: only `left`'s readings
-        do."""
-        pgid, token = spawn.get("command_pgid"), spawn.get("command_start_time")
-        run_id = spawn.get("run_id")
-        if isinstance(run_id, str):
-            self._spawns[run_id] = spawn
-        if isinstance(pgid, int) and isinstance(token, str):
-            self._boots[(pgid, token)] = spawn.get("boot_id", self.boot_id)
-            if isinstance(run_id, str):
-                self._runs[(pgid, token)] = run_id
-
-    def note_cookie(self, attempt: str, env: Mapping[str, str]) -> None:
-        """Keep the cookie the attempt's `dispatch` record holds, if it holds one."""
-        cookie = env.get(_procid.COOKIE_ENV)
-        if cookie is not None:
-            self._cookies[attempt] = cookie
-
-    def forget(self, attempt: str) -> None:
-        """Drop everything kept of an attempt the engine forgets, in one place."""
-        self._cookies.pop(attempt, None)
-        self.termed.discard(attempt)
-        for group in [g for g, run in self._runs.items() if run == attempt]:
-            del self._runs[group]
-            self._boots.pop(group, None)
-            self._proven.discard(group)
-        self._spawns.pop(attempt, None)
-
-    # -- a restart's reading (spec-restart §3)
-
-    def scan(self) -> _procid.Ours | None:
-        """One scan of every process of this uid carrying a cookie of this run root, None where
-        the scan cannot decide (spec-restart §3)."""
+    async def startup_scan(
+        self,
+        *,
+        sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> dict[int, str]:
+        """End every process that carries this run root's marker, before the engine serves
+        (DL-580). A look is two scans `LOOK_GAP_S` apart, and their union: nothing found,
+        nothing is waited for. Else each one gets TERM. The grace polls a scan every
+        `LOOK_GAP_S`, a sleep never asking for more than what is left of `grace_term_s`; it ends
+        early when two polls in a row find nothing, and at its end KILL goes to the union of
+        its last two polls, a second taken at once when the first used up the grace. A scan that fails never counts as finding nothing. One log line
+        names the pids the TERM and the KILL were sent to; each signal that failed is one more
+        line, and each distinct scan error is one line, once. Nothing is held or retried. It
+        asks nothing about attempts: an open attempt's command, a helper an ended attempt left
+        and a process of an attempt the store does not know are ended alike. Answers every pid
+        a scan found, with the run id its marker names, for a quarantine's note (spec-restart
+        §7). Off Linux it does nothing and answers none."""
         if not self.scan_available:
-            return None
-        with time_watchdog("scanning /proc for the processes of this run root"):
-            return _procid.ours(f"{self.engine.root_id}.")
-
-    def left(
-        self, pgid: int, start_token: str, attempt: str | None = None, scan: object = _UNSCANNED
-    ) -> Left:
-        """What is left of the command recorded as group `pgid` with leader token
-        `start_token`, the attempt's run id found from the group when not given (module
-        docstring). A group recorded under another boot left nothing (DL-42 item 5). `scan` is
-        a shared scan of every cookie (the restart's first reading). `NO_GROUP` reads the
-        cookie's processes alone; its caller names the attempt."""
-        if self._boots.get((pgid, start_token), self.boot_id) != self.boot_id:
-            return NOTHING_LEFT
-        attempt = attempt or self._runs.get((pgid, start_token))
-        cookie = None if attempt is None else self._cookies.get(attempt)
-        if pgid == NO_GROUP and (cookie is None or not self.scan_available):
-            return NOTHING_LEFT  # nothing names a process of it
-        leader = pgid != NO_GROUP and _procid.verify_alive(pgid, start_token)
-        if cookie is None or not self.scan_available:
-            # the check from before the cookie: the leader's token
-            return Left("ours", reason="leader") if leader else NOTHING_LEFT
-        # scan_available gates this path and every shared scan (DL-431, DL-436).
-        with time_watchdog(f"scanning /proc for what is left of {attempt} (group {pgid})"):
-            found = _procid.ours(cookie) if scan is _UNSCANNED else cast(_procid.Ours, scan)
-            group = {} if pgid == NO_GROUP else _procid.linux_group_pids(pgid)
-        wrapper = self._spawns.get(attempt or "", {}).get("wrapper_pid")
-        mine = {pid: start for pid, (run, start) in found.pids.items() if run == attempt}
-        members = group or {}
-        key = (pgid, start_token)
-        if group is not None and not members:
-            self._proven.discard(key)  # the group is empty: its proof ends here
-        elif leader or members.keys() & mine.keys():
-            self._proven.add(key)  # proven now: its members stay ours while it has any
-        pids = {**(members if key in self._proven else {}), **mine}
-        if isinstance(wrapper, int):
-            pids.pop(wrapper, None)
-        if group is None or found.error is not None:
-            failed = errno.errorcode.get(found.error or errno.EIO, "EIO")
-            return Left("unknown", pids, f"scan failed: {failed}")
-        return Left("ours", pids, "processes") if pids else NOTHING_LEFT
-
-    async def restart_ladder(self, attempt: str, group: tuple[int, str] | None) -> None:
-        """Finish a restart's first reading of one open attempt before the catch-up observes it
-        (spec-restart §3): where the cookie decides, the grace after the first reading's TERM
-        (a full ladder when that reading failed) and the KILL of what a fresh reading finds,
-        each process by itself; elsewhere the ladder on the recorded group, whose leader still
-        passes its token. A group recorded under another boot gets nothing. A ladder that
-        cannot confirm its KILL is one line in the log."""
+            return {}
+        prefix = f"{self.engine.root_id}."
         grace = (self.engine.settings or EngineSettings()).grace_term_s
-        pgid, token = group or (NO_GROUP, attempt)
-        if self._boots.get((pgid, token), self.boot_id) != self.boot_id:
-            return  # a group recorded under another boot left nothing (DL-42 item 5)
-        members = None
-        if attempt in self._cookies and self.scan_available:
-            members = partial(self.left, pgid, token, attempt)
-        term = attempt not in self.termed
-        self.termed.discard(attempt)
-        try:
-            await stop_ladder(pgid, token, grace, members=members, term=term, pidfd=self.pidfd)
-        except OSError as exc:
-            facts = self.engine.attempt_facts(attempt)
+        #: every pid a scan found, with its run id, and each distinct failed scan's line
+        seen: dict[int, str] = {}
+        failures: dict[str, None] = {}
+
+        def look() -> _procid.Ours:
+            with time_watchdog("scanning /proc for the processes of this run root"):
+                found = _procid.ours(prefix)
+            seen.update(found.pids)
+            if found.error is not None:
+                failures.setdefault(
+                    "dsl41: a scan of /proc for this run root's processes failed:"
+                    f" {_errname(found.error)}, so what carries its marker may be left"
+                )
+            return found
+
+        def empty(found: _procid.Ours | None) -> bool:
+            return found is not None and not found.pids and found.error is None
+
+        first = look()
+        await sleep(LOOK_GAP_S)
+        found = first.pids.keys() | look().pids.keys()
+        termed: set[int] = set()
+        killed: set[int] = set()
+        refused: list[str] = []
+        if found:
+            termed, failed = _signal_each(found, signal.SIGTERM)
+            refused += [f"pid {pid}: TERM not sent: {why}" for pid, why in failed.items()]
+            deadline = clock() + grace
+            before: _procid.Ours | None = None
+            now = look()
+            while not (empty(before) and empty(now)):
+                left = deadline - clock()
+                if left <= 0:
+                    if before is None:
+                        # the grace ended at its first poll: its pair comes with no sleep
+                        before, now = now, look()
+                    assert before is not None
+                    last = now.pids.keys() | before.pids.keys()
+                    killed, failed = _signal_each(last, signal.SIGKILL)
+                    refused += [f"pid {pid}: KILL not sent: {why}" for pid, why in failed.items()]
+                    break
+                await sleep(min(LOOK_GAP_S, left))
+                before, now = now, look()
+        if termed or killed:
+            parts = [f"TERM sent to pids {_pids(termed)}"] if termed else []
+            parts += [f"KILL sent to pids {_pids(killed)}"] if killed else []
+            runs = ", ".join(sorted({seen[pid] for pid in termed | killed}))
             best_effort_report(
-                f"dsl41: {facts.job}.{facts.run_number}.{facts.ordinal}: what the engine that"
-                f" died left was not ended: {exc}"
+                f"dsl41: start-up scan of this run root's marker: {'; '.join(parts)}"
+                f" (run ids {runs})"
             )
+        for line in [*(f"dsl41: {why}" for why in refused), *failures]:
+            best_effort_report(line)
+        return seen
 
     # -- Processes
 
@@ -276,7 +242,7 @@ class EngineStops:
 
     def end_lost(self, attempt: str) -> None:
         """A wrapper that exited with no record and that the engine did not kill is lost. On
-        Linux the processes carrying the attempt's marker are read twice, `LOST_LOOK_GAP_S`
+        Linux the processes carrying the attempt's marker are read twice, `LOOK_GAP_S`
         apart, and each one found is KILLed; off Linux nothing is looked for (DL-576). One log
         line says what was KILLed, each pid whose KILL was refused, and a look that failed with
         its error; nothing is retried or held."""
@@ -284,34 +250,23 @@ class EngineStops:
         launch = facts.launch
         if launch is not None and launch.killed:
             return  # the engine killed it before it had its spec line: it launched nothing
-        cookie = self._cookies.get(attempt)
+        cookie = facts.env.get(_procid.COOKIE_ENV)
         name = f"{facts.job}.{facts.run_number}.{facts.ordinal}"
         if cookie is None or not self.scan_available:
             best_effort_report(f"dsl41: {name}: the wrapper exited with no record")
             return
         with time_watchdog(f"scanning /proc for the processes of {attempt}"):
             first = _procid.ours(cookie)
-            time.sleep(LOST_LOOK_GAP_S)
+            time.sleep(LOOK_GAP_S)
             second = _procid.ours(cookie)
         found = first.pids.keys() | second.pids.keys()
-        refused: dict[int, str] = {}
-        killed: set[int] = set()
-        for pid in sorted(found):
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError:
-                continue  # it ended between the look and the KILL
-            except PermissionError as exc:
-                refused[pid] = errno.errorcode.get(exc.errno or errno.EPERM, "EPERM")
-            else:
-                killed.add(pid)
+        killed, refused = _signal_each(found, signal.SIGKILL)
         parts = [f"KILLed what carried its marker (pids {_pids(killed)})"] if killed else []
         parts += [f"pid {pid} not killed: {why}" for pid, why in refused.items()]
         failed = [look.error for look in (first, second) if look.error is not None]
         if failed:
             parts.append(
-                f"the scan failed: {errno.errorcode.get(failed[0], str(failed[0]))}, so what"
-                " carries its marker may be left"
+                f"the scan failed: {_errname(failed[0])}, so what carries its marker may be left"
             )
         if not parts:
             parts.append(

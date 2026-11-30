@@ -79,8 +79,8 @@ BOUND_S = 60.0
 POLL_S = 0.05
 #: the wrapper's grace on lifeline EOF: TERM, this, then KILL of the command's group
 WRAPPER_GRACE_S = 1.0
-#: the engine's stop ladder: TERM to KILL far longer than a scenario, so no ladder's KILL is
-#: ever due while the script runs and the order of records stays the script's
+#: the start-up function's TERM to KILL, far longer than a scenario: the unit's kill leaves
+#: nothing carrying the run root's marker, so no start waits on it (DL-580)
 SETTINGS = EngineSettings(
     grace_term_s=30.0,
     grace_kill_s=0.5,
@@ -391,7 +391,7 @@ class Unit:
     a session leader by the start token its record gave (the engine's at its start, a wrapper's
     in this run's `spawn.json` or in the dying engine's list of its children), any other member
     by its session and a command line that names this run's directory, with the start token
-    read when it was listed. Every signal checks that token again (`signal_ours`); a member that
+    read when it was listed. Every signal checks that token again (`_lives`); a member that
     is gone is dropped."""
 
     def __init__(self, directory: Path) -> None:
@@ -441,8 +441,9 @@ class Unit:
 
     def signal(self, sig: int) -> None:
         for pid, token in self.members().items():
-            if token is not None:
-                runner_procid.signal_ours(pid, token, sig)
+            if token is not None and _lives(pid, token):
+                with contextlib.suppress(OSError):
+                    os.kill(pid, sig)
 
     async def end(self) -> None:
         """H5 in the `wrappers-first` order (`UNIT_ORDER`): the wrappers' own ladders first, then

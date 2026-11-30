@@ -454,7 +454,8 @@ recorded environment; later dispatches and replacements use the new map.
 update stops nothing, including while boxes run. Later kill effects take
 the new list; a `kill` line already written keeps its list.
 The provenance and selection stay in memory, outside events and snapshots.
-A restart's ladder uses TERM and does not resume selected rungs (DL-462).
+A restart's start-up function uses TERM, the grace and KILL, and resumes no
+selected rung (DL-462, DL-580).
 The engine captures cwd once at start, so a later deleted cwd does not
 change path anchoring. Version-29 readers require valid dispatch data and S;
 missing or damaged data refuses before recovery effects.
@@ -602,8 +603,8 @@ Duties:
    command pgid, command start-time, started_at, and
    **boot_id** (`kern.bootsessionuuid` /
    `/proc/sys/kernel/random/boot_id`). A reboot recycles the whole
-   (pid, start-time) identity space. Thus a boot_id mismatch both voids
-   liveness checks and *proves* that nothing survived. Durable-write sequence
+   (pid, start-time) identity space, so a boot_id is evidence of the boot the
+   attempt ran in; no liveness check or signal reads it (DL-580). Durable-write sequence
    for every record: temp file in the same directory, `fsync(file)`,
    `rename`, `fsync(directory)`. The runs dir itself is fsynced at
    creation. The run directory must be a **local** filesystem.
@@ -612,11 +613,13 @@ Duties:
    run_id, job, run_number, boot_id). The tag is **forensics, not
    correctness**: macOS `KERN_PROCARGS2` omits env for restricted
    (platform/code-signed) targets like `/bin/sh` (XNU source), and Linux `/proc/pid/environ` is ptrace-gated. The
-   identity check uses the **(pid, start-time)** tuple from spawn.json
-   instead (`ps -o lstart=` / `/proc/<pid>/stat` starttime, ±2s tolerance
-   on macOS's 1-second resolution). Never signal a pid that fails this
-   check — the PID-reuse guard. A zombie (exited, not yet reaped) fails it
-   too: its token still matches, but it is dead (DL-322).
+   identity spawn.json records is the **(pid, start-time)** tuple
+   (`ps -o lstart=` / `/proc/<pid>/stat` starttime, ±2s tolerance
+   on macOS's 1-second resolution), for display and history. The engine
+   signals no pid it names: the wrapper signals its command, and the
+   engine's two scans read the marker (DL-576, DL-580). A zombie (exited,
+   not yet reaped) is no live process, although its token still matches
+   (DL-322).
 4. Portable event loop: SIGCHLD self-pipe + `waitpid(WNOHANG)`, with
    `select` over {self-pipe, lifeline}. The self-pipe is also the
    interpreter's wakeup fd (`signal.set_wakeup_fd`), written at signal
@@ -670,8 +673,8 @@ test_sigkill_engine_midrun_then_resume).
 escapees (`sh -c 'daemon & '`), and nothing is looked for after an
 attempt ended (DL-576): a helper a command leaves behind lives on with no
 warning, and the job's next run can start beside it. On Linux the process
-cookie (§7) finds an escapee that keeps its environment at a restart and
-when a wrapper is lost. Vendor agents share this limitation, and
+cookie (§7) finds an escapee that keeps its environment: the next engine
+start ends it, and a lost wrapper's look KILLs it (DL-580). Vendor agents share this limitation, and
 supervisord's group-stop flags are the same group kill. A per-run cgroup
 would attribute such a helper to its run; it is a stated limit, not a
 hardening to build (DL-403): the whole-estate stop under systemd kills the
@@ -1382,11 +1385,18 @@ starting with non-empty state (DL-433):
    estate check and uses the stored revision (DL-437).
 2. Restore snapshot plus tail. Instantiate every open command attempt
    before the first loop step.
-3. Take one root cookie scan. Read what is left of each attempt whose spool
-   holds no natural record and TERM it; then the ladder's grace and KILL
-   on a fresh reading, every attempt's together, before the loop's first
-   step. Off Linux the ladder runs on a recorded group whose leader still
-   passes its start token. Startup awaits no wrapper, spool or timer.
+3. Run the start-up function (DL-580). On Linux it scans `/proc` twice,
+   50 ms apart, for the processes carrying this run root's marker, and takes
+   the union. Nothing found, nothing waits. Else each gets TERM. The grace
+   polls every 50 ms, no sleep asking for more than what is left of
+   `grace_term_s`; it ends early when two polls in a row find nothing, and at
+   its end KILL goes to the union of its last two polls. A failed scan never
+   counts as finding nothing. One log line names the pids TERM and KILL were
+   sent to; each failed signal is one more line, each distinct scan error
+   one line, once. It asks nothing
+   about attempts: no spawn record, group, start token, boot id or record is
+   read for it. Off Linux it does nothing. Its grace is the one wait of a
+   start; startup awaits no wrapper, spool or record.
 4. Bind the control socket before catch-up. `status.engine` stays STARTING.
    In record order, observe each open attempt once and take up each FW log.
    Missing command records mean `unobservable{engine_death}`, or the first
@@ -1433,41 +1443,40 @@ A derived start stays pending work only while no later input ended its run
 and no later update removed or retyped its job (DL-551).
 
 A mismatched or unreadable attempt record, or a split FW log, is quarantined
-with its reason and found pids (DL-433). Quarantine forces a hold wherever
-the interruption rule would rerun or hold; the oracle's own end still
-stands. Missing records and failed process scans are not quarantine.
-A valid spawn retained in quarantine names a candidate group. DL-431's proof
-checks govern Linux cookie cleanup; off Linux or without a cookie, the
-leader-token guard governs the group ladder (DL-444). DL-436's primitive
-selection and refusal of per-target fallback still apply.
-Step 3's reading reads that candidate group.
-A scan that failed TERMs nothing; the ladder then reads each owed attempt
-afresh, and one whose KILL it cannot confirm is one line in the log.
+with its reason and the pids step 3 found carrying its marker (DL-433).
+Quarantine forces a hold wherever the interruption rule would rerun or hold;
+the oracle's own end still stands. Missing records and failed process scans
+are not quarantine. A scan or a signal of step 3 that fails is one line in
+the log; nothing is held, retried or quarantined for it, and what it missed
+lives on (DL-580).
 An FW restores scalar or per-path sampled progress from `watch.jsonl` without a
 second `start`. A completing observation supplies its completion without re-polling
 (DL-129, DL-461), even if the file has disappeared. Only attempt one's first poll can be
 complete under `fw-existence=immediate` (DL-566).
 
-**Process identity.** Every CMD dispatch carries
+**Process identity.** Every CMD dispatch carries the marker
 `DSL41_COOKIE=<root_id>.<run_id>` (DL-431, DL-433).
 The store creates `root_id` at genesis; the same prefix covers attempts
-across restarts. The wrapper and command inherit the cookie; scans exclude
-the wrapper pid recorded in `spawn.json`. The engine reads the cookie only at
-a restart and for a lost wrapper (DL-576). On Linux the scan works with or
-without pidfd (DL-436). Where supported, the engine opens a pidfd, rechecks the start token, then
-signals through it; without pidfd, it uses a token-checked `os.kill`. A selected
-pidfd path never falls back after open or send failure. The final
-check-to-`os.kill` race is accepted.
-
-What is left is the cookie-bearing processes plus live members of a group
-proven by its leader's token or a member's cookie. Proof lasts until a
-reading finds the group empty. A later nonempty group with no proof is not
-signalled. ENOENT/ESRCH means gone; EACCES/EPERM means unreadable and skipped;
-other read failures make the result unknown. Processes outside the group
-that drop the cookie, change uid or become unreadable are outside this
-orchestrator's scope. Off Linux, or without a recorded cookie, group and
-start-token checks decide. [Wrapper protocol §3](wrapper-protocol.md#3-spool-format-frozen)
-states the identity limits.
+across restarts. The command gets the marker through the spec's `env` and
+its children inherit it; the wrapper carries none, so no scan finds a
+wrapper (DL-580). The engine reads the marker only at a start on a run root
+with a store (step 3) and for a lost wrapper (DL-576), on Linux, from
+`/proc/<pid>/environ` of the processes its uid may read, and signals what it
+found with a plain `os.kill`. ENOENT/ESRCH means gone; EACCES/EPERM means
+unreadable and skipped; other read failures cut the scan short, and it is
+one line in the log. A process that drops the marker, changes uid or
+becomes unreadable is outside this orchestrator's scope, and so is one
+inside an `exec` at both scans of a look, which two scans 50 ms apart make
+unlikely, not impossible (BUG-32). A scan can wait on a process stuck inside
+an `exec` on a hung mount (BUG-123). Two engines started from copies of one
+run root on one host share the marker and end each other's commands. A
+helper a command left behind lives on until the next engine start ends it.
+A restart inside a wrapper's grace finds no status yet and records the
+attempt as ended with the engine, where the wrapper would have recorded the
+stop a moment later; the follow-up is the same. The wrapper's late record
+cannot revise the journal's outcome or the follow-up; offline history can
+still read its end time (DL-580). [Wrapper protocol §3](wrapper-protocol.md#3-spool-format-frozen)
+states the marker's limits.
 
 **Permissions** (DL-66). Run roots are 0700; store, spool and command output
 files are 0600 at creation. Resume tightens the root. An armed access map
@@ -2144,7 +2153,9 @@ alarm delivery are non-goals. An alarm is never a store record of its own.
 Also per-run cgroup or scope containment: a stated limit, not a hardening to
 build, and no `--scope` option exists (§6a, DL-403). Also any guard over what a
 command leaves behind after it ended: no leak check, no warning and no held
-attempt (DL-576).
+attempt (DL-576). The next engine start's one scan ends what carries the run
+root's marker, whatever left it; it is the clean-up after anything abnormal,
+not a guard (§7, DL-580).
 Resource/load management is single-node (DL-50): the oracle honors it as
 capacity buckets, and preflight refuses the unmodelable. Out of scope:
 DEPLETABLE replenishment (mid-run `update_resource` = SEM-16), and

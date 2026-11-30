@@ -25,9 +25,10 @@ Duties, in order (ss6a Tier 0):
    starts no command, and ``status.json`` records the stop (DL-575).
 3. Spawn ``<shell> -c <command>`` (default /bin/sh, DL-492) with the DSL41_RUN env tag (base64url JSON: run_id,
    job, run_number, boot_id). The tag is FORENSICS ONLY (DL-41a). The spec's ``env``
-   carries the engine's DSL41_COOKIE to the command and its children; on Linux the engine
-   reads /proc/<pid>/environ of its own uid's processes for it, and a process that carries
-   it is the attempt's, whatever its process group (docs/wrapper-protocol.md). The group
+   carries the engine's DSL41_COOKIE to the command and its children, and the wrapper
+   itself carries none; on Linux the engine reads /proc/<pid>/environ of its own uid's
+   processes for it, and a process that carries it is the attempt's, whatever its process
+   group (docs/wrapper-protocol.md, DL-580). The group
    leader's identity is the (pid, start-time) tuple, ``proc_start_token`` /
    ``start_tokens_match`` (runner_procid), +/-2s on macOS's 1-second ``ps -o lstart=``,
    tick-exact on Linux.

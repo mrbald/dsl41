@@ -111,7 +111,6 @@ def _adopt(engine: Engine, job: str, attempt: str, pgid: int) -> None:
     )
     engine.stops.scan_available = True
     spawn = {**SPAWN, "run_id": attempt, "job": job, "command_pgid": pgid, "command_pid": pgid}
-    engine.stops.note_boot(spawn)
     engine.attempts.spawn_recorded(attempt, spawn)
 
 
@@ -155,7 +154,7 @@ def test_config_applied_records_the_settled_follow_up(
     """Spec-wiring 2b: the applied record and reply name the plans committed after the swap.
     A natural end before its stop completes; the interruption rule keeps an oracle end or
     a replaced run, never relaunches a removed/retyped job, and holds a marked job."""
-    _Procs(monkeypatch, p4194311=(PGID, True, False))
+    _Procs(monkeypatch, p4194311=False)
 
     async def scenario() -> None:
         engine = _engine(tmp_path, _jil({"j": "sleep 30", "b": "sleep 30"}))
@@ -228,8 +227,7 @@ def test_an_interruption_of_a_newly_marked_job_waits_for_the_applied_marked_set(
     non-idempotent and leaves running, loses its wrapper. Its plan is chosen after the
     application, under the new marked set: one interrupted hold, no second dispatch. The update
     neither stops `b` nor waits for it."""
-    other = PGID + 1
-    _Procs(monkeypatch, p4194311=(PGID, True, False), p4194312=(other, True, False))
+    _Procs(monkeypatch, p4194311=False, p4194312=False)
     seen: list[object] = []
 
     async def scenario() -> None:
@@ -238,7 +236,7 @@ def test_an_interruption_of_a_newly_marked_job_waits_for_the_applied_marked_set(
             engine.inject(Event(at=T0, kind="FORCE_STARTJOB", payload={"job": job}))
         await engine.run_until_quiescent(T0)
         _adopt(engine, "j", RUN_ID, PGID)
-        _adopt(engine, "b", OTHER_ID, other)
+        _adopt(engine, "b", OTHER_ID, PGID + 1)
         _estate(tmp_path, _jil({"j": "sleep 31", "b": "sleep 30"}), {"b": "posts twice"})
         answer = await _request(engine, _plan(engine, tmp_path))
         assert isinstance(answer.decision, Admitted) and answer.decision.stop_set == ("j",)
@@ -269,7 +267,7 @@ def test_an_attempt_already_stopping_keeps_its_first_cause_through_intent_and_sn
 ) -> None:
     """The intent records the cause of the stop an attempt already takes; `update_stop` only
     for one the update stops first. The open table and the snapshot a restart reads keep it."""
-    _Procs(monkeypatch, p4194311=(PGID, True, True))
+    _Procs(monkeypatch, p4194311=True)
     seen: list[object] = []
 
     async def scenario() -> None:
@@ -327,7 +325,7 @@ def test_a_retry_is_answered_from_its_admission_while_the_engine_drains(
     """The request id comes before the drain: an exact retry of an update admitted before
     `stop_requested` is answered with its admission (and its application, once done); a new
     update is refused `engine_draining`."""
-    _Procs(monkeypatch, p4194311=(PGID, True, True))
+    _Procs(monkeypatch, p4194311=True)
     seen: list[Any] = []
 
     async def scenario() -> None:

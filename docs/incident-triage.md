@@ -332,14 +332,19 @@ For a `CMD`, read `attempt.state`, `after`, `cause` and `note`.
 An attempt in `STOPPING` waits for its wrapper's exit, and `attempt.since`
 says when its stop began; a command that survives its KILL keeps it there.
 Nothing is looked for after an attempt ended: a helper its command left can
-still run (DL-576). Do not infer a missing process from status alone.
+still run until the next engine start ends it (DL-576, DL-580). Do not infer
+a missing process from status alone.
 Command evidence is under `runs/<job>.<run>/<ordinal>/` in the run root;
 `spawn.json` and `status.json` identify that attempt.
 Do not signal an unverified PID or edit those records.
 
-An engine death ends the attempt. A restart can launch a replacement of the
-same run; marked non-idempotent jobs, quarantined records and the attempt
-limit can hold instead. Read `interrupted` before releasing a hold.
+An engine death ends the attempt. Before it serves, a restart ends every
+process carrying the run root's cookie and logs one line naming the pids it
+sent TERM and KILL to; a failed signal is one more line, each distinct scan
+error one line, and what it missed is left
+running (DL-580). A restart can launch a replacement of the same run; marked
+non-idempotent jobs, quarantined records and the attempt limit can hold
+instead. Read `interrupted` before releasing a hold.
 The [recovery procedure](deploy.md#recover-after-the-engine-or-box-dies)
 explains natural completions, interruptions and residual cleanup.
 A quarantined engine input or repeated cleanup fault needs

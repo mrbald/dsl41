@@ -1680,9 +1680,14 @@ interruption rule (`follow_up_plan` in
 See the [job author's interruption contract](authoring.md#62-write-every-job-to-survive-interruption) before
 deciding which jobs may rerun.
 Unreadable or mismatched attempt records hold affected jobs with evidence.
-What the engine that died left is ended by the restart before it serves.
-A restart that cannot confirm this writes one line in the log; nothing is
-held or checked again, and the attempt follows its follow-up rule.
+What the engine that died left is ended by the restart before it serves:
+on Linux every process carrying the run root's cookie gets TERM, then the
+grace, then KILL, and one log line names the pids each signal was sent to
+(DL-580). A signal that fails is one more line, and each distinct scan error
+one line, once; nothing is held or retried, and the
+attempt follows its follow-up rule. A helper a job left behind is ended
+there too. Do not start two engines from copies of one run root on one
+host: they share the cookie and end each other's commands.
 
 Status remains STARTING during catch-up. The engine takes up file watches,
 owed plans, pending starts and any interrupted update before the final
@@ -1794,8 +1799,8 @@ Malformed TOML requires the independent helper's `engine_down` and no
 The `refusal` row verifies that a pending source edit leaves the stored
 revision active after restart, then tests a foreign store version refusal.
 The `leak` row checks that a helper a job leaves behind is not signalled while
-the engine runs, and that a restart TERMs what the engine that died left through
-the cookie scan (DL-576). A container reboot retains the underlying kernel boot ID;
+the engine runs, and that a restart's start-up function TERMs it and names it
+in its log line (DL-576, DL-580). A container reboot retains the underlying kernel boot ID;
 the runtime may replace the container-visible ID. The drill records both
 boundaries separately and does not qualify an actual host reboot.
 

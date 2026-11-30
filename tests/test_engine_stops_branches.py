@@ -8,13 +8,10 @@ demand."""
 from __future__ import annotations
 
 import asyncio
-import contextlib
-import errno
 import json
 import os
 import signal
 import subprocess
-import sys
 import time
 from collections.abc import Mapping
 from datetime import datetime, timedelta
@@ -37,7 +34,6 @@ from dsl41.runner_adapters import (
     Launch,
     LocalCommandAdapter,
     spool_record,
-    stop_ladder,
 )
 from dsl41.runner_clock import EngineError, RealClock, VirtualClock
 from dsl41.runner_config import EngineSettings
@@ -471,81 +467,12 @@ def test_a_cancelled_watch_closes_the_lifeline_and_lets_the_wrapper_record(
     assert status is not None and status["cause"] == "parent lost"
 
 
-# ------------------------------------------------------------------- the stop ladder
-
-
 def _group(command: list[str]) -> tuple[subprocess.Popen[bytes], str]:
     child = subprocess.Popen(command, process_group=0)
     token = None
     while token is None:
         token = runner_procid.proc_start_token(child.pid)
     return child, token
-
-
-def test_the_ladder_terms_and_returns_when_the_group_goes() -> None:
-    child, token = _group(["sleep", "30"])
-    asyncio.run(stop_ladder(child.pid, token, 5.0))
-    assert child.wait(5) == -signal.SIGTERM
-
-
-def test_the_ladder_kills_a_group_that_ignores_term() -> None:
-    child, token = _group(
-        [
-            sys.executable,
-            "-c",
-            "import signal,time;signal.signal(signal.SIGTERM, signal.SIG_IGN);print(1,flush=True);time.sleep(30)",
-        ]
-    )
-    asyncio.run(asyncio.sleep(0.3))
-    asyncio.run(stop_ladder(child.pid, token, 0.2))
-    assert child.wait(5) == -signal.SIGKILL
-
-
-def test_the_ladder_sends_nothing_to_a_group_whose_leader_is_gone(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    sent: list[int] = []
-    monkeypatch.setattr(runner_procid, "killpg_quiet", lambda *args: sent.append(args[1]))
-    monkeypatch.setattr(runner_procid, "verify_alive", lambda *_: False)
-    asyncio.run(stop_ladder(1, "t", 0.1))
-    assert sent == []
-    answers = iter([True, False])  # alive at TERM, gone by the KILL after a zero grace
-    monkeypatch.setattr(runner_procid, "verify_alive", lambda *_: next(answers))
-    monkeypatch.setattr(runner_adapters, "group_exists", lambda _pgid: False)  # and so is the group
-    asyncio.run(stop_ladder(1, "t", 0.0))
-    assert sent == [signal.SIGTERM]
-    # a leader gone while its group lives: the closing SIGKILL (Opus 3, DL-226)
-    answers = iter([True, False, False])
-    monkeypatch.setattr(runner_adapters, "group_exists", lambda _pgid: True)
-    asyncio.run(stop_ladder(1, "t", 0.0))
-    assert sent == [signal.SIGTERM, signal.SIGTERM, signal.SIGKILL]
-
-
-def test_the_cookie_ladder_names_each_kill_it_cannot_confirm(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """spec-restart §3, DL-576: a restart's ladder over the cookie's readings raises one
-    OSError naming each process whose KILL it cannot confirm: a refused send whose identity
-    read failed, a refused send to a process still there, and a reading that could not decide.
-    A refused send to a process that is gone is confirmed. The caller makes it one log line."""
-    reading = runner_procid.Left(
-        "unknown", {41: "ticks:41", 42: "ticks:42", 43: "ticks:43"}, "scan failed: EIO"
-    )
-
-    def gone(pid: int, _start: str) -> bool:
-        if pid == 41:
-            raise OSError(errno.EIO, "Input/output error")
-        return pid == 43
-
-    monkeypatch.setattr(runner_procid, "signal_ours", lambda *_a, **_k: False)
-    monkeypatch.setattr(runner_procid, "scanned_process_gone", gone)
-    monkeypatch.setattr(runner_procid, "verify_alive", lambda *_: False)
-    with pytest.raises(OSError) as raised:
-        asyncio.run(stop_ladder(1, "t", 0.0, members=lambda: reading, term=False))
-    assert str(raised.value) == (
-        "KILL not confirmed: identity read failed: [Errno 5] Input/output error;"
-        " KILL not sent to pid 42; scan failed: EIO"
-    )
 
 
 # ------------------------------------------------------------------- the engine's side
@@ -589,28 +516,6 @@ def _adopt(engine: Engine, job: str = "j", run: int = 1, attempt: str = RUN_ID) 
     )
     engine.adopt_attempt(facts)
     return facts
-
-
-def test_a_group_recorded_under_another_boot_is_dead(tmp_path: Path) -> None:
-    async def scenario() -> None:
-        engine = _engine(tmp_path)
-        stops = engine.stops
-        child, token = _group(["sleep", "30"])
-        try:
-            assert stops.left(child.pid, token).alive
-            stops.note_boot(
-                {"command_pgid": child.pid, "command_start_time": token, "boot_id": "x"}
-            )
-            assert not stops.left(child.pid, token).alive
-            stops.note_boot({"command_pgid": "not an int"})
-        finally:
-            child.kill()
-            child.wait()
-        await engine.shutdown()
-        assert engine.journal is not None
-        engine.journal.close()
-
-    asyncio.run(scenario())
 
 
 def test_attempt_view_and_plan_bookkeeping_branches(tmp_path: Path) -> None:
@@ -727,48 +632,38 @@ def test_a_record_a_live_wrapper_writes_after_the_observation_is_read_by_nobody(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Ruling R3 (spec-restart §4): a wrapper still alive in this boot is not awaited. The
-    attempt ends `engine_death` at its observation and its command gets the ladder; the
-    record the wrapper writes right after the observation is read by nobody (Astra round 1,
-    N2: the test orders the record after the observation itself, no wall timer)."""
+    attempt ends `engine_death` at its observation; the record the wrapper writes right after
+    the observation is read by nobody (Astra round 1, N2: the test orders the record after the
+    observation itself, no wall timer)."""
     from dsl41 import runner_startup
 
     run_root, dispatch = _open(tmp_path)
     spool = Path(dispatch["spool"])
     me = os.getpid()
-    token = runner_procid.proc_start_token(me)
-    child, child_token = _group(["sleep", "30"])
-    try:
-        _write(
-            spool,
-            "spawn.json",
-            dispatch,
-            wrapper_pid=me,
-            wrapper_start_time=token,
-            command_pid=child.pid,
-            command_pgid=child.pid,
-            command_start_time=child_token,
-            boot_id=runner_procid.current_boot_id(),
-        )
-        real = runner_startup._observe
+    _write(
+        spool,
+        "spawn.json",
+        dispatch,
+        wrapper_pid=me,
+        wrapper_start_time=runner_procid.proc_start_token(me),
+        boot_id=runner_procid.current_boot_id(),
+    )
+    real = runner_startup._observe
 
-        def observe_then_record(*args: Any) -> None:
-            real(*args)
-            _write(spool, "status.json", dispatch, outcome="exited", exit_code=0)
+    def observe_then_record(*args: Any) -> None:
+        real(*args)
+        _write(spool, "status.json", dispatch, outcome="exited", exit_code=0)
 
-        monkeypatch.setattr(runner_startup, "_observe", observe_then_record)
-        _resume(run_root)
-        assert child.wait(5) == -signal.SIGTERM
-    finally:
-        if child.poll() is None:
-            child.kill()
-            child.wait()
+    monkeypatch.setattr(runner_startup, "_observe", observe_then_record)
+    _resume(run_root)
     [ended] = [b for _, k, b in rows(run_root) if k == "outcome"]
     assert (ended["outcome"], ended["cause"]) == ("unobservable", "engine_death")
 
 
-def test_a_live_wrapper_that_never_records_gets_the_ladder(tmp_path: Path) -> None:
-    """spec-restart §4: an attempt whose wrapper lives and left no record ended with the
-    engine; its command gets the cleanup's ladder at once, with no window."""
+def test_a_recorded_group_without_the_marker_is_not_signalled(tmp_path: Path) -> None:
+    """DL-580: a restart has no path without the marker. The command `spawn.json` names lives
+    and carries no marker: nothing signals it, on any host, and its attempt ended with the
+    engine."""
     run_root, dispatch = _open(tmp_path)
     spool = Path(dispatch["spool"])
     me = os.getpid()
@@ -786,11 +681,10 @@ def test_a_live_wrapper_that_never_records_gets_the_ladder(tmp_path: Path) -> No
             boot_id=runner_procid.current_boot_id(),
         )
         _resume(run_root)
-        assert child.wait(5) == -signal.SIGTERM
+        assert child.poll() is None
     finally:
-        if child.poll() is None:
-            child.kill()
-            child.wait()
+        child.kill()
+        child.wait()
     [ended] = [b for _, k, b in rows(run_root) if k == "outcome"]
     assert (ended["outcome"], ended["cause"]) == ("unobservable", "engine_death")
 
@@ -952,31 +846,6 @@ def test_engine_side_arcs(tmp_path: Path) -> None:
 
 
 # ------------------------------------------------------------------- rework round 2
-
-
-def test_the_ladder_kills_members_that_outlive_their_leader() -> None:
-    """Opus 3 (DL-226), for a restart's ladder off the cookie: under dash `sh` leads the group,
-    and a child that ignores TERM outlives it. The ladder sends the closing SIGKILL once the
-    leader is gone while the group still exists."""
-    script = "(trap '' TERM; exec sleep 30) & wait"
-    child, token = _group(["/bin/sh", "-c", script])
-
-    async def scenario() -> None:
-        await asyncio.sleep(0.3)  # the member has trapped TERM
-        await stop_ladder(child.pid, token, 2.0)
-        child.wait(5)
-        for _ in range(100):
-            if not runner_adapters.group_exists(child.pid):
-                break
-            await asyncio.sleep(0.05)
-
-    try:
-        asyncio.run(scenario())
-    finally:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(child.pid, signal.SIGKILL)
-    assert child.returncode == -signal.SIGTERM
-    assert not runner_adapters.group_exists(child.pid)  # the member died of the closing SIGKILL
 
 
 def test_a_dead_unreaped_leader_is_no_live_member() -> None:
@@ -1266,18 +1135,18 @@ def test_a_record_written_before_the_observation_ends_the_attempt_natural(
     restart reads the spool once, at the attempt's observation in the loop, after the fold,
     so the record written meanwhile ends the attempt `natural` and it completes; nothing is
     rerun (spec-restart §4)."""
-    from dsl41 import runner_startup
+    from dsl41 import runner_stops
 
     run_root, dispatch = _open(tmp_path)
     spool = Path(dispatch["spool"])
     _write(spool, "spawn.json", dispatch, wrapper_pid=1, wrapper_start_time="t", boot_id="b")
-    real = runner_startup._first_reading
+    real = runner_stops.EngineStops.startup_scan
 
-    def records_after_the_fold(engine: Any, tail: Any, stopping: Any) -> Any:
+    async def records_after_the_fold(stops: Any) -> dict[int, str]:
         _write(spool, "status.json", dispatch, outcome="exited", exit_code=0)
-        return real(engine, tail, stopping)
+        return await real(stops)
 
-    monkeypatch.setattr(runner_startup, "_first_reading", records_after_the_fold)
+    monkeypatch.setattr(runner_stops.EngineStops, "startup_scan", records_after_the_fold)
     _resume(run_root)
     [ended] = [b for _, k, b in rows(run_root) if k == "outcome"]
     assert ended["outcome"] == "natural"

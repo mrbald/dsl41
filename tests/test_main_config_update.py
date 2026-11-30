@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+import dsl41.runner_stops
+
 from dsl41 import main_config as main, runner_update
 from dsl41.canon import canonical_bytes
 from dsl41.oracle_state import Event
@@ -1397,7 +1399,7 @@ def test_dl562_a_stored_intent_with_box_roots_is_refused_at_start(
     stop. A root whose configuration is at IR-F 0.3, as an older build wrote it, is refused with
     DL-561's diagnosis and remedy first, though its journal and snapshot name roots."""
     import sqlite3
-    from dsl41 import runner_procid, runner_startup
+    from dsl41 import runner_startup
     from dsl41.runner_config import EngineSettings
 
     path = config_file(short_root)
@@ -1496,7 +1498,7 @@ def test_dl562_a_stored_intent_with_box_roots_is_refused_at_start(
             )
             with monkeypatch.context() as guarded:
                 guarded.setattr(runner_startup, "_adopt_open_attempts", forbidden)
-                guarded.setattr(runner_procid, "signal_ours", forbidden)
+                guarded.setattr(dsl41.runner_stops, "_signal_each", forbidden)
                 guarded.setattr(runner_startup.Journal, "append", forbidden)
                 with pytest.raises(EngineError, match=refusal) as refused:
                     await restart()

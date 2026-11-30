@@ -246,8 +246,8 @@ The supervisor process, `supervisor.sock` and its verbs resolve to [DL-424](deci
 The execution posture in which engine death ends running command attempts.
 The wrapper's lifeline detects parent loss, ends the command's process group
 and records the observed outcome.
-Before catch-up, restart TERMs what its root cookie scan finds of interrupted
-attempts; the loop runs grace and KILL cleanup (DL-433, DL-436).
+Before it serves, restart's start-up function ends every process carrying the
+run root's cookie with TERM, the grace and KILL (DL-433, DL-580).
 Restart applies the interruption rule instead of adopting live commands.
 See [wrapper behavior](wrapper-protocol.md#4-wrapper-behavior-frozen-semantics)
 and [DL-433](decision-log.md).

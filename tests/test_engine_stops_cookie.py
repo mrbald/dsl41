@@ -1,17 +1,16 @@
-"""The engine's stops by the process group and the process cookie (`DSL41_COOKIE`): every process
-of a command attempt carries `<root_id>.<run id>`, so where the cookie can be read (Linux)
-the engine knows its own processes whatever their group.
+"""The engine's reads of the marker every process of a command attempt carries
+(`DSL41_COOKIE=<root_id>.<run id>`), on Linux only, each with two scans 50 ms apart and a plain
+`os.kill` (DL-576, DL-580).
 
-A live engine signals no command: its wrapper does (DL-576). What a restart reads of an attempt
-the engine that died left (`EngineStops.left`) is the recorded group's live members and the
-processes carrying its cookie, both taken as reliable; a scan that fails is `unknown`. The
-restart's ladder signals each process by itself. A wrapper lost while the engine runs has its
-command found by the cookie and KILLed (`EngineStops.end_lost`).
+A live engine signals no command: its wrapper does (DL-576). A wrapper lost while the engine runs
+has its command found by the marker and KILLed (`EngineStops.end_lost`). At an engine start on a
+run root with a store, before it serves, what carries the run root's marker gets TERM, the grace
+and KILL (`EngineStops.startup_scan`, DL-580).
 
-The units drive those functions and the restart through stand-ins for the scan, on any host.
-The scenarios run against real wrappers on the real clock, on Linux only.
-Readiness comes from the child (a marker it writes once it is ready), never from a fixed sleep.
-Assertions read the recorded order, never elapsed time.
+The units drive those functions through stand-ins for the scan, the signal and the sleep, on any
+host. The scenarios run against real wrappers on the real clock, on Linux only. Readiness comes
+from the child (a marker it writes once it is ready), never from a fixed sleep. Assertions read
+the recorded order and the sleeps asked for, never elapsed time.
 """
 
 from __future__ import annotations
@@ -19,17 +18,15 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
-import json
 import os
 import signal
+import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
 
 import pytest
-from store_surgery import rows, update
 from test_engine_stops import (
     _finish,
     _jil,
@@ -44,16 +41,12 @@ from test_engine_stops import (
 
 from dsl41 import runner_procid, runner_stops
 from dsl41.ir import lower_source
-from dsl41.oracle_state import Event
 from dsl41.runner import Engine
 from dsl41.runner_adapters import FakeAdapter
 from dsl41.runner_clock import VirtualClock
 from dsl41.runner_config import EngineSettings
-from dsl41.runner_startup import resume_run, start_run
-from dsl41.runner_attempts import NO_GROUP
-from dsl41.runner_stops import NOTHING_LEFT, AttemptFacts, Left
-
-_ACTUAL_SIGNAL_OURS = runner_procid.signal_ours
+from dsl41.runner_startup import start_run
+from dsl41.runner_stops import AttemptFacts
 
 linux_only = pytest.mark.skipif(
     not sys.platform.startswith("linux"), reason="the process cookie is read on Linux only"
@@ -79,16 +72,16 @@ _JIL = "insert_job: j\njob_type: c\ncommand: sleep 30\n"
 
 
 def _found(*pids: int, run_id: str = RUN_ID, error: int | None = None) -> runner_procid.Ours:
-    return runner_procid.Ours({pid: (run_id, f"ticks:{pid}") for pid in pids}, 0, error)
+    return runner_procid.Ours({pid: run_id for pid in pids}, 0, error)
 
 
-def _engine(tmp_path: Path, kill_s: float = 0.1) -> Engine:
+def _engine(tmp_path: Path, term_s: float = 0.05) -> Engine:
     return start_run(
         lower_source(_JIL),
         tmp_path / "run",
         clock=VirtualClock(start=T0),
         adapters={"CMD": FakeAdapter(default=None)},
-        settings=EngineSettings(grace_term_s=0.05, grace_kill_s=kill_s),
+        settings=EngineSettings(grace_term_s=term_s, grace_kill_s=0.1),
     )
 
 
@@ -97,41 +90,7 @@ def _close(engine: Engine) -> None:
     engine.journal.close()
 
 
-class _World:
-    """Stand-ins for what `left` reads (the scans in order, the leader's token check, the
-    recorded group's members) and for the signals sent by pid, with the loop time of each."""
-
-    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        self.scans: list[runner_procid.Ours] = [_found()]
-        self.leader = False
-        self.group: dict[int, str] | None = {}
-        self.sent: list[tuple[int, int]] = []
-        self.killed_at: float | None = None
-        monkeypatch.setattr(runner_procid, "ours", self._ours)
-        monkeypatch.setattr(runner_procid, "verify_alive", lambda pid, _t: self._alive(pid))
-        monkeypatch.setattr(runner_procid, "linux_group_pids", lambda _pgid: self.group)
-        monkeypatch.setattr(runner_procid, "signal_ours", self._signal)
-
-    def _ours(self, _prefix: str) -> runner_procid.Ours:
-        return self.scans.pop(0) if len(self.scans) > 1 else self.scans[0]
-
-    def _alive(self, pid: int) -> bool:
-        return self.leader if pid == PGID else False
-
-    def _signal(self, pid: int, _start: str, sig: int, **_kwargs: Any) -> bool:
-        self.sent.append((pid, sig))
-        if sig == signal.SIGKILL:
-            self.killed_at = asyncio.get_running_loop().time()
-        return True
-
-    @property
-    def killed(self) -> list[int]:
-        return [pid for pid, sig in self.sent if sig == signal.SIGKILL]
-
-
-def _adopt(
-    engine: Engine, attempt: str = RUN_ID, cookie: str | None = COOKIE, proven: bool = False
-) -> None:
+def _adopt(engine: Engine, attempt: str = RUN_ID, cookie: str | None = COOKIE) -> None:
     env = {} if cookie is None else {"DSL41_COOKIE": cookie}
     engine.adopt_attempt(
         AttemptFacts(
@@ -144,406 +103,286 @@ def _adopt(
         )
     )
     engine.stops.scan_available = True
-    engine.stops.note_boot({**SPAWN, "run_id": attempt})
-    if proven:
-        _prove(engine, attempt)
-
-
-def _prove(engine: Engine, attempt: str = RUN_ID) -> None:
-    """One reading while the recorded leader passes its start token: it proves the group, as
-    the live engine's first reading at `spawn.json` does."""
-    with pytest.MonkeyPatch.context() as leader:
-        leader.setattr(runner_procid, "verify_alive", lambda *_: True)
-        leader.setattr(runner_procid, "linux_group_pids", lambda pgid: {pgid: "t"})
-        assert engine.stops.left(PGID, "t", attempt).alive
-
-
-def test_no_scan_is_made_where_none_can_decide(tmp_path: Path) -> None:
-    """spec-restart §3: where the cookie cannot be read (off Linux, `scan_available` false)
-    the restart's reading makes no scan and answers None, on every host."""
-
-    async def scenario() -> None:
-        engine = _engine(tmp_path)
-        try:
-            engine.stops.scan_available = False
-            assert engine.stops.scan() is None
-        finally:
-            await engine.shutdown()
-            _close(engine)
-
-    asyncio.run(scenario())
-
-
-def test_what_is_left_is_the_group_and_the_cookie(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """What is left is the union of the recorded group's live members and the processes
-    carrying the cookie, the wrapper left out. A reading proves a group the attempt's (its
-    leader passes its token, a member carries the cookie) and the proof holds while the group
-    has members; a group with members and no proof is never counted. A group recorded under
-    another boot left nothing, and with no group recorded only a readable cookie can name a
-    process."""
-    world = _World(monkeypatch)
-
-    async def scenario() -> None:
-        engine = _engine(tmp_path)
-        stops = engine.stops
-        _adopt(engine)
-        world.scans = [_found(41, 42)]
-        assert stops.left(PGID, "t") == Left("ours", {42: "ticks:42"}, "processes")
-        world.leader, world.group = True, {PGID: "t", 50: "ticks:50"}
-        assert set(stops.left(PGID, "t").pids) == {PGID, 50, 42}
-        world.leader, world.scans, world.group = False, [_found()], {50: "ticks:50"}
-        assert set(stops.left(PGID, "t").pids) == {50}  # proven while it has members
-        world.group = {}
-        assert stops.left(PGID, "t") is NOTHING_LEFT  # empty: the proof ends
-        world.group = {50: "ticks:50"}
-        assert stops.left(PGID, "t") is NOTHING_LEFT  # a stranger holds the group id
-        world.scans = [_found(50)]
-        assert set(stops.left(PGID, "t").pids) == {50}  # a member carries the cookie
-        world.group = {}
-        stops.left(PGID, "t")
-        _prove(engine)
-        world.scans, world.group = [_found()], {50: "ticks:50"}
-        assert set(stops.left(PGID, "t").pids) == {50}  # a reading proved the group
-        stops.note_cookie(OTHER_ID, {"DSL41_COOKIE": runner_procid.cookie("inst", OTHER_ID)})
-        world.scans = [_found(41, run_id=OTHER_ID)]  # no spawn noted: no wrapper to leave out
-        assert set(stops.left(PGID, "t", OTHER_ID).pids) == {41, 50}
-        stops.note_boot({**SPAWN, "boot_id": "another boot"})
-        assert stops.left(PGID, "t") is NOTHING_LEFT
-        # with no group recorded only the cookie names a process: none read, nothing left
-        assert stops.left(NO_GROUP, RUN_ID, "an attempt with no cookie") is NOTHING_LEFT
-        stops.scan_available = False
-        assert stops.left(NO_GROUP, RUN_ID, RUN_ID) is NOTHING_LEFT
-        await engine.shutdown()
-        _close(engine)
-
-    asyncio.run(scenario())
-
-
-def test_a_failed_scan_is_unknown_and_still_names_the_group(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Astra B3: a scan cut short or a group listing that fails is `unknown`: alive, its note
-    saying why, and the group's members are still named for the restart's ladder."""
-    world = _World(monkeypatch)
-
-    async def scenario() -> None:
-        engine = _engine(tmp_path)
-        _adopt(engine, proven=True)
-        world.group = {50: "ticks:50"}
-        world.scans = [_found(error=errno.EMFILE)]
-        look = engine.stops.left(PGID, "t")
-        assert look == Left("unknown", {50: "ticks:50"}, "scan failed: EMFILE")
-        assert look.alive
-        world.scans, world.group = [_found()], None
-        assert engine.stops.left(PGID, "t").reason == "scan failed: EIO"
-        await engine.shutdown()
-        _close(engine)
-
-    asyncio.run(scenario())
-
-
-def test_a_forgotten_attempt_leaves_nothing_in_the_stops(tmp_path: Path) -> None:
-    """R3: everything the stops keep of an attempt goes where the engine forgets it."""
-
-    async def scenario() -> None:
-        engine = _engine(tmp_path)
-        stops = engine.stops
-        _adopt(engine, proven=True)
-        stops.termed.add(RUN_ID)
-        stops.forget(RUN_ID)
-        kept = (stops._cookies, stops._spawns, stops._runs, stops._boots, stops._proven)
-        assert all(not part for part in kept) and not stops.termed
-        await engine.shutdown()
-        _close(engine)
-
-    asyncio.run(scenario())
-
-
-# ------------------------------------------------------------------- the pidfd gate
-
-
-@pytest.mark.parametrize("pidfd", [True, False], ids=["pidfd", "no-pidfd"])
-def test_the_engine_scans_with_either_primitive_and_names_it_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pidfd: bool
-) -> None:
-    """Linux scans with either primitive, probed once per engine start (DL-436).
-    Repeated readings do not repeat the log line or the probe."""
-    said: list[str] = []
-    probes: list[bool] = []
-    scans: list[str] = []
-
-    def probe() -> bool:
-        probes.append(pidfd)
-        return pidfd
-
-    def scan(prefix: str) -> runner_procid.Ours:
-        scans.append(prefix)
-        return _found()
-
-    monkeypatch.setattr(runner_stops, "sys", SimpleNamespace(platform="linux"))
-    monkeypatch.setattr(runner_procid, "pidfd_supported", probe)
-    monkeypatch.setattr(runner_procid, "ours", scan)
-    monkeypatch.setattr(runner_stops, "best_effort_report", said.append)
-
-    async def scenario() -> bool:
-        engine = _engine(tmp_path)
-        available = engine.stops.scan_available
-        assert engine.stops.pidfd is pidfd
-        for _ in range(2):
-            assert engine.stops.scan() == _found()
-        await engine.shutdown()
-        _close(engine)
-        return available
-
-    assert asyncio.run(scenario())
-    assert probes == [pidfd]
-    assert len(scans) == 2
-    primitive = "pidfd" if pidfd else "os.kill (start-token check)"
-    assert said == [f"dsl41: cookie scan signalling: {primitive}"]
-
-
-@pytest.mark.parametrize("pidfd", [True, False], ids=["pidfd", "no-pidfd"])
-def test_cached_primitive_reaches_the_restart_s_reading_and_its_ladder(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pidfd: bool
-) -> None:
-    """Every signal of a restart uses the engine's cached primitive (DL-436): the first
-    reading's TERM, then the catch-up's ladder, whose KILL follows the grace."""
-    world = _World(monkeypatch)
-    monkeypatch.setattr(runner_stops, "sys", SimpleNamespace(platform="linux"))
-    probes: list[bool] = []
-    sent: list[tuple[int, int, bool]] = []
-
-    def probe() -> bool:
-        probes.append(pidfd)
-        return pidfd
-
-    def signal_ours(pid: int, _token: str, sig: int, *, pidfd: bool) -> bool:
-        sent.append((pid, sig, pidfd))
-        return True
-
-    monkeypatch.setattr(runner_procid, "pidfd_supported", probe)
-    monkeypatch.setattr(runner_procid, "signal_ours", signal_ours)
-    run_root, dispatch = _open_with_cookie(tmp_path)
-    run_id = dispatch["attempt"]
-    world.scans = [_found(42, run_id=run_id)]
-
-    async def scenario() -> None:
-        engine = await resume_run(
-            lower_source(_JIL),
-            run_root,
-            clock=VirtualClock(start=T0),
-            adapters={"CMD": FakeAdapter(default=None)},
-            settings=EngineSettings(grace_term_s=0.05, grace_kill_s=0.1),
-        )
-        try:
-            assert engine.stops.pidfd is pidfd
-            # the first reading's TERM, then the ladder's KILL, before the loop's first step
-            assert sent == [(42, signal.SIGTERM, pidfd), (42, signal.SIGKILL, pidfd)]
-            await engine.run_until_quiescent(T0)
-            assert sent == [(42, signal.SIGTERM, pidfd), (42, signal.SIGKILL, pidfd)]
-            assert probes == [pidfd, pidfd]
-        finally:
-            await engine.shutdown()
-            _close(engine)
-
-    asyncio.run(scenario())
-
-
-def test_a_restart_cannot_fail_for_want_of_pidfd(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Without pidfd a restart's ladder TERMs and KILLs by pid after the token check
-    (DL-436)."""
-    me, token = PGID + 1, "ticks:91"
-    sent: list[tuple[int, int]] = []
-    monkeypatch.delattr(os, "pidfd_open", raising=False)
-    monkeypatch.setattr(runner_stops, "sys", SimpleNamespace(platform="linux"))
-    monkeypatch.setattr(runner_procid, "proc_start_token", lambda _pid: token)
-    monkeypatch.setattr(runner_procid.os, "kill", lambda pid, sig: sent.append((pid, sig)))
-    monkeypatch.setattr(runner_procid, "linux_group_pids", lambda _pgid: {})
-    found = runner_procid.Ours({me: (RUN_ID, token)})
-    monkeypatch.setattr(runner_procid, "ours", lambda _prefix: found)
-
-    async def scenario() -> None:
-        engine = _engine(tmp_path)
-        _adopt(engine)
-        engine.stops.pidfd = False
-        await engine.stops.restart_ladder(RUN_ID, (PGID, "ticks:1"))
-        await engine.shutdown()
-        _close(engine)
-
-    asyncio.run(scenario())
-    assert [(pid, sig) for pid, sig in sent if sig] == [(me, signal.SIGTERM), (me, signal.SIGKILL)]
-
-
-# ------------------------------------------------------------------- the restart
-
-
-def test_the_restart_never_reads_the_previous_engine_s_wrapper(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Ruling R3 (spec-restart §4, DL-433): the restart neither awaits nor watches a previous
-    engine's wrapper. Its wrapper alive in this boot, an attempt with no record ends
-    `engine_death` at its observation, and the wrapper's pid is never read."""
-    read: list[int] = []
-
-    def verify(pid: int, _token: str) -> bool:
-        read.append(pid)
-        return pid == 41  # the recorded wrapper lives; its command does not
-
-    monkeypatch.setattr(runner_procid, "verify_alive", verify)
-    monkeypatch.setattr(runner_stops.EngineStops, "scan", lambda _self: None)
-    run_root, dispatch = _open_with_cookie(tmp_path)
-    spool = Path(dispatch["spool"])
-    spawn = {**SPAWN, "run_id": dispatch["attempt"], "boot_id": runner_procid.current_boot_id()}
-    (spool / "spawn.json").write_text(json.dumps(spawn))
-
-    async def scenario() -> None:
-        engine = await resume_run(
-            lower_source(_JIL),
-            run_root,
-            clock=VirtualClock(start=T0),
-            adapters={"CMD": FakeAdapter(default=None)},
-            settings=EngineSettings(grace_term_s=0.05, grace_kill_s=0.1),
-        )
-        engine.stops.scan_available = False
-        await engine.run_until_quiescent(T0)
-        await engine.shutdown()
-        _close(engine)
-
-    asyncio.run(scenario())
-    [outcome] = [b for _, k, b in rows(run_root) if k == "outcome"]
-    assert (outcome["outcome"], outcome["cause"]) == ("unobservable", "engine_death")
-    assert 41 not in read
-
-
-def _open_with_cookie(tmp_path: Path) -> tuple[Path, dict[str, Any]]:
-    """A store with one open command attempt whose dispatch holds a cookie."""
-    run_root = tmp_path / "run"
-
-    async def scenario() -> None:
-        engine = _engine(tmp_path)
-        engine.inject(Event(at=T0, kind="STARTJOB", payload={"job": "j"}))
-        await engine.run_until_quiescent(T0)
-        await engine.shutdown()
-        _close(engine)
-
-    asyncio.run(scenario())
-    [(seq, dispatch)] = [(q, b) for q, k, b in rows(run_root) if k == "dispatch"]
-    dispatch = {**dispatch, "env": {**dispatch["env"], "DSL41_COOKIE": COOKIE}}
-    update(run_root, seq, dispatch)
-    Path(dispatch["spool"]).mkdir(parents=True)
-    return run_root, dispatch
 
 
 class _Procs:
-    """A stand-in box of processes: each has a group, may carry the attempt's cookie, may
-    ignore TERM. The scan, the group reader, the leader's token and the signals read and act
-    on it, so a TERM or a KILL changes what the next reading finds."""
+    """A stand-in box of processes that carry the run root's marker, each of which may ignore
+    TERM. The scan reads it and the start-up function's signals act on it, so a TERM or a KILL
+    changes what the next scan finds; no real process is read or signalled."""
 
-    def __init__(self, monkeypatch: pytest.MonkeyPatch, **procs: tuple[int, bool, bool]) -> None:
-        #: pid -> (pgrp, carries the cookie, ignores TERM)
-        self.procs = {int(pid[1:]): spec for pid, spec in procs.items()}
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, **procs: bool) -> None:
+        #: pid -> ignores TERM
+        self.procs = {int(pid[1:]): ignores for pid, ignores in procs.items()}
         self.sent: list[tuple[int, int]] = []
-        self.group_failed = False
         monkeypatch.setattr(runner_procid, "ours", self._ours)
-        monkeypatch.setattr(runner_procid, "linux_group_pids", self._group)
-        #: the start token each pid shows; a pid not named shows `ticks:<pid>`
-        self.tokens: dict[int, str] = {}
-        #: called with each signal before it takes effect
-        self.on_signal: Any = None
-        monkeypatch.setattr(runner_procid, "verify_alive", self._verify)
-        monkeypatch.setattr(runner_procid, "signal_ours", self._signal)
-
-    def _verify(self, pid: int, token: str) -> bool:
-        return pid in self.procs and self.tokens.get(pid, f"ticks:{pid}") == token
+        monkeypatch.setattr(runner_stops, "_signal_each", self._signal)
 
     def _ours(self, _prefix: str) -> runner_procid.Ours:
-        cookied = {pid for pid, (_g, cookie, _i) in self.procs.items() if cookie}
-        return runner_procid.Ours({pid: (RUN_ID, f"ticks:{pid}") for pid in cookied})
+        return runner_procid.Ours(dict.fromkeys(self.procs, RUN_ID))
 
-    def _group(self, pgid: int) -> dict[int, str] | None:
-        if self.group_failed:
-            return None
-        return {pid: f"ticks:{pid}" for pid, (g, _c, _i) in self.procs.items() if g == pgid}
+    def _signal(self, pids: object, sig: int) -> tuple[set[int], dict[int, str]]:
+        sent = set()
+        for pid in sorted(pids):  # type: ignore[call-overload]
+            self.sent.append((pid, sig))
+            if pid in self.procs:
+                sent.add(pid)
+                if sig == signal.SIGKILL or not self.procs[pid]:
+                    del self.procs[pid]
+        return sent, {}
 
-    def _signal(self, pid: int, _start: str, sig: int, **_kwargs: Any) -> bool:
+
+# ------------------------------------------------------------------- the start-up function
+
+
+class _Startup:
+    """Scripted scans, signals, sleeps and clock for one `startup_scan`: each scan takes the
+    next of `scans` (the last one repeats), each signal is recorded and may be refused, and each
+    sleep asked for is recorded and moves the injected clock by as much, so the grace runs on
+    the same clock the sleeps move."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *scans: runner_procid.Ours) -> None:
+        self.scans = list(scans)
+        self.prefixes: list[str] = []
+        self.sent: list[tuple[int, int]] = []
+        self.slept: list[float] = []
+        self.now = 1000.0
+        #: the clock at each scan
+        self.scanned_at: list[float] = []
+        self.refuse: dict[tuple[int, int], int] = {}
+        #: how long each scan takes on the injected clock, in order (none after the list)
+        self.costs: list[float] = []
+        #: what the function answered: each pid a scan found, with its run id
+        self.found: dict[int, str] = {}
+        monkeypatch.setattr(runner_procid, "ours", self._ours)
+        monkeypatch.setattr(runner_stops.os, "kill", self._kill)
+
+    def _ours(self, prefix: str) -> runner_procid.Ours:
+        self.prefixes.append(prefix)
+        self.scanned_at.append(self.now)
+        self.now += self.costs.pop(0) if self.costs else 0.0
+        return self.scans.pop(0) if len(self.scans) > 1 else self.scans[0]
+
+    def _kill(self, pid: int, sig: int) -> None:
+        if (pid, sig) in self.refuse:
+            raise OSError(self.refuse[pid, sig], os.strerror(self.refuse[pid, sig]))
         self.sent.append((pid, sig))
-        if self.on_signal is not None:
-            self.on_signal(pid, sig)
-        if pid in self.procs and (sig == signal.SIGKILL or not self.procs[pid][2]):
-            del self.procs[pid]
-        return True
+
+    async def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        self.now += seconds
+
+    def clock(self) -> float:
+        return self.now
+
+    def run(self, tmp_path: Path, *, available: bool = True, term_s: float = 30.0) -> Engine:
+        async def scenario() -> Engine:
+            engine = _engine(tmp_path, term_s)
+            try:
+                engine.stops.scan_available = available
+                self.found = await engine.stops.startup_scan(sleep=self.sleep, clock=self.clock)
+            finally:
+                await engine.shutdown()
+                _close(engine)
+            return engine
+
+        return asyncio.run(scenario())
 
 
-def test_a_proven_group_stays_ours_after_its_last_cookie_process_exits_on_term(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Astra B5, at a restart: the group is proven the attempt's by its cookie member 50; 50
-    exits on the TERM while 51, a member without the cookie, ignores it. The proof holds while
-    the group has members, so the KILL's reading still names 51 and KILLs it."""
-    box = _Procs(monkeypatch, p50=(PGID, True, False), p51=(PGID, False, True))
-
-    async def scenario() -> None:
-        engine = _engine(tmp_path)
-        _adopt(engine)
-        await engine.stops.restart_ladder(RUN_ID, (PGID, "t"))
-        await engine.shutdown()
-        _close(engine)
-
-    asyncio.run(scenario())
-    assert box.sent == [(50, signal.SIGTERM), (51, signal.SIGTERM), (51, signal.SIGKILL)]
-    assert box.procs == {}
+def _lines(capfd: pytest.CaptureFixture[str]) -> list[str]:
+    return [line for line in capfd.readouterr().err.splitlines() if line.startswith("dsl41: ")]
 
 
-def test_a_group_proof_ends_at_the_first_empty_reading(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Astra B4: a detached cookie process 60 keeps the attempt's reading nonempty after its
-    group reads empty. The pgid is then reused by strangers (a new leader token, a member, no
-    cookie): `left` names 60 only, and the restart's ladder signals no stranger."""
-    box = _Procs(monkeypatch, p60=(60, True, True))
-
-    async def scenario() -> list[Left]:
-        engine = _engine(tmp_path)
-        _adopt(engine)
-        _prove(engine)
-        looks = [engine.stops.left(PGID, "t", RUN_ID)]  # the group reads empty
-        box.procs |= {PGID: (PGID, False, True), 99: (PGID, False, True)}  # strangers
-        looks.append(engine.stops.left(PGID, "t", RUN_ID))
-        await engine.stops.restart_ladder(RUN_ID, (PGID, "t"))
-        await engine.shutdown()
-        _close(engine)
-        return looks
-
-    looks = asyncio.run(scenario())
-    assert [set(look.pids) for look in looks] == [{60}, {60}]
-    assert {pid for pid, _sig in box.sent} == {60}
+LINE = "dsl41: start-up scan of this run root's marker: "
+GAP = runner_stops.LOOK_GAP_S
 
 
-def test_a_ladder_that_cannot_confirm_its_kill_is_one_line_in_the_log(
+def test_nothing_found_means_no_wait_and_no_line(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
-    """A restart's ladder whose reading fails still signals what it names, and its failure is
-    reported in one line; it never stops the engine (DL-576)."""
-    box = _Procs(monkeypatch, p50=(PGID, True, False))
-    box.group_failed = True
+    """DL-580: the two scans of the run root's marker, `LOOK_GAP_S` apart, find nothing: no
+    signal, no grace and no line. The one sleep asked for is the gap between the scans."""
+    world = _Startup(monkeypatch, _found())
+    capfd.readouterr()
+    engine = world.run(tmp_path)
+    assert world.prefixes == [f"{engine.root_id}.", f"{engine.root_id}."]
+    assert world.slept == [GAP] and world.sent == []
+    assert _lines(capfd) == []
 
-    async def scenario() -> None:
-        engine = _engine(tmp_path)
-        _adopt(engine)
-        await engine.stops.restart_ladder(RUN_ID, (PGID, "t"))
-        assert engine.failure.cause is None
-        await engine.shutdown()
-        _close(engine)
 
-    asyncio.run(scenario())
-    assert box.sent[0] == (50, signal.SIGTERM)
-    assert "j.1.1: what the engine that died left was not ended: KILL not confirmed" in (
-        capfd.readouterr().err
+def test_off_linux_the_start_up_function_does_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DL-580: where the marker cannot be read the function makes no scan, no sleep and no
+    signal."""
+    world = _Startup(monkeypatch, _found(7))
+    world.run(tmp_path, available=False)
+    assert (world.prefixes, world.slept, world.sent, world.found) == ([], [], [], {})
+
+
+def test_a_process_only_the_second_scan_finds_is_ended_too(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """DL-580, BUG-32: a process inside an `exec` at the first scan is found by the second;
+    the union is TERMed. Two polls in a row that find nothing end the wait, the first right
+    after the TERM and the second `LOOK_GAP_S` later, so no KILL goes, and the one line names
+    the pids sent the TERM and their run ids."""
+    world = _Startup(monkeypatch, _found(11), _found(12, run_id=OTHER_ID), _found())
+    capfd.readouterr()
+    world.run(tmp_path)
+    assert world.sent == [(11, signal.SIGTERM), (12, signal.SIGTERM)]
+    assert world.slept == [GAP, GAP]
+    assert world.found == {11: RUN_ID, 12: OTHER_ID}
+    assert _lines(capfd) == [f"{LINE}TERM sent to pids 11 12 (run ids {OTHER_ID}, {RUN_ID})"]
+
+
+def test_one_empty_poll_is_not_taken_for_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DL-580, BUG-32 in the grace: 31 reads empty in one poll and is there in the next, as a
+    process inside an `exec` reads. One empty poll does not end the wait; 31 gets KILL at the
+    grace's end."""
+    world = _Startup(monkeypatch, _found(31), _found(31), _found(31), _found(), _found(31))
+    world.run(tmp_path, term_s=0.125)
+    assert world.sent == [(31, signal.SIGTERM), (31, signal.SIGKILL)]
+
+
+def test_what_outlives_the_grace_gets_kill_from_the_last_two_polls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """DL-580: 21 ignores TERM. The grace polls every `LOOK_GAP_S`, the last sleep asking only
+    for what is left of it, so its last poll is at the deadline. 21 reads empty in that poll and
+    22 appears only there; KILL goes to the union of the last two polls, 21 and 22, at the
+    deadline, which the last poll alone would not give."""
+    world = _Startup(
+        monkeypatch, _found(21), _found(21), _found(21), _found(21), _found(21), _found(22)
     )
+    capfd.readouterr()
+    world.run(tmp_path, term_s=0.125)
+    assert world.slept[0] == GAP and world.slept[1:3] == [GAP, GAP]
+    assert world.slept[3] == pytest.approx(0.025) and len(world.slept) == 4
+    assert world.scanned_at[-1] == pytest.approx(world.scanned_at[2] + 0.125)
+    assert world.sent == [(21, signal.SIGTERM), (21, signal.SIGKILL), (22, signal.SIGKILL)]
+    assert _lines(capfd) == [
+        f"{LINE}TERM sent to pids 21; KILL sent to pids 21 22 (run ids {RUN_ID})"
+    ]
+
+
+@pytest.mark.parametrize("first", ["found", "failed"])
+def test_a_grace_its_first_poll_uses_up_still_kills_the_union_of_two_polls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: str
+) -> None:
+    """DL-580: the first poll after the TERM takes longer than the whole grace. A second poll
+    follows at once, with no sleep asked for, and KILL goes to the union of the two: disjoint
+    pids both get it, and after a failed first poll the good one's pids get it."""
+    poll = _found(51) if first == "found" else _found(error=errno.EIO)
+    world = _Startup(monkeypatch, _found(51), _found(51), poll, _found(52))
+    world.costs = [0.0, 0.0, 0.02]
+    world.run(tmp_path, term_s=0.01)
+    assert world.slept == [GAP]  # the start's gap; the grace asked for no sleep
+    assert len(world.prefixes) == 4
+    kills = (
+        [(52, signal.SIGKILL)]
+        if first == "failed"
+        else [(51, signal.SIGKILL), (52, signal.SIGKILL)]
+    )
+    assert world.sent == [(51, signal.SIGTERM), *kills]
+
+
+def test_a_failed_scan_or_signal_is_one_line_and_nothing_is_held(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """DL-580: a scan cut short is one line, each distinct error once; what it found still
+    counts, and a failed poll during the grace never counts as finding nothing. A signal
+    refused is one line; a pid gone before its signal is no failure. Nothing is retried or
+    held."""
+    world = _Startup(
+        monkeypatch,
+        _found(31, error=errno.EMFILE),
+        _found(32, 33),
+        _found(error=errno.EMFILE),
+        _found(),
+        _found(error=errno.EMFILE),
+        _found(),
+        _found(),
+    )
+    world.refuse = {(32, signal.SIGTERM): errno.EPERM, (33, signal.SIGTERM): errno.ESRCH}
+    capfd.readouterr()
+    world.run(tmp_path)
+    assert world.sent == [(31, signal.SIGTERM)]
+    assert world.slept == [GAP] * 5
+    assert _lines(capfd) == [
+        f"{LINE}TERM sent to pids 31 (run ids {RUN_ID})",
+        "dsl41: pid 32: TERM not sent: EPERM",
+        "dsl41: a scan of /proc for this run root's processes failed: EMFILE, so what carries"
+        " its marker may be left",
+    ]
+
+
+def test_a_failed_scan_that_finds_nothing_waits_for_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """DL-580: both scans fail and find nothing: one line, no signal and no grace."""
+    world = _Startup(monkeypatch, _found(error=errno.EIO))
+    capfd.readouterr()
+    world.run(tmp_path)
+    assert (world.sent, world.slept) == ([], [GAP])
+    assert _lines(capfd) == [
+        "dsl41: a scan of /proc for this run root's processes failed: EIO, so what carries"
+        " its marker may be left"
+    ]
+
+
+def test_a_kill_refused_is_its_own_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """DL-580: a KILL refused at the end of the grace is one line beside the one that names
+    what the signals were sent to."""
+    world = _Startup(monkeypatch, _found(41))
+    world.refuse = {(41, signal.SIGKILL): errno.EPERM}
+    capfd.readouterr()
+    world.run(tmp_path, term_s=0.125)
+    assert world.sent == [(41, signal.SIGTERM)]
+    assert _lines(capfd) == [
+        f"{LINE}TERM sent to pids 41 (run ids {RUN_ID})",
+        "dsl41: pid 41: KILL not sent: EPERM",
+    ]
+
+
+def test_a_signal_goes_by_a_plain_kill_and_a_gone_pid_is_no_failure() -> None:
+    """DL-580, on any host: `_signal_each` sends the signal with `os.kill`; a pid gone is
+    neither sent nor failed."""
+    child = subprocess.Popen(["sleep", "30"])
+    try:
+        sent, failed = runner_stops._signal_each([child.pid], signal.SIGTERM)
+        assert (sent, failed) == ({child.pid}, {})
+        assert child.wait(5) == -signal.SIGTERM
+        assert runner_stops._signal_each([child.pid], signal.SIGKILL) == (set(), {})
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+
+
+def test_a_slow_scan_of_proc_is_logged_once_per_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, slow_reads, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """DL-572: the engine's reads of `/proc` are timed where it calls them, one line for each
+    scan and none for each pid."""
+    world = _Startup(monkeypatch, _found())
+    capsys.readouterr()
+    world.run(tmp_path)
+    lines = [line for line in capsys.readouterr().err.splitlines() if "slow:" in line]
+    assert (
+        lines
+        == [
+            "dsl41: WARNING: slow: scanning /proc for the processes of this run root took 10.0 s"
+            " (over 3 s)"
+        ]
+        * 2
+    )
+
+
+# ------------------------------------------------------------------- a lost wrapper
 
 
 async def _written(path: Path) -> int:
@@ -573,9 +412,6 @@ _STUBBORN = "/bin/sh -c \"trap '' TERM; echo \\$\\$ > {file}; exec sleep 30\" &\
 _THEN_EXIT = "while [ ! -s {file} ]; do sleep 0.01; done\nexit 0\n"
 #: the first run leaves the child; a later run of the job only exits 0
 _FIRST_ONLY = "if [ -e {flag} ]; then exit 0; fi\ntouch {flag}\n"
-
-_LONG = EngineSettings(grace_term_s=1.0, grace_kill_s=1.0)
-
 
 _MAIN_THREAD_EXITS = """
 import ctypes, os, sys, threading, time
@@ -612,7 +448,7 @@ def test_a_lost_wrapper_s_command_is_found_by_its_marker_twice_and_killed(
         _close(engine)
 
     asyncio.run(scenario())
-    assert slept == [runner_stops.LOST_LOOK_GAP_S] and looks == []
+    assert slept == [runner_stops.LOOK_GAP_S] and looks == []
     assert sorted(killed) == [(42, signal.SIGKILL), (43, signal.SIGKILL)]
     assert "j.1.1: the wrapper exited with no record; KILLed what carried its marker" in (
         capfd.readouterr().err
@@ -737,66 +573,3 @@ def test_a_wrapper_killed_mid_run_has_its_command_ended_and_the_attempt_reruns(
     assert (lost["outcome"], lost["cause"]) == ("unobservable", "wrapper_lost")
     assert rerun["outcome"] == "natural"
     assert [p["plan"] for p in _plans(run_root)][:1] == ["rerun"]
-
-
-@pytest.mark.parametrize("platform", ["darwin", "linux"])
-@pytest.mark.parametrize("matches", [True, False], ids=["same-token", "reused-pid"])
-def test_a_restart_ladder_without_the_cookie_obeys_the_leader_token(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str, matches: bool
-) -> None:
-    """O, DL-444: with no cookie to read, a restart's ladder runs on the group only while its
-    leader passes its start token, never on a reused pid."""
-    sent: list[tuple[int, int]] = []
-    alive = True
-    monkeypatch.setattr(runner_stops, "sys", SimpleNamespace(platform=platform))
-    monkeypatch.setattr(
-        runner_procid, "verify_alive", lambda pid, token: alive and matches and token == "t"
-    )
-
-    def kill(group: int, sig: int) -> None:
-        nonlocal alive
-        sent.append((group, sig))
-        if sig == signal.SIGKILL:
-            alive = False
-
-    monkeypatch.setattr(runner_procid, "killpg_quiet", kill)
-
-    async def scenario() -> None:
-        engine = _engine(tmp_path)
-        engine.adopt_attempt(AttemptFacts(RUN_ID, "j", 1, 1, tmp_path / "spool"))
-        engine.stops.note_boot(SPAWN)
-        await engine.stops.restart_ladder(RUN_ID, (PGID, "t"))
-        assert sent == ([(PGID, signal.SIGTERM), (PGID, signal.SIGKILL)] if matches else [])
-        await engine.shutdown()
-        _close(engine)
-
-    asyncio.run(scenario())
-
-
-def test_a_slow_scan_of_proc_is_logged_once_per_scan(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, slow_reads, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """DL-572: the engine's reads of `/proc` are timed where it calls them, one line for each
-    scan and none for each pid."""
-    _World(monkeypatch)
-
-    async def scenario() -> None:
-        engine = _engine(tmp_path)
-        _adopt(engine)
-        capsys.readouterr()
-        engine.stops.scan()
-        engine.stops.left(PGID, "t")
-        engine.stops.left(PGID, "t", scan=_found())
-        await engine.shutdown()
-        _close(engine)
-
-    asyncio.run(scenario())
-    lines = [line for line in capsys.readouterr().err.splitlines() if "slow:" in line]
-    assert lines == [
-        "dsl41: WARNING: slow: scanning /proc for the processes of this run root took 10.0 s"
-        " (over 3 s)",
-        f"dsl41: WARNING: slow: scanning /proc for what is left of {RUN_ID} (group {PGID})"
-        " took 10.0 s (over 3 s)",
-        f"dsl41: WARNING: slow: scanning /proc for what is left of {RUN_ID} (group {PGID})"
-        " took 10.0 s (over 3 s)",
-    ]

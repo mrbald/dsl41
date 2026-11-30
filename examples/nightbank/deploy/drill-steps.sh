@@ -254,7 +254,7 @@ step_drain() { # systemctl stop with a live job: TERM, the grace, KILL, a clean 
     wait_for 60 "DRILL_STUBBORN_C settled after KILLJOB" attempt_settled DRILL_STUBBORN_C
 }
 
-step_restart_faults() { # O: installed fault orderings, DL-431, DL-433, DL-436
+step_restart_faults() { # O: installed fault orderings, DL-433, DL-576, DL-580
     local scenario unit
     sudo systemctl stop "$UNIT"
     sudo install -d -o dsl41 -g dsl41 -m 0700 "$STATE/restart-faults"
@@ -313,29 +313,14 @@ some_termed() {
     sudo grep -qx '[0-9][0-9]* TERM' "$LEAK_MARK" 2>/dev/null && gone drill-leak-child
 }
 
-# The image fixes the expected signalling primitive; the log only proves it (DL-436).
-os_field() { sed -n "s/^$1=//p" /etc/os-release | tr -d '"'; }
-scan_primitive_expected() {
-    local id version
-    id=$(os_field ID)
-    version=$(os_field VERSION_ID)
-    case $id:$version in
-        ubuntu:24.04) echo "pidfd" ;;
-        rocky:8*) echo "os.kill (start-token check)" ;;
-        *) fail "no leak expectation for image $id $version" ;;
-    esac
-}
-scan_primitive_is() { # scan_primitive_is EXPECTED -- this serving invocation only (DL-436)
-    local actual
-    actual=$(sudo journalctl -u "$UNIT" "_SYSTEMD_INVOCATION_ID=$(prop InvocationID)" \
-        -o cat --no-pager | sed -n 's/^dsl41: cookie scan signalling: //p')
-    [ "$actual" = "$1" ]
+# the start-up line of this serving invocation names PID among those it signalled (DL-580)
+startup_signalled() { # startup_signalled PID
+    sudo journalctl -u "$UNIT" "_SYSTEMD_INVOCATION_ID=$(prop InvocationID)" -o cat --no-pager |
+        grep "^dsl41: start-up scan of this run root's marker: " | grep -qw -- "$1"
 }
 
-step_leak() { # a left child runs on live; the restart TERMs it (DL-433, DL-436, DL-576)
-    local main child primitive
-    primitive=$(scan_primitive_expected)
-    wait_for 10 "the startup cookie scan uses $primitive" scan_primitive_is "$primitive"
+step_leak() { # a left child runs on live; the restart TERMs it (DL-576, DL-580)
+    local main child
     # live: the command exits 0 and leaves a child that carries its cookie. Nothing is looked
     # for after an attempt ended, so the child runs on and nothing signals it (DL-576)
     sudo rm -f "$LEAK_MARK"
@@ -352,7 +337,7 @@ step_leak() { # a left child runs on live; the restart TERMs it (DL-433, DL-436,
     # when the engine dies, so nothing would be left for the restart to find. A drill-only
     # drop-in, KillMode=process, leaves the child alive, as an engine run outside a unit
     # would. The wrapper's lifeline ends only its command's process group, so the TERM the
-    # child records comes from the restarted engine's cookie scan.
+    # child records comes from the restarted engine's start-up function.
     sudo install -d "$(dirname "$LEAK_DROP_IN")"
     printf '[Service]\nKillMode=process\n' | sudo tee "$LEAK_DROP_IN" >/dev/null
     sudo systemctl daemon-reload
@@ -367,7 +352,7 @@ step_leak() { # a left child runs on live; the restart TERMs it (DL-433, DL-436,
     wait_for 60 "systemd restarted the engine" replaced "$main"
     wait_for 60 "the restarted engine TERMed the child $child left from before" termed "$child"
     wait_running
-    wait_for 10 "the restart cookie scan uses $primitive" scan_primitive_is "$primitive"
+    wait_for 10 "the start-up function names the child $child" startup_signalled "$child"
     sudo rm -f "$LEAK_DROP_IN"
     sudo systemctl daemon-reload
     ok "the child a command left ran on live and was TERMed at the restart"

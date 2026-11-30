@@ -246,58 +246,32 @@ def test_procid_start_tokens_match_by_kind() -> None:
     assert procid.start_tokens_match(base, "lstart:garbage") is False
 
 
-# -------------------------------------------------------------- verify_alive
+# -------------------------------------------------------------- the one look
 
 
-def test_procid_verify_alive_handles_gone_foreign_and_reused_pids(
+def test_procid_look_linux_reads_a_zombie_by_its_state_and_task_count(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A gone pid is not alive. A pid owned by another uid (EPERM) exists, so
-    the start token decides: a match is ours, a mismatch is a reused pid."""
-
-    def gone(pid: int, sig: int) -> None:
-        raise ProcessLookupError
-
-    def foreign(pid: int, sig: int) -> None:
-        raise PermissionError
-
-    monkeypatch.setattr(procid.os, "kill", gone)
-    assert procid.verify_alive(5, "ticks:1") is False
-
-    monkeypatch.setattr(procid.os, "kill", foreign)
-    monkeypatch.setattr(procid, "_proc_look", lambda pid: ("ticks:1", False))
-    assert procid.verify_alive(5, "ticks:1") is True
-    assert procid.verify_alive(5, "ticks:2") is False
-    monkeypatch.setattr(procid, "_proc_look", lambda pid: None)
-    assert procid.verify_alive(5, "ticks:1") is False
-
-
-def test_procid_verify_alive_linux_counts_a_zombie_as_dead(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A zombie keeps its /proc entry and its start ticks until it is
-    reaped, so the token alone reads it as ours. State `Z` with one task
-    left makes it dead. `Z` with two tasks is a live process whose main
-    thread exited: alive. Any other state with the right token is alive, and
-    the wrong token is not ours whatever the state."""
+    """`_proc_look` reads the token and the state in one /proc read. A zombie keeps its entry
+    and its start ticks until it is reaped: state `Z` with one task left is a zombie, `Z` with
+    two tasks is a live process whose main thread exited, any other state is live, and a gone
+    entry is None."""
     _platform(monkeypatch, "linux")
-    monkeypatch.setattr(procid.os, "kill", lambda pid, sig: None)
 
     def stat(state: str, threads: str = "1") -> None:
         line = _stat_line(7, "sh", state, "4242", threads)
         monkeypatch.setattr(procid, "open", _fake_open(line), raising=False)
 
     stat("Z")
-    assert procid.verify_alive(7, "ticks:4242") is False
+    assert procid._proc_look(7) == ("ticks:4242", True)
     assert procid.proc_is_zombie(7) is True
     stat("Z", threads="2")
-    assert procid.verify_alive(7, "ticks:4242") is True
+    assert procid._proc_look(7) == ("ticks:4242", False)
     assert procid.proc_is_zombie(7) is False
     stat("S")
-    assert procid.verify_alive(7, "ticks:4242") is True
-    assert procid.verify_alive(7, "ticks:4243") is False
+    assert procid._proc_look(7) == ("ticks:4242", False)
     monkeypatch.setattr(procid, "open", _fake_open(None), raising=False)
-    assert procid.verify_alive(7, "ticks:4242") is False  # gone after kill(0)
+    assert procid._proc_look(7) is None
 
 
 def test_procid_linux_zombie_without_a_thread_count_reads_by_its_state(
@@ -310,80 +284,35 @@ def test_procid_linux_zombie_without_a_thread_count_reads_by_its_state(
     assert procid.proc_is_zombie(9) is True
 
 
-def test_procid_verify_alive_macos_counts_a_zombie_as_dead(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The macOS arm: one `ps -o stat=,lstart=` gives the state and the
-    token. A stat starting with Z is dead; any other stat with a token in
-    the tolerance is alive; a token outside it is not ours; no row is
-    gone."""
+def test_procid_look_macos_is_one_ps_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The macOS arm: one `ps -o stat=,lstart=` gives the state and the token. A stat starting
+    with Z is a zombie; no row, or a row without both columns, is None."""
     _platform(monkeypatch, "darwin")
-    monkeypatch.setattr(procid.os, "kill", lambda pid, sig: None)
     lstart = "Mon Jan  1 00:00:00 2001"
     monkeypatch.setattr(procid.subprocess, "run", _fake_run(0, f"Z    {lstart}    \n"))
-    assert procid.verify_alive(7, f"lstart:{lstart}") is False
+    assert procid._proc_look(7) == (f"lstart:{lstart}", True)
     monkeypatch.setattr(procid.subprocess, "run", _fake_run(0, f"S+   {lstart}    \n"))
-    assert procid.verify_alive(7, f"lstart:{lstart}") is True
-    assert procid.verify_alive(7, "lstart:Mon Jan  1 00:00:05 2001") is False
+    assert procid._proc_look(7) == (f"lstart:{lstart}", False)
     monkeypatch.setattr(procid.subprocess, "run", _fake_run(1, ""))
-    assert procid.verify_alive(7, f"lstart:{lstart}") is False
+    assert procid._proc_look(7) is None
     monkeypatch.setattr(procid.subprocess, "run", _fake_run(0, "Z\n"))
-    assert procid.verify_alive(7, f"lstart:{lstart}") is False
+    assert procid._proc_look(7) is None
 
 
-def test_procid_verify_alive_a_reap_after_the_first_look_cannot_read_a_zombie_alive(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The first look finds a zombie with the right token; the pid is reaped
-    before any later look. With the token and the state read in two looks,
-    the second found nothing, answered "not a zombie", and the gone pid read
-    alive. One look decides both. Linux (/proc) and macOS (`ps`) arms."""
-    _platform(monkeypatch, "linux")
-    monkeypatch.setattr(procid.os, "kill", lambda pid, sig: None)
-    looks: list[str] = []
-
-    def stat_then_reaped(path: str, mode: str = "r", encoding: str | None = None) -> Any:
-        looks.append(path)
-        if len(looks) > 1:
-            raise FileNotFoundError(path)  # reaped after the first look
-        return io.BytesIO(_stat_line(7, "sh", "Z", "4242"))
-
-    monkeypatch.setattr(procid, "open", stat_then_reaped, raising=False)
-    assert procid.verify_alive(7, "ticks:4242") is False
-
-    _platform(monkeypatch, "darwin")
-    lstart = "Mon Jan  1 00:00:00 2001"
-    calls: list[str] = []
-
-    def ps_then_reaped(argv: list[str], **kwargs: Any) -> Any:
-        column = argv[argv.index("-o") + 1]
-        calls.append(column)
-        if len(calls) > 1:
-            return SimpleNamespace(returncode=1, stdout="")  # reaped
-        rows = {"lstart=": lstart, "stat=": "Z", "stat=,lstart=": f"Z    {lstart}"}
-        return SimpleNamespace(returncode=0, stdout=rows[column] + "\n")
-
-    monkeypatch.setattr(procid.subprocess, "run", ps_then_reaped)
-    assert procid.verify_alive(7, f"lstart:{lstart}") is False
-    assert calls == ["stat=,lstart="]  # one fork per check, as before this change
-
-
-def test_procid_verify_alive_a_real_zombie_is_dead_and_a_live_child_is_alive() -> None:
-    """A real child on the host: alive with its own token, not ours with
-    another, and dead once it has exited, although this process has not
-    reaped it and its start token still matches."""
+def test_procid_look_a_real_zombie_and_a_live_child() -> None:
+    """A real child on the host: live with its own token, and a zombie once it has exited,
+    although this process has not reaped it and its start token still matches."""
     child = subprocess.Popen(["/bin/sh", "-c", "read line"], stdin=subprocess.PIPE)
     try:
         token = procid.proc_start_token(child.pid)
         assert token is not None
-        other = "ticks:1" if token.startswith("ticks:") else "lstart:Mon Jan  1 00:00:00 2001"
-        assert procid.verify_alive(child.pid, token) is True
-        assert procid.verify_alive(child.pid, other) is False
+        assert procid._proc_look(child.pid) == (token, False)
         assert child.stdin is not None
         child.stdin.close()  # `read` sees EOF and the shell exits on its own
         _wait_for(lambda: procid.proc_is_zombie(child.pid))
         assert procid.proc_start_token(child.pid) == token  # the token alone says ours
-        assert procid.verify_alive(child.pid, token) is False
+        look = procid._proc_look(child.pid)
+        assert look is not None and look[1] is True
     finally:
         if child.stdin is not None and not child.stdin.closed:
             child.stdin.close()
@@ -403,11 +332,11 @@ ctypes.CDLL(None).pthread_exit(None)
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="/proc thread states")
-def test_procid_verify_alive_linux_a_live_process_whose_main_thread_exited_is_alive() -> None:
+def test_procid_look_linux_a_live_process_whose_main_thread_exited_is_no_zombie() -> None:
     """Linux shows the thread-group leader's state for the process, so a
     process whose main thread called pthread_exit reads `Z` while its other
-    threads run. It is alive: two tasks are left. Once the last thread ends
-    the process, it is a real zombie, one task, and dead."""
+    threads run. It is no zombie: two tasks are left. Once the last thread ends
+    the process, it is a real zombie, one task."""
     child = subprocess.Popen([sys.executable, "-c", _MAIN_THREAD_EXITS], stdin=subprocess.PIPE)
     try:
         token = procid.proc_start_token(child.pid)
@@ -416,11 +345,11 @@ def test_procid_verify_alive_linux_a_live_process_whose_main_thread_exited_is_al
         with open(f"/proc/{child.pid}/status", encoding="ascii") as f:
             assert "Threads:\t2\n" in f.read()  # the worker still runs
         assert procid.proc_is_zombie(child.pid) is False
-        assert procid.verify_alive(child.pid, token) is True
+        assert procid._proc_look(child.pid) == (token, False)
         assert child.stdin is not None
         child.stdin.close()  # the worker sees EOF and ends the process
         _wait_for(lambda: procid.proc_is_zombie(child.pid))
-        assert procid.verify_alive(child.pid, token) is False
+        assert procid._proc_look(child.pid) == (token, True)
     finally:
         if child.stdin is not None and not child.stdin.closed:
             child.stdin.close()

@@ -890,8 +890,9 @@ A removed job, an oracle kill or a run the oracle already ended gets no replacem
 A replacement does not report a failure to the oracle, fail its box or fire a successor condition.
 Held FAILURE is a real status; dependent failure conditions can observe it.
 The engine starts no next attempt or run while the job's previous attempt remains unsettled.
-A restart that cannot confirm it ended what the engine that died left writes one line in the log;
-nothing is held or polled, and the attempt follows its follow-up rule. It is not record quarantine.
+Before it serves, a restart ends every process carrying the run root's cookie (DL-580).
+A scan or a signal that fails there is one line in the log; nothing is held or polled,
+and the attempt follows its follow-up rule. It is not record quarantine.
 The [status response](control-protocol.md#status-job) shows `attempt` and `interrupted` evidence.
 
 | Bound | Default | Where the operator sets it |
@@ -949,9 +950,10 @@ Keep the inherited `DSL41_COOKIE` when launching helpers.
 A stop reaches the command's process group: its wrapper signals the group (DL-576).
 A helper that leaves the group gets no stop signal, and nothing is looked for after the
 command ends: a helper it leaves behind runs on with no warning, and the job's next run can
-start beside it.
-On Linux, a restart and a wrapper lost while the engine runs find readable processes
-carrying the attempt's cookie, including helpers that call `setsid` (DL-431, DL-436).
+start beside it, until the next engine start ends it.
+On Linux, an engine start on a run root with a store ends every readable process carrying
+the root's cookie, and a wrapper lost while the engine runs has its attempt's KILLed,
+including helpers that call `setsid` (DL-431, DL-580).
 A helper outside the group that drops the cookie, becomes unreadable or changes uid can escape it.
 The job must stop its own helpers; the unit's control group is the stronger final boundary.
 The [wrapper's cookie contract](wrapper-protocol.md#dsl41_cookie-env-variable--the-process-cookie-an-addition)
@@ -963,7 +965,7 @@ The same ruling covers `--deadman`, `--force=terminate`, `DSL41_DRAIN_S`,
 `CMD_GRACE_S`, `MAX_JOBS` and `MAX_GRACE_S`.
 Runner E4, E7, E8 and E9 resolve through [§15](runner-design.md#15-open-questions-e-series),
 with interruption governed by DL-424 and DL-433.
-The process-group limit in DL-403 is governed by DL-431 and DL-436 on Linux.
+The process-group limit in DL-403 is governed by DL-576 and DL-580 on Linux.
 
 ### Set stream paths
 

@@ -26,6 +26,8 @@ from typing import Any
 
 import pytest
 
+import dsl41.runner_stops
+
 from dsl41.ir import lower_source
 from dsl41.oracle_state import Event
 from dsl41.runner import Engine
@@ -484,7 +486,6 @@ def test_a_refused_resume_stops_the_tasks_it_started_before_it_releases_the_lock
     """A resume that fails after its fold has started no adapter task: the fold takes the watch
     up only as a catch-up step of the loop (spec-restart §2, Opus round 1, R5), so a refusal
     leaves no adapter behind when the journal detaches and the lock is released."""
-    import dsl41.runner_startup as startup
     from dsl41.runner_ledger import LeaderLock
     from dsl41.runner_startup import acquire_run_root
 
@@ -524,7 +525,7 @@ def test_a_refused_resume_stops_the_tasks_it_started_before_it_releases_the_lock
         real_release(self)
 
     monkeypatch.setattr(Engine, "_launch", launch)
-    monkeypatch.setattr(startup, "_first_reading", fail)  # after the fold
+    monkeypatch.setattr(dsl41.runner_stops.EngineStops, "startup_scan", fail)  # after the fold
     monkeypatch.setattr(LeaderLock, "release", release)
 
     async def second() -> None:

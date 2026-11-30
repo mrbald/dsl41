@@ -731,16 +731,11 @@ class _NoHistory:
         return begin_history
 
 
-#: The one other line a restart prints before its history step, on Linux only: the engine
-#: names its signalling primitive when it is built (`runner_stops.EngineStops`, DL-436).
-_COOKIE_SCAN = "dsl41: cookie scan signalling: "
-
-
 def _named_once(capfd: pytest.CaptureFixture[str], where: object, error: str) -> None:
-    """The whole of standard error, but for the cookie scan's line: the one diagnostic line a
-    start that cannot begin its history prints before its error propagates (DL-553)."""
+    """The whole of standard error: the one diagnostic line a start that cannot begin its
+    history prints before its error propagates (DL-553)."""
     lines = capfd.readouterr().err.splitlines()
-    assert [line for line in lines if not line.startswith(_COOKIE_SCAN)] == [
+    assert lines == [
         f"dsl41: ERROR: {where}: begin the history: {error}; the start appends no record and"
         " fails (DL-553)"
     ]

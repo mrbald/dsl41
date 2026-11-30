@@ -742,8 +742,9 @@ Runner:
   stale-completion gate, admission, and dispatch behind a `dispatch`
   record.
 - `src/dsl41/runner_startup.py`: taking possession of a run root: genesis
-  and resume (acquire, replay, reconcile the spool, dispatch the starts
-  the previous engine decided and never launched).
+  and resume (acquire, replay, end what carries the run root's cookie,
+  reconcile the spool, dispatch the starts the previous engine decided and
+  never launched).
 - `src/dsl41/runner_clock.py`: the Clock protocol, VirtualClock, RealClock,
   and EngineError.
 - `src/dsl41/runner_codes.py`: the stable codes of the control protocol's
@@ -751,8 +752,7 @@ Runner:
   nothing from dsl41.
 - `src/dsl41/runner_adapters.py`: the adapter contracts and every adapter:
   FakeAdapter, LocalCommandAdapter (each command under the wrapper, observed
-  by the attempt tier), FileWatcherAdapter, the spool readers and the stop
-  ladder.
+  by the attempt tier), FileWatcherAdapter and the spool readers.
 - `src/dsl41/runner_admission.py`: the one order every input takes (dedup,
   stamp, append, apply, decide, record), the Attempt and ApplyResult
   records, the decision index that answers a retry, the envelope with
@@ -838,8 +838,8 @@ Runner:
   records `spawn.json` and `status.json` durably, and on lifeline EOF it
   kills and records.
 - `src/dsl41/runner_procid.py`: the durable-write sequence (fsync, rename,
-  fsync) and process identity (boot id, pid plus start time, group kill)
-  shared by the wrapper and the engine. The supervisor tier is retired (DL-424).
+  fsync) and process identity (boot id, pid plus start time, group kill, the
+  `/proc` scan for the cookie) shared by the wrapper and the engine. The supervisor tier is retired (DL-424).
 - `src/dsl41/runner_web.py`: `serve_people`, the person-aware Unix-socket
   service behind a site proxy, with one lookup and UI child per tab (DL-499).
 - `src/dsl41/runner_tui.py`: the Textual TUI, a thin client of the control
@@ -874,9 +874,9 @@ Shared cores:
   their intents through injected protocols.
 - `src/dsl41/runner_stops.py`: the engine's side of those tiers: a stop asked
   of the wrapper (a `kill` line or the closed pipe), the lost wrapper's
-  marker look, the drain's deadline, the restart's cleanup of what the engine
-  that died left, and the hand-back of each outcome and lifecycle intent to
-  the engine.
+  marker look, the start-up function that ends what carries the run root's
+  marker, the drain's deadline, and the hand-back of each outcome and
+  lifecycle intent to the engine.
 - `src/dsl41/time_watchdog.py`: the timing helper the engine wraps its synchronous reads of
   paths and services it does not own in: one stderr line when a block took over 3 s (DL-572).
   Also the loop's stall timer that `dsl41 run` starts (DL-574). It imports nothing from dsl41.

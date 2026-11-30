@@ -861,13 +861,17 @@ def test_render_text_emits_the_table_the_coverage_line_and_the_note() -> None:
 # ---------------------------------------------------------------------- play_once
 
 
-@pytest.mark.parametrize("pidfd", [True, False], ids=["pidfd", "no-pidfd"])
-def test_two_virtual_plays_print_no_signalling_primitive(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], pidfd: bool
+def test_two_virtual_plays_scan_nothing_and_print_nothing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Virtual plays report no serving engine's signalling primitive (DL-436)."""
+    """A rehearsal is an in-memory engine with no run root: its start makes no scan of the
+    marker, even where the marker can be read, and prints nothing (DL-580)."""
+
+    def forbidden(*_args: object) -> runner_procid.Ours:
+        raise AssertionError("a rehearsal scans no process")
+
     monkeypatch.setattr(runner_stops, "sys", SimpleNamespace(platform="linux"))
-    monkeypatch.setattr(runner_procid, "pidfd_supported", lambda: pidfd)
+    monkeypatch.setattr(runner_procid, "ours", forbidden)
     catalog = lower_source("insert_job: j\njob_type: c\ncommand: x\n")
     for _ in range(2):
         play_once(catalog, start=START, horizon=HORIZON, adapter=FakeAdapter({}))

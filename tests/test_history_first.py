@@ -80,16 +80,11 @@ def _histories(root: Path) -> list[tuple[str, int]]:
         return store.histories()
 
 
-#: The one other line a restart prints before its history step, on Linux only: the engine
-#: names its signalling primitive when it is built (`runner_stops.EngineStops`, DL-436).
-COOKIE_SCAN = "dsl41: cookie scan signalling: "
-
-
 def _named(result: subprocess.CompletedProcess[str], root: Path) -> None:
     """Standard error holds the one diagnostic line naming the step and the reason, once and
     before the traceback of the store's own error, as an append error at the start propagates
-    (DL-553). Before the traceback only the cookie scan's line may stand beside it, and no
-    other `dsl41: ERROR:` line is anywhere."""
+    (DL-553). Before the traceback no other line stands beside it, and no other `dsl41:
+    ERROR:` line is anywhere."""
     diagnostic = f"dsl41: ERROR: {root / 'engine.db'}: {LINE}"
     stderr = _err(result)
     lines = stderr.splitlines()
@@ -97,9 +92,7 @@ def _named(result: subprocess.CompletedProcess[str], root: Path) -> None:
         at for at, line in enumerate(lines) if line.startswith(("╭", "Traceback"))
     )  # rich's, or Python's
     assert stderr.count(diagnostic) == 1, stderr
-    assert [line for line in lines[:traceback] if not line.startswith(COOKIE_SCAN)] == [
-        diagnostic
-    ], stderr
+    assert lines[:traceback] == [diagnostic], stderr
     assert [line for line in lines if line.startswith("dsl41: ERROR:")] == [diagnostic]
     assert lines[-1].endswith("OperationalError: disk I/O error"), stderr
 

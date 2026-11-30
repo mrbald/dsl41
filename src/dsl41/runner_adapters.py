@@ -30,13 +30,11 @@ import os
 import resource
 import select
 import shlex
-import signal
 import stat
 import sys
-import time
 import uuid
 
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -44,7 +42,6 @@ from dsl41.runner_environment import inherited_environment, resolve_streams
 from typing import Any, Final, Protocol, cast, get_args, runtime_checkable
 
 
-from dsl41 import runner_procid as _procid
 from dsl41 import runner_wrapper as _wrapper
 from dsl41.runner_wrapper import WrapperOutcome
 from dsl41.runtime_policy import LIMIT_RESOURCES, StreamMode, job_limits, stream_target
@@ -513,20 +510,16 @@ class LocalCommandAdapter:
                 return
         run_id = str(spec["run_id"])
         try:
-            # the wrapper carries the attempt's cookie too; every reading of what is left leaves
-            # it out by the pid `spawn.json` names (docs/wrapper-protocol.md)
-            cookie = ctx.env.get(_procid.COOKIE_ENV)
+            # the marker is in the spec's `env`, for the command alone: the wrapper carries
+            # none, so no scan for it finds a wrapper (DL-580)
             try:
                 proc = await asyncio.create_subprocess_exec(
                     sys.executable,
                     str(_WRAPPER_PATH),
                     stdin=asyncio.subprocess.PIPE,
-                    env={
-                        **inherited_environment(
-                            os.environ if ctx.startup_env is None else ctx.startup_env
-                        ),
-                        **({} if cookie is None else {_procid.COOKIE_ENV: cookie}),
-                    },
+                    env=inherited_environment(
+                        os.environ if ctx.startup_env is None else ctx.startup_env
+                    ),
                 )
             except OSError as exc:
                 launch.observer.spawn_failed(f"wrapper spawn failed: {exc}")
@@ -606,84 +599,6 @@ def spool_record(path: Path, run_id: str) -> dict[str, Any] | None:
             f" is {run_id!r} -- refusing to act on a stranger's record (DL-118)"
         )
     return doc
-
-
-def group_exists(pgid: int) -> bool:
-    """Whether a process group with this id still has a member this engine may signal."""
-    try:
-        os.killpg(pgid, 0)
-    except (ProcessLookupError, PermissionError):
-        return False
-    return True
-
-
-async def stop_ladder(
-    pgid: int,
-    start_token: str,
-    grace_term_s: float,
-    members: Callable[[], Mapping[int, str] | _procid.Left] | None = None,
-    *,
-    term: bool = True,
-    pidfd: bool | None = None,
-) -> None:
-    """A restart's ladder on what the engine that died left (spec-restart §3): TERM, wait up to
-    `grace_term_s`, then KILL. The ladder ends at its KILL. `term` False starts the cookie's
-    ladder at the wait: the restart's first reading, which reads the cookie, sent the TERM
-    already. A live engine signals no command: its wrapper does (DL-576).
-
-    `members`, where the process cookie can be read, is one reading of everything left of the
-    attempt, by pid with each one's start token (`runner_stops.EngineStops.left`). Each step
-    reads it afresh and signals every pid once, by itself, after its start token is checked:
-    through a pidfd where supported, else os.kill (`runner_procid.signal_ours`, DL-436);
-    no group signal is sent. A process that
-    moves between groups gets one TERM and one KILL; one forked after a reading gets the next
-    step's. The wait ends early once every process the TERM reached is gone.
-
-    Without `members` the ladder runs on the group: TERM goes only to a group whose leader is
-    still the recorded process (the pid-reuse guard). The KILL goes while the leader lives,
-    and also once it is gone while the group still exists, since a member that ignores TERM
-    must not outlive the stop (DL-226; under dash `sh` leads the group and its children can
-    outlive it). A group that vanished gets nothing; a new leader taking that exact id inside
-    the window is the ladder's stated hazard."""
-    if members is not None:
-
-        def reading() -> _procid.Left:
-            assert members is not None
-            found = members()
-            return found if isinstance(found, _procid.Left) else _procid.Left("ours", found)
-
-        termed = dict(reading().pids)
-        for pid, start in termed.items() if term else ():
-            _procid.signal_ours(pid, start, signal.SIGTERM, pidfd=pidfd)
-        deadline = time.monotonic() + grace_term_s
-        while time.monotonic() < deadline and any(
-            _procid.verify_alive(pid, start) for pid, start in termed.items()
-        ):
-            await asyncio.sleep(SPOOL_POLL_S)
-        kill_reading = reading()
-        failures = []
-        for pid, start in kill_reading.pids.items():
-            if not _procid.signal_ours(pid, start, signal.SIGKILL, pidfd=pidfd):
-                try:
-                    gone = _procid.scanned_process_gone(pid, start)
-                except OSError as exc:
-                    failures.append(f"identity read failed: {exc}")
-                else:
-                    if not gone:
-                        failures.append(f"KILL not sent to pid {pid}")
-        if kill_reading.kind == "unknown":
-            failures.append(kill_reading.reason)
-        if failures:
-            raise OSError(f"KILL not confirmed: {'; '.join(failures)}")
-        return
-    if not _procid.verify_alive(pgid, start_token):
-        return
-    _procid.killpg_quiet(pgid, signal.SIGTERM)
-    deadline = time.monotonic() + grace_term_s
-    while time.monotonic() < deadline and _procid.verify_alive(pgid, start_token):
-        await asyncio.sleep(SPOOL_POLL_S)
-    if _procid.verify_alive(pgid, start_token) or group_exists(pgid):
-        _procid.killpg_quiet(pgid, signal.SIGKILL)
 
 
 def default_log_paths(job: str, run_number: int, run_root: Path) -> tuple[Path, Path]:

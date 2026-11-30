@@ -52,7 +52,6 @@ from dsl41.runner_attempts import (
     Interrupted,
     Replacement,
     attempt_id,
-    command_group,
     exit_record_from_status,
     follow_up_plan,
     oracle_input_for,
@@ -172,20 +171,6 @@ def test_a_record_the_wrapper_never_writes_stays_natural_and_maps_as_the_adapter
         outcome = outcome_of(record, None)
         assert outcome.kind == "natural"
         assert isinstance(oracle_input_for(outcome), result), status
-
-
-# ---- the recorded group
-
-
-def test_a_spawn_record_that_names_no_signalable_group_counts_as_none() -> None:
-    for bad in (
-        {**spawn(7), "command_pgid": 8},
-        {**spawn(7), "command_pgid": "7"},
-        {**spawn(7), "command_start_time": None},
-        None,
-    ):
-        assert command_group(bad) is None
-    assert command_group(spawn(7)) == (7, "ticks:7")
 
 
 # ---- what the oracle is told

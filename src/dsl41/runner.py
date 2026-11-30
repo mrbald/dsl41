@@ -724,16 +724,14 @@ class Engine:
             self.attempts.dispatch(facts.run_id)
         self._facts[facts.run_id] = facts
         self._job_attempt[facts.job] = facts.run_id
-        self.stops.note_cookie(facts.run_id, facts.env)
         self._restored.add(facts.run_id)
 
     def quarantine(self, run_id: str, reason: str) -> None:
         """A restart could not trust the attempt's records: it ends with one `unobservable`
         outcome whose cause is `quarantined` and whose note is the reason, committed or kept by
         an update in STOPPING as any outcome is; the interruption rule's plan holds the job
-        wherever it would rerun or hold. What the restart's first reading found of it was
-        ended before the catch-up (spec-restart §3). The engine runs on (spec-restart §7,
-        DL-433)."""
+        wherever it would rerun or hold. What carried the run root's marker was ended before the
+        catch-up (spec-restart §3, DL-580). The engine runs on (spec-restart §7, DL-433)."""
         facts = self._facts[run_id]
         outcome = AttemptOutcome("unobservable", cause=QUARANTINED, note=reason)
         best_effort_report(
@@ -1377,7 +1375,6 @@ class Engine:
             self.attempts.forget(attempt)
         del self._facts[attempt]
         self._restored.discard(attempt)
-        self.stops.forget(attempt)
         if self._job_attempt.get(facts.job) == attempt:
             del self._job_attempt[facts.job]
 
@@ -2410,9 +2407,8 @@ class Engine:
         if observed:
             # wire_from_profile wires observed adapters only on stored runs (spec-wiring 2b).
             assert spool is not None, "command dispatch needs a run_root (real domain only)"
-            # the attempt's processes carry its cookie, and the record holds it for a restart
+            # the command and its children carry the attempt's marker (DL-580)
             invocation[COOKIE_ENV] = cookie(self.root_id, run_id)
-            self.stops.note_cookie(run_id, invocation)
             self.attempts.dispatch(run_id)
             self._facts[run_id] = AttemptFacts(
                 run_id, job, run_number, ordinal, spool, invocation, after

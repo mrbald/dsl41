@@ -214,8 +214,8 @@ def test_finish_preserves_failure_through_cleanup(
 def test_failure_after_readiness_cleans_pre_record_child(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from conftest import cleanup_owned_processes
-    from dsl41.runner_procid import proc_start_token, verify_alive
+    from conftest import alive_as, cleanup_owned_processes
+    from dsl41.runner_procid import proc_start_token
     from dsl41.runner_wrapper import PAUSE_ENV
     from test_kill_signals import signal_command
 
@@ -245,7 +245,7 @@ def test_failure_after_readiness_cleans_pre_record_child(
                 check=False,
             )
             before = f"pid={child} token={child_token!r} ps={full_command!r}"
-            assert child_token is not None and verify_alive(child, child_token), before
+            assert child_token is not None and alive_as(child, child_token), before
             assert full_command.returncode == 0 and str(ready.with_suffix(".py")) in (
                 full_command.stdout
             ), before
@@ -258,20 +258,20 @@ def test_failure_after_readiness_cleans_pre_record_child(
             print("cleanup report:", survivors)
             assert len(survivors) == 1 and str(ready) in survivors[0], (before, survivors)
             assert f"pid={child}" in survivors[0] and f"token={child_token!r}" in survivors[0]
-            assert not verify_alive(child, child_token), (before, survivors)
+            assert not alive_as(child, child_token), (before, survivors)
         finally:
             if wrapper is not None:
                 with contextlib.suppress(ProcessLookupError):
                     os.kill(wrapper, signal.SIGCONT)
             await _finish(engine, loop)
-        assert not verify_alive(wrapper, wrapper_token)
+        assert not alive_as(wrapper, wrapper_token)
 
     asyncio.run(scenario())
 
 
 def test_cleanup_owned_processes_reports_empty_ready(tmp_path: Path) -> None:
-    from conftest import cleanup_owned_processes
-    from dsl41.runner_procid import proc_start_token, verify_alive
+    from conftest import alive_as, cleanup_owned_processes
+    from dsl41.runner_procid import proc_start_token
 
     (tmp_path / "empty.ready").touch()
     script = tmp_path / "child.py"
@@ -279,7 +279,7 @@ def test_cleanup_owned_processes_reports_empty_ready(tmp_path: Path) -> None:
     child = subprocess.Popen([sys.executable, str(script)])
     try:
         token = proc_start_token(child.pid)
-        assert token is not None and verify_alive(child.pid, token)
+        assert token is not None and alive_as(child.pid, token)
         ready = tmp_path / "child.ready"
         ready.write_text(str(child.pid))
         evidence: list[str] = []
@@ -287,7 +287,7 @@ def test_cleanup_owned_processes_reports_empty_ready(tmp_path: Path) -> None:
         assert len(reports) == 2, (reports, evidence)
         assert any("invalid readiness" in report and "empty.ready" in report for report in reports)
         assert any(f"pid={child.pid}" in report and str(ready) in report for report in reports)
-        assert not verify_alive(child.pid, token), (reports, evidence)
+        assert not alive_as(child.pid, token), (reports, evidence)
     finally:
         child.terminate()
         child.wait(timeout=5)
@@ -330,12 +330,10 @@ def test_cleanup_owned_processes_reports_unverified_without_signalling(
             monkeypatch.setattr(subprocess, "run", failed_ps)
         else:
             monkeypatch.setattr(runner_procid, "proc_start_token", lambda pid: None)
-        sent = []
-        monkeypatch.setattr(runner_procid, "signal_ours", lambda *args: sent.append(args))
         reports = cleanup_owned_processes(tmp_path)
         assert len(reports) == 1 and reports[0].startswith("unverified "), reports
         assert "stdout=" in reports[0] and "token=" in reports[0] and "alive=True" in reports[0]
-        assert not sent and child.poll() is None
+        assert child.poll() is None  # no signal reached it
     finally:
         child.terminate()
         child.wait(timeout=5)
@@ -1156,11 +1154,12 @@ def _survivor_gone(pid: int) -> bool:
 def test_a_command_that_outlived_its_wrapper_is_stopped_at_the_restart(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Opus R2-3, the successor of the resume ladder's survivor case: the wrapper is killed and
-    the engine dies with it, while the command runs on. The restart finds `spawn.json` and no
-    record: the attempt ended with the engine, `unobservable{engine_death}` (attempt.16), and
-    the cleanup's ladder ends the survivor in the loop: an interruption, so the idempotent job
-    reruns once nothing of it is left (spec-restart §4)."""
+    """Opus R2-3: the wrapper is killed and the engine dies with it, while the command runs on.
+    The restart finds `spawn.json` and no record: the attempt ended with the engine,
+    `unobservable{engine_death}` (attempt.16), an interruption, so the idempotent job reruns
+    (spec-restart §4). On Linux the start-up function ended the survivor, which carries the
+    marker, before the engine served; elsewhere nothing reads the marker and it runs on
+    (DL-580)."""
     from dsl41.runner_stops import Observer
 
     run_root = tmp_path / "run"
@@ -1201,8 +1200,11 @@ def test_a_command_that_outlived_its_wrapper_is_stopped_at_the_restart(
             await _finish(engine, loop)
 
         asyncio.run(restart())
-        # the ladder ended it, before this test's own cleanup below could
-        assert _survivor_gone(survivor)
+        if sys.platform.startswith("linux"):
+            # the start-up function ended it, before this test's own cleanup below could
+            assert _survivor_gone(survivor)
+        else:
+            assert not _survivor_gone_now(survivor)
     finally:
         with contextlib.suppress(ProcessLookupError):
             os.kill(survivor, signal.SIGKILL)
@@ -1373,7 +1375,7 @@ def test_an_attempt_whose_wrapper_does_not_exit_stays_stopping_and_holds_the_dra
             (2, 9),
             marks=pytest.mark.skipif(
                 not sys.platform.startswith("linux"),
-                reason="leaderless survivor requires cookie scan",
+                reason="the leaderless survivor is ended by the start-up function on Linux only",
             ),
         ),
     ],

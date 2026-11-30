@@ -188,9 +188,9 @@ does not re-read sources. Host settings come from the main config at restart
 ([DL-437](decision-log.md)). An existing `engine.db` selects automatic
 resume; `--resume` is accepted and ignored. Restart restores the snapshot
 and tail, then the live loop observes open attempts and executes owed plans before releasing deferred starts.
-Before catch-up, restart scans the root's cookies once and TERMs what it
-finds of interrupted attempts; the loop runs their grace and KILL cleanup
-(DL-433, DL-436). It does not wait for a previous wrapper.
+Before it serves, restart's start-up function ends every process carrying
+the root's cookie with TERM, the grace and KILL (DL-433, DL-580). It does
+not wait for a previous wrapper.
 Interrupted idempotent work gets a new attempt of the same run and invocation. Named non-idempotent jobs are
 held with failure evidence. CMD failing exits retry within the live run when `n_retrys` allows (DL-485).
 [DL-424 and DL-433](decision-log.md) rule these distinctions.

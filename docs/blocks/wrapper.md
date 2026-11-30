@@ -67,15 +67,16 @@ flowchart TD
 - Record before reap, with one stated exception: the path where the `spawn.json` write failed ([wrapper-protocol §3, status.json](../wrapper-protocol.md#statusjson--written-by-the-wrapper-before-reaping); DL-229 item 1).
 - Every record uses the durability liturgy on a local filesystem ([wrapper-protocol §3](../wrapper-protocol.md#3-spool-format-frozen); DL-41a item 4).
 - `status.json` is the sole data channel and appears at most once. Its absence gives an `unobservable` attempt outcome; the interruption rule chooses the follow-up (§3, status.json; DL-424, DL-426).
-- A pid whose start-time token does not match the record is never signalled (§3, spawn.json; DL-41a item 5).
+- The start-time tokens and the boot id in `spawn.json` are evidence; nothing signals a pid by them, and the engine signals no pid a record names (§3, spawn.json; DL-576, DL-580).
 - The `DSL41_RUN` tag is forensics only, never identity ([wrapper-protocol §3](../wrapper-protocol.md#3-spool-format-frozen)).
+- The command carries the attempt's `DSL41_COOKIE`, from the spec's `env`, and the wrapper carries none, so no scan for it finds a wrapper ([wrapper-protocol §3](../wrapper-protocol.md#dsl41_cookie-env-variable--the-process-cookie-an-addition), DL-580).
 - The wrapper ignores a fixed set of signals, and the command restores their defaults before exec (§4 steps 1 and 2; DL-229 item 6).
 
 ## Failure and recovery
 
 - The lifeline is lost, as when the engine dies: the wrapper takes the command's exit or runs the stop sequence on the group, and records `terminated` with cause `parent lost` and the command's end in `observed` (§4 steps 3 and 5). A stop that arrives while the wrapper opens the job's files starts no command (DL-575). The engine derives `stopped{lifeline}` and applies the interruption rule (DL-426) ([runner-design §6a](../runner-design.md#6a-process-lifecycle-tiers-dl-41a)).
-- The wrapper alone, or the whole tree, is killed with -9, and no `status.json` lands. The restart ends the attempt `unobservable{engine_death}` and its cleanup stops what is left of the command; it never waits for a wrapper, and a record a live wrapper writes after the restart's reading is read by nobody ([runner-design §7](../runner-design.md#7-journal-and-recovery-e1-prod-grade); §3, status.json; DL-424, DL-433).
-- A reboot: a `boot_id` mismatch voids liveness checks and proves nothing survived (§3, spawn.json; DL-42 item 5).
+- The wrapper alone, or the whole tree, is killed with -9, and no `status.json` lands. Before it serves, the restart ends what carries the run root's cookie: the command and its children, never a wrapper, which carries none (DL-580). It then ends the attempt `unobservable{engine_death}`; it never waits for a wrapper, and a record a live wrapper writes after the restart's reading cannot revise the journal's outcome or the follow-up, though offline history can read its end time (DL-580) ([runner-design §7](../runner-design.md#7-journal-and-recovery-e1-prod-grade); §3, status.json; DL-424, DL-433).
+- A reboot: nothing survived it, and a restart reads no `boot_id` (§3, spawn.json; DL-42 item 5, DL-580).
 - A full disk: the record write fails and the wrapper exits 3. The missing record gives an `unobservable` attempt outcome (§3; §4 step 6; DL-426).
 - An oracle kill: the engine writes the KILLJOB's `kill` line, and the wrapper sends its signals to the group five seconds apart and records the death; every other stop closes the pipe, and the wrapper sends TERM, waits the grace, then KILL (DL-576, [runner-design §6](../runner-design.md#6-adapters)).
 - A command that escapes its group with `setsid` or a double fork is not contained. That is a stated limit (runner-design §6a, "Containment honesty").
@@ -87,7 +88,7 @@ flowchart TD
 - `src/dsl41/runner_adapters.py`: the spawner, the spec builder and the natural-outcome mapping.
 - `src/dsl41/engine_charts.py`: attempt-outcome derivation.
 - `src/dsl41/runner_attempts.py`: record observations and follow-up plans; it asks the wrapper to stop.
-- `src/dsl41/runner_adapters.py`: the `Launch` that writes the stop's line or closes the pipe, and a restart's ladder.
+- `src/dsl41/runner_adapters.py`: the `Launch` that writes the stop's line or closes the pipe.
 
 ## Tests
 
@@ -95,8 +96,8 @@ flowchart TD
 - Recording: `test_wrapper_records_natural_exit_and_appends_stdout`, `test_wrapper_survives_external_group_kill_and_records_signal`, `test_wrapper_survives_sigusr1_and_sigusr2_and_still_records`, `test_wrapper_refuses_mistyped_spec_field_before_spawning`.
 - Parent loss: `test_wrapper_graceful_sigterm_reaches_command_on_parent_loss`, `test_lifeline_write_end_leaks_nowhere`, `test_sigkill_engine_midrun_then_resume`, `test_wrapper_records_an_exit_it_saw_by_the_lifeline_at_the_next_read`, `test_wrapper_looks_again_before_the_ladder_when_the_lifeline_is_lost`, `test_wrapper_eof_ends_the_group_of_a_shell_that_dies_at_once`.
 - Inputs after the spec: `test_wrapper_signal_line_reaches_the_command_which_runs_on`, `test_wrapper_signal_line_reaches_the_leader_alone`, `test_wrapper_kill_line_sends_its_next_signal_five_seconds_later`, `test_wrapper_kill_line_then_eof_is_one_stop`, `test_wrapper_starts_no_command_for_a_stop_that_came_during_the_opens`.
-- The restart's reading of the spool: `test_a_record_a_live_wrapper_writes_after_the_observation_is_read_by_nobody`, `test_a_live_wrapper_that_never_records_gets_the_ladder`, `test_the_spool_record_names_how_the_attempt_ended`, `test_a_crash_while_draining_is_reported_at_the_restart`.
-- Identity: `test_a_kill_refuses_a_spawn_record_naming_a_stranger`, `test_a_record_that_names_another_run_tuple_is_read_as_absent`, `test_a_group_recorded_under_another_boot_is_dead`.
+- The restart's reading of the spool: `test_a_record_a_live_wrapper_writes_after_the_observation_is_read_by_nobody`, `test_a_recorded_group_without_the_marker_is_not_signalled`, `test_a_wrapper_in_its_sequence_at_the_restart_is_not_signalled`, `test_the_spool_record_names_how_the_attempt_ended`, `test_a_crash_while_draining_is_reported_at_the_restart`.
+- Identity: `test_a_kill_refuses_a_spawn_record_naming_a_stranger`, `test_a_record_that_names_another_run_tuple_is_read_as_absent`, `test_the_marker_is_in_the_command_s_environment_and_not_the_wrapper_s`.
 - Write failures: `test_rc3_a_spawn_that_cannot_be_recorded_kills_what_it_started`, `test_rc3_a_status_that_cannot_be_written_never_reports_an_outcome`, `test_rc3_a_full_disk_at_spawn_leaves_no_record_and_exits_three`.
 - Outcome mapping: `test_m3_malformed_status_records_map_truthfully`.
 

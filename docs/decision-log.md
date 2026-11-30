@@ -28793,3 +28793,40 @@ relitigate an entry; append a new one.
   the restart's first input before that input's check, so a stale `--expect` of that revision
   sent as that input passes. A second update applied before any input carries the first seed
   into its own catalog, so a reader it adds is started with the first update's cause.
+- DL-580 An engine start ends what carries the run root's marker, then reads each spool once
+  (2026-11-30; owner ruling; follows DL-576; narrows DL-576 (a helper left behind is ended at
+  the next start, where it was named once and left), DL-431 (the wrapper carries no cookie)
+  and DL-433; closes DL-436 and DL-444's quarantine clause; runner_stops.py, runner_startup.py,
+  runner_adapters.py, runner_procid.py, runner_attempts.py, runner.py; docs: runner-design,
+  wrapper-protocol, control-protocol, blocks/attempts, blocks/wrapper)
+  THE RULE. At every start on a run root with a store, before the engine serves and before the
+  catch-up, `EngineStops.startup_scan` looks for the processes whose `DSL41_COOKIE` starts with the
+  root's id: a look is two scans 50 ms apart and their union. The scan reads `environ` alone, no
+  start token, and never answers the engine's own process. Nothing found, it goes on. Else each gets
+  TERM by a plain `os.kill`. The grace polls every 50 ms, no sleep longer than what is left of
+  `grace_term_s`; it ends early when two polls in a row find nothing, and at its end KILL goes to
+  the union of its last two polls, the second taken at once when the first used up the grace. A
+  failed scan never counts as finding nothing. One log line names the pids TERM and KILL were sent
+  to, with their run ids; each failed signal is one more line, each distinct scan error one line,
+  once; nothing is held, retried or quarantined for them. It reads no attempt, spawn record, group,
+  boot id or pidfd. Off Linux, at genesis, in a rehearsal and in an in-memory engine it does
+  nothing. The cookie is in the spec's `env` only: no scan finds a wrapper, and one still recording
+  its command's end finishes. Then the catch-up reads each open attempt's spool once, with no wait
+  (DL-433): a status on disk is the outcome; every other open attempt ended with the engine, with
+  its recorded stop's cause, else `engine_death`, and the interruption rule applies. Records that do
+  not read quarantine the attempt as before, the note naming the pids the scan found with its
+  cookie. A wrapper lost while the engine runs is unchanged (DL-576).
+  THE REASON. The owner's rules: one scan of the process space at engine start cleans up after
+  anything abnormal, each look made twice so a process inside an `exec` is unlikely to be
+  missed; no second proof beside the marker and no path without it; linear code.
+  WHAT IT COSTS. Two engines started from copies of one run root on one host end each other's
+  commands. A scan can wait on a process stuck inside an `exec` on a hung mount (BUG-123); a
+  process inside an `exec` at both scans of a look is missed (BUG-32), and what the scans miss
+  lives on. A restart inside a wrapper's grace finds no status yet and records the attempt as
+  ended with the engine; the wrapper's late status cannot revise the journal's outcome or the
+  follow-up, though offline history can still read it.
+  WHAT GOES. `stop_ladder`, `group_exists`, `EngineStops.scan`, `left`, `restart_ladder`,
+  `note_boot`, `note_cookie`, `forget`, `termed`, `pidfd`, the boot-id books, `_first_reading`,
+  `_restart_ladders`, `_owed_ends`, `_group_of`, `command_group`, `NO_GROUP`, `signal_ours`,
+  `pidfd_supported`, `scanned_process_gone`, `verify_alive`, `Left`, the scan's start token and
+  the start line `dsl41: cookie scan signalling: ...`. No spec, spool or state version changes.

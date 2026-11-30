@@ -183,16 +183,16 @@ an absent version (`docs/protocol-evolution.md` §1, DL-227, DL-229).
 - Start-time tokens are opaque strings. On Linux the token is `ticks:<n>`
   (field 22 of /proc/pid/stat), compared for exact equality. On macOS it
   is `lstart:<ps -o lstart= output>`, compared within ±2 s, because ps
-  rounds to whole seconds. **If the live token of a pid does not match the
-  recorded token, never signal that pid** (PID-reuse guard, DL-41a item 5).
-  A zombie (exited, not yet reaped) is not alive for this guard, although
-  its token still matches: it is already dead (DL-322).
+  rounds to whole seconds. The tokens are evidence the record keeps for
+  display and history: nothing signals a pid by them, and the engine signals
+  no pid a record names (DL-576, DL-580). A zombie (exited, not yet reaped)
+  keeps its token although it is already dead (DL-322).
 - `command_pgid == command_pid`: the command leads its own process group.
   The wrapper is NOT a member of this group, so that a group kill can never
   kill the recorder before the recorder writes its record (DL-41a item 2).
-- `boot_id` (kern.bootsessionuuid / /proc/sys/kernel/random/boot_id): a
-  mismatch with the current boot voids all liveness checks and proves that
-  nothing survived (DL-42 item 5).
+- `boot_id` (kern.bootsessionuuid / /proc/sys/kernel/random/boot_id):
+  evidence of the boot the attempt ran in; a reboot leaves nothing alive
+  (DL-42 item 5). No liveness check or signal reads it (DL-580).
 - Timestamps are aware-UTC ISO-8601.
 
 ### status.json — written by the wrapper before reaping
@@ -253,15 +253,10 @@ run, hold a marked job or a run at its attempt limit, or preserve an oracle
 end. Missing records are not unconditional FAILURE `exit_status_unobservable`:
 DL-424 limits E7 to unobserved exits outside the interruption rule.
 At restart, a missing record carries the first stop's cause or
-`engine_death`. A restart reads each open attempt once and waits for no
-previous wrapper (DL-433). It ends what its first reading found before the
-engine serves (DL-576). Mismatched or unreadable records cause quarantine with
-evidence; a missing record or failed process scan does not (DL-433). A
-valid spawn retained during quarantine names only a candidate group.
-DL-431 identity proof governs Linux cookie cleanup; off Linux or without a
-cookie, the leader-token guard governs the group ladder (DL-444). The
-signalling primitive is DL-436's, with no per-target fallback after a pidfd
-failure.
+`engine_death`. Before it serves, a restart ends what carries the run root's
+cookie (below, DL-580); it then reads each open attempt once and waits for no
+previous wrapper (DL-433). Mismatched or unreadable records cause quarantine
+with evidence; a missing record or failed process scan does not (DL-433).
 
 ### DSL41_RUN env tag — forensics only
 
@@ -277,49 +272,37 @@ empirically).
 
 DL-431 and DL-433 define the process cookie. It adds no spec key, spool
 file or wrapper behaviour: it uses the optional `env` field (DL-436). The
-engine reads it at a restart and for a wrapper lost while the engine runs,
-and never for a running attempt (DL-576).
-The engine puts `DSL41_COOKIE=<root_id>.<run_id>` in the spec's
-`env` for every command attempt, and in the wrapper's own environment.
-`root_id` names the run root: a uuid written to the store's `meta` at
-genesis and read at every restart (DL-433), so one
-prefix covers every attempt of the root, whichever engine start launched
-it. `run_id` is the attempt's. The command gets the variable through
-`env`, and its children inherit it.
-On Linux, with or without pidfd support, the engine reads
-`/proc/<pid>/environ` of the processes its uid may read. A process that
-carries an attempt's cookie belongs to that attempt, whatever its
-process group (`runner_procid.ours`). The wrapper is left out by the pid
-`spawn.json` names. EACCES/EPERM skips an unreadable process and counts
-it; ENOENT/ESRCH means gone. Other read failures hold cleanup as unknown
-(DL-431).
-What is left of an attempt is the live membership of its proven process
-group and the processes that carry its cookie. A leader's start token or
-a member's cookie proves the group. Proof lasts until a reading finds it
-empty; a later nonempty group with no proof is left alone (DL-431). Both
-are taken as reliable: the engine is an orchestrator, not a jail.
-Nothing is looked for after an attempt ended (DL-576). A wrapper that
-exits with no status and that the engine did not kill is lost: the
-processes carrying its attempt's cookie are read twice, 50 ms apart, and
-each one is KILLed with a plain `os.kill`.
-The limit: outside the recorded group the engine sees only what the
-scan can read. A process that leaves the group and drops the cookie
-(`setsid` with an exec that removes the variable, or with a main thread
-that exits), one that leaves it and turns non-dumpable (`ssh-agent`
-does both), and one that leaves it under another uid (a setuid helper)
-are beyond the engine by design.
-Calling `setenv`, `unsetenv` or `clearenv` after the exec does not
-change what `/proc/<pid>/environ` shows. The systemd unit's cgroup is the
-stronger fence. Signals use a pidfd where supported (DL-436). A pidfd open
-or send failure never falls back to `os.kill`. Without pidfd support,
-the engine re-reads the start token (`proc_start_token`, `/proc/<pid>/stat`
-field 22) and calls `os.kill` only if it still matches the scanned token.
-The race between that check and the signal is accepted: the engine is an
-orchestrator, not a jail. Both primitives use the same ownership scan. A
-restart's ladder uses TERM, grace and KILL (DL-462). One log line per serving start
-with a run root names the primitive; in-memory rehearsals print none.
-On other platforms, and for an attempt dispatched without the cookie, the
-(pid, start-time) tuple and the process group decide (DL-436).
+engine puts `DSL41_COOKIE=<root_id>.<run_id>` in the spec's `env` for every
+command attempt, and not in the wrapper's own environment (DL-580). The
+command gets the variable through `env`, and its children inherit it; the
+wrapper carries none, so no scan for it finds a wrapper, and a wrapper that
+is still recording its command's end is left to finish. `root_id` names the
+run root: a uuid written to the store's `meta` at genesis and read at every
+restart (DL-433), so one prefix covers every attempt of the root, whichever
+engine start launched it. `run_id` is the attempt's.
+On Linux the engine reads `/proc/<pid>/environ` of the processes its uid
+may read, in two places only, and never for a running attempt (DL-576).
+Each look is two scans 50 ms apart, and each signal a plain `os.kill`.
+A wrapper that exits with no status and that the engine did not kill is
+lost: each process carrying its attempt's cookie is KILLed. At an engine
+start on a run root with a store, before it serves, each process carrying
+the root's prefix gets TERM, whatever attempt it names; the grace polls
+every 50 ms and ends early at two polls in a row that find nothing, and at
+its end KILL goes to the union of its last two polls (DL-580). The scan
+reads `environ` alone, no start token, and never answers the engine's own
+process. EACCES/EPERM skips an unreadable process and counts it;
+ENOENT/ESRCH means gone; other read failures cut the scan short and count
+as finding something, and each distinct error is one line in the log, once.
+Off Linux nothing is read.
+The limits: a process that drops the cookie (`setsid` with an exec that
+removes the variable, or with a main thread that exits), one that turns
+non-dumpable (`ssh-agent`), and one under another uid (a setuid helper) are
+beyond the engine by design. Calling `setenv`, `unsetenv` or `clearenv`
+after the exec does not change what `/proc/<pid>/environ` shows. A process
+inside an `exec` at both scans of a look is missed, which the 50 ms make
+unlikely, not impossible. Two engines started from copies of one run root
+on one host share the prefix and end each other's commands. The systemd
+unit's cgroup is the stronger fence.
 
 ## 4. Wrapper behavior (frozen semantics)
 

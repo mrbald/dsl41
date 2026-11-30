@@ -2,16 +2,12 @@ from __future__ import annotations
 
 import json
 import os
-import signal
-import subprocess
-import sys
 from datetime import datetime
 from pathlib import Path
 
 import pytest
 
 from dsl41 import runner_adapters as adapters
-from dsl41 import runner_procid as procid
 from dsl41.runner_clock import EngineError
 
 
@@ -94,18 +90,6 @@ def test_watcher_bad_and_torn_evidence(tmp_path: Path):
     log.write_text(json.dumps(start) + "\n" + json.dumps(bad) + "\n")
     with pytest.raises(EngineError, match="observation"):
         adapters.read_watch_log(tmp_path)
-
-
-def test_pid_token_guard_leaves_real_unrelated_process_alive():
-    process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
-    try:
-        assert not procid.signal_ours(
-            process.pid, "not-the-start-token", signal.SIGKILL, pidfd=False
-        )
-        assert process.poll() is None
-    finally:
-        process.terminate()
-        process.wait(timeout=5)
 
 
 def test_pattern_observe_race_and_duplicate(tmp_path: Path, monkeypatch):

@@ -11,8 +11,8 @@ spools) and `plans/`.
 
 A restart is the live engine starting with a non-empty state (spec-restart). The engine is always
 up, an engine death ends every running attempt, and at restart the engine owns nothing alive. No
-step of the restart waits on a wrapper or a record; the one wait is the ladder that ends what
-the first reading found, before the engine serves (step 3):
+step of the restart waits on a wrapper or a record; the one wait is the start-up function's grace
+(step 3, DL-580):
 
 1. refuse before the first write: `flock leader.lock` with the holder named; the store's
    `state_version`, its `root_id` and its clock domain; a launch estate
@@ -22,17 +22,17 @@ the first reading found, before the engine serves (step 3):
    the open table, the update in STOPPING with its filter (`EngineUpdate.resume`); every open
    attempt instantiated in the attempt tier, in SPAWNING; file watches taken up from
    `watch.jsonl` (DL-242);
-3. the first reading: one cookie scan of the run root, where the cookie can be read; what it
-   finds of an attempt whose stop is owed is TERMed, and the ladder's grace and KILL follow
-   (`_restart_ladders`), all before the loop's first step;
-4. the catch-up, as steps of the loop: one observation of each attempt without an outcome
-   (`spawn_recorded`, its recorded stop, then its record or `engine_died`), in seq order; then
+3. the start-up function (`EngineStops.startup_scan`): on Linux every process that carries this
+   run root's marker gets TERM, then the grace, then KILL, before the loop's first step. It reads
+   no attempt, no spool and no record;
+4. the catch-up, as steps of the loop: one reading of each open attempt's spool, in seq order,
+   with no wait (`spawn_recorded`, its recorded stop, then its record or `engine_died`); then
    the owed plans in seq order and the pending starts; then the time jump, after which the
    barrier lifts: the deferred dispatches go and `engine started` is recorded with the scheduler
    ticks missed while down (E9).
 
-An attempt whose records do not read, or whose processes cannot be read, is quarantined: one
-`unobservable` outcome with cause `quarantined`, its job held with the evidence, the engine up.
+An attempt whose records do not read is quarantined: one `unobservable` outcome with cause
+`quarantined`, its job held with the evidence, the engine up.
 The plans follow the interruption rule (spec-wiring 2b): a natural end or a failed launch
 completes; a stopped or unobservable attempt is dropped when its job left the catalog or the
 oracle ended its run, held when its job is named in `non-idempotent.toml`, and otherwise run
@@ -42,18 +42,17 @@ domain (DL-493), and fed before any outage deadline. The engine lifecycle leaves
 at the barrier (`replay_done`). A restart from a snapshot opens its trace with a `RESTART`
 line: the trace covers what follows the snapshot.
 
-`start_run` is genesis: an empty store has nothing to replay or catch up with.
+`start_run` is genesis: an empty store has nothing to replay or catch up with, and its start
+makes no scan.
 """
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 import shutil
 import itertools
 import tempfile
 import os
-import signal
 import uuid
 
 from collections.abc import Callable, Iterable, Iterator, Mapping
@@ -64,7 +63,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from dsl41 import runner
-from dsl41 import runner_procid as _procid
 from dsl41.display_time import format_local_at
 from dsl41.engine_charts import ENGINE_STOP, AttemptOutcome, ExitRecord
 from dsl41.ir import CatalogIR, JobIR
@@ -85,7 +83,6 @@ from dsl41.runner_adapters import (
     spool_names_run,
 )
 from dsl41.runner_archive import ArchiveWorker
-from dsl41.runner_attempts import NO_GROUP, command_group, exit_record_from_status
 from dsl41.runner_clock import Clock, EngineError
 from dsl41.runner_config import (
     Configuration,
@@ -612,8 +609,8 @@ async def resume_run(
     """Restart (module docstring). `grace_seconds`, when given, is the TERM grace for this
     incarnation over the settings' `grace_term_s`. Returns an Engine with the catch-up's steps queued; the
     caller runs the loop, which takes them and lifts the barrier. Nothing here awaits a
-    wrapper, a spool or a timer; it awaits the ladder on what the first reading found
-    (spec-restart §3, DL-433, DL-576).
+    wrapper, a spool or a record; it awaits the start-up function, whose one wait is the grace
+    of what carries this run root's marker (spec-restart §3, DL-433, DL-580).
 
     A refused restart holds nothing: every task it started is cancelled and collected, the store
     is closed with `shutdown_during_startup` recorded when it was opened and the start's history
@@ -849,15 +846,13 @@ async def _resume_under_lock(
             engine._dispatched[job] = rt.run_number
     _fold_evidence(engine, snapshot, tail)
     _note_watch_changes(engine, tail, after)
-    # the fold: every open attempt instantiated before the loop's first step, then the first
-    # reading and its ladder, then the catch-up's steps in seq order and the owed work after
-    # them (§§2-6)
+    # the fold: every open attempt instantiated before the loop's first step, then the start-up
+    # function, then the catch-up's steps in seq order and the owed work after them (§§2-6)
     stopping = _interrupted_drain(tail) or frozenset()
     steps = _adopt_open_attempts(engine, stopping, last_at)
-    scan = _first_reading(engine, tail, stopping)
-    await _restart_ladders(engine, stopping, scan)
+    found = await engine.stops.startup_scan()
     for step in steps:
-        engine.catch_up(partial(step, scan))
+        engine.catch_up(partial(step, found))
     engine.catch_up(partial(_owed, engine, wires, replay.ended, last_at))
     if journal.open.update is not None:  # the update in STOPPING, its filter holding
         # Startup validates every open update's plan before adopting attempts (DL-432).
@@ -1176,7 +1171,7 @@ def _replay_into_engine(
     return replay
 
 
-# ---------------------------------------------------------------- the fold and the first reading
+# ---------------------------------------------------------------- the fold
 
 
 def _note_watch_changes(engine: Engine, tail: list[tuple[int, Record]], after: int) -> None:
@@ -1207,7 +1202,7 @@ def _note_watch_changes(engine: Engine, tail: list[tuple[int, Record]], after: i
 
 def _adopt_open_attempts(
     engine: Engine, stopping: frozenset[str], last_at: datetime
-) -> list[Callable[[_procid.Ours | None], None]]:
+) -> list[Callable[[Mapping[int, str]], None]]:
     """Every open attempt in seq order, before the loop's first step (spec-restart §2): a
     command attempt is instantiated in the attempt tier, in SPAWNING. Answers the catch-up step
     of each, in the same order: an observation, or a file watch taken up from its log. An
@@ -1216,7 +1211,7 @@ def _adopt_open_attempts(
     nothing."""
     assert engine.journal is not None
     table = engine.journal.open
-    steps: list[Callable[[_procid.Ours | None], None]] = []
+    steps: list[Callable[[Mapping[int, str]], None]] = []
     for attempt in sorted(table.attempts.values(), key=lambda a: a.seq):
         job_ir = engine.oracle.catalog.jobs.get(attempt.job)
         if job_ir is not None and job_ir.job_type == "FW":
@@ -1226,106 +1221,6 @@ def _adopt_open_attempts(
         stop = attempt.stop or (ENGINE_STOP if attempt.attempt in stopping else None)
         steps.append(partial(_observe, engine, attempt, stop))
     return steps
-
-
-def _first_reading(
-    engine: Engine, tail: list[tuple[int, Record]], stopping: frozenset[str]
-) -> _procid.Ours | None:
-    """The cookie scan, before the loop's first step, where the cookie can be read (spec-restart
-    §3): one scan of every process carrying a cookie of this run root, then, for each open
-    command attempt, a reading of what is left of it through `left` with that shared scan. It
-    finishes what the engine's death ended: what the reading found of an attempt whose spool
-    holds no natural record (none, a stop's, or a spool that does not read) is TERMed, the
-    first rung of the attempt's ladder, whose grace and KILL follow before the loop's first step
-    (`_restart_ladders`). Nothing is looked for after an attempt that ended by its own record
-    (DL-576); a process of no open attempt is reported once and left alone. A scan that failed
-    reads nothing and TERMs nothing: the ladder then reads each attempt afresh. None where no
-    scan can be made."""
-    assert engine.journal is not None
-    scan = engine.stops.scan()
-    if scan is None or scan.error is not None:
-        return scan
-    table = engine.journal.open.attempts
-    for attempt in _owed_ends(engine, stopping):
-        run_id = attempt.attempt
-        group = _group_of(engine, attempt)
-        look = engine.stops.left(*(group or (NO_GROUP, run_id)), run_id, scan)
-        for pid, start in look.pids.items():
-            if _procid.signal_ours(pid, start, signal.SIGTERM, pidfd=engine.stops.pidfd):
-                engine.stops.termed.add(run_id)
-    named = {
-        str(record.payload["attempt"]): (record.payload["job"], record.payload["run_number"])
-        for _, record in tail
-        if record.kind == "dispatch"
-    }
-    strangers: dict[str, list[int]] = {}
-    for pid, (run_id, _start) in sorted(scan.pids.items()):
-        if run_id not in table:
-            strangers.setdefault(run_id, []).append(pid)
-    for run_id, pids in strangers.items():
-        job, run = named.get(run_id, ("?", "?"))
-        best_effort_report(
-            f"dsl41: {job}.{run}: run id {run_id} has no open attempt; its processes are left"
-            f" alone (pids {_pids(pids)})"
-        )
-    return scan
-
-
-def _owed_ends(engine: Engine, stopping: frozenset[str]) -> list[OpenAttempt]:
-    """The open command attempts, in seq order, whose spool holds no natural record: what is
-    left of them is the engine's death's to end (spec-restart §3). A file watch carries no
-    cookie."""
-    assert engine.journal is not None
-    table = engine.journal.open.attempts
-    return [
-        attempt
-        for attempt in sorted(table.values(), key=lambda a: a.seq)
-        if engine.attempts.knows(attempt.attempt) and not _ended_by_its_record(attempt, stopping)
-    ]
-
-
-def _group_of(engine: Engine, attempt: OpenAttempt) -> tuple[int, str] | None:
-    """The group an open attempt's `spawn.json` names, kept for the restart's readings
-    (`EngineStops.note_boot`), or None."""
-    spawn = _spawn_record(attempt)
-    if isinstance(spawn, dict):
-        engine.stops.note_boot(spawn)
-    return command_group(spawn if isinstance(spawn, dict) else None)
-
-
-async def _restart_ladders(engine: Engine, stopping: frozenset[str], scan: object) -> None:
-    """The ladder of every open attempt the engine that died left something of, run together
-    and awaited before the loop's first step, so no start of this engine meets them
-    (spec-restart §3, DL-576). Where the cookie decides, the attempts the first reading
-    TERMed, or every owed one when its scan failed; elsewhere every owed one with a recorded
-    group, whose leader the ladder checks first (`EngineStops.restart_ladder`)."""
-    stops = engine.stops
-    failed = isinstance(scan, _procid.Ours) and scan.error is not None
-    ladders = []
-    for attempt in _owed_ends(engine, stopping):
-        run_id = attempt.attempt
-        group = _group_of(engine, attempt)
-        cookie = stops.scan_available and _procid.COOKIE_ENV in attempt.env
-        if (run_id in stops.termed) or (cookie and failed) or (not cookie and group is not None):
-            ladders.append(stops.restart_ladder(run_id, group))
-    await asyncio.gather(*ladders)
-
-
-def _ended_by_its_record(attempt: OpenAttempt, stopping: frozenset[str]) -> bool:
-    """Whether an open attempt's spool holds a natural record: one its wrapper wrote with no
-    stop of the attempt in progress (spec-restart §3). A spool that does not read holds none.
-    The observation reads the spool again; a record is written once."""
-    assert attempt.spool is not None
-    records = _records(Path(attempt.spool), attempt)
-    if isinstance(records, str) or records[1] is None:
-        return False
-    stop = attempt.stop or (ENGINE_STOP if attempt.attempt in stopping else None)
-    record = exit_record_from_status(records[1], stop_in_progress=stop is not None)
-    return record.terminated_by is None
-
-
-def _pids(pids: Iterable[int]) -> str:
-    return " ".join(str(pid) for pid in sorted(pids)) or "?"
 
 
 # ---------------------------------------------------------------- the catch-up's steps
@@ -1376,8 +1271,8 @@ def _records(spool: Path, attempt: OpenAttempt) -> tuple[Any, Any] | str:
 
 
 def _spawn_record(attempt: OpenAttempt) -> dict[str, Any] | None | str:
-    """An attempt's `spawn.json` alone: the identity its cleanup and the first reading need,
-    whatever its `status.json` says (`_record`)."""
+    """An attempt's `spawn.json` alone, whatever its `status.json` says (`_record`): a
+    quarantine still shows the command's pid."""
     assert attempt.spool is not None
     spool = Path(attempt.spool)
     return _spool_listing(spool) or _record(spool, "spawn.json", attempt)
@@ -1400,7 +1295,7 @@ def _watch_split(attempt: OpenAttempt) -> str | None:
 
 
 def _watch(
-    engine: Engine, job_ir: JobIR, attempt: OpenAttempt, last_at: datetime, _scan: object
+    engine: Engine, job_ir: JobIR, attempt: OpenAttempt, last_at: datetime, _found: object
 ) -> None:
     """One open file watch, as a catch-up step in seq order (spec-restart §2): taken up from its
     log, or quarantined when its log does not read as this attempt's (§7)."""
@@ -1412,32 +1307,31 @@ def _watch(
     engine.quarantine(attempt.attempt, split)
 
 
-def _observe(engine: Engine, attempt: OpenAttempt, stop: str | None, scan: object) -> None:
+def _observe(
+    engine: Engine, attempt: OpenAttempt, stop: str | None, found: Mapping[int, str]
+) -> None:
     """One open attempt without an outcome, observed once (spec-restart §4): its spool read
-    once, then `spawn_recorded`, the recorded first stop before any status, so an exit the
-    previous engine's stop caused is `stopped` (DL-426), and the end: the wrapper's record, or
-    `engine_died` when there is none. The live record path does the rest: the outcome and its
-    plan; nothing is looked for after it (DL-576). Records that do not read quarantine the
-    attempt, the pids the first reading found named (spec-restart §7)."""
+    once, with no wait, then `spawn_recorded`, the recorded first stop before any status, so an
+    exit the previous engine's stop caused is `stopped` (DL-426), and the end: the wrapper's
+    record, or `engine_died` when there is none. The live record path does the rest: the
+    outcome and its plan; nothing is looked for after it (DL-576). Records that do not read
+    quarantine the attempt, its note naming the pids the start-up function found carrying its
+    marker (`found`, spec-restart §7)."""
     assert attempt.spool is not None
     run_id = attempt.attempt
     records = _records(Path(attempt.spool), attempt)
     if isinstance(records, str):
-        # A valid spawn can name a group proved by the first reading even when another
-        # record refuses. Its cookie-less members remain cleanup's own (DL-431, DL-433).
         spawn = _spawn_record(attempt)
         if isinstance(spawn, dict):
-            engine.stops.note_boot(spawn)
             engine.attempts.spawn_recorded(run_id, spawn)
-        found = scan.pids if isinstance(scan, _procid.Ours) else {}
-        pids = [pid for pid, (run, _start) in found.items() if run == run_id]
-        engine.quarantine(run_id, f"{records} (pids {_pids(pids)})" if pids else records)
+        pids = sorted(pid for pid, run in found.items() if run == run_id)
+        named = " ".join(str(pid) for pid in pids)
+        engine.quarantine(run_id, f"{records} (pids {named})" if pids else records)
         return
     spawn, status = records
     tier = engine.attempts
     if spawn is not None:
-        engine.stops.note_boot(spawn)
-        tier.spawn_recorded(run_id, spawn)  # a record never proves a group: no first reading
+        tier.spawn_recorded(run_id, spawn)
     if stop is not None:
         # the stop outlived the engine that sent it; this engine has no wrapper to tell
         tier.stop(run_id, stop)

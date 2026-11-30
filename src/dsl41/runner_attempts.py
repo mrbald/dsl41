@@ -85,10 +85,6 @@ MAX_ATTEMPTS_PER_RUN: Final = 5
 ORACLE_KILL: Final = _ORACLE_KILL
 #: The attempt states that are not settled.
 UNSETTLED: Final = frozenset({"SPAWNING", "RUNNING", "STOPPING"})
-#: The pgid a restart reads an attempt with no recorded group under: the processes carrying its
-#: cookie are all that is left of it (spec-restart §4, DL-433). No command runs in process
-#: group 0.
-NO_GROUP: Final = 0
 _ATTEMPT_STATES: Final = frozenset({*UNSETTLED, "ENDED"})
 _ENGINE_STATES: Final = frozenset({"STARTING", "RUNNING", "DRAINING", "STOPPED"})
 
@@ -177,20 +173,6 @@ def _status_of(record: ExitRecord) -> dict[str, Any]:
         "error": record.error,
     }
     return {name: value for name, value in fields.items() if value is not None}
-
-
-# -- the recorded group
-
-
-def command_group(spawn: Mapping[str, Any] | None) -> tuple[int, str] | None:
-    """The (pgid, start token) a `spawn.json` names, or None when it names no group this engine
-    may signal: no record, or no integer pgid equal to the command pid and string token."""
-    if spawn is None:
-        return None
-    pgid, pid, token = (spawn.get(k) for k in ("command_pgid", "command_pid", "command_start_time"))
-    if isinstance(pgid, int) and pgid == pid and isinstance(token, str):
-        return pgid, token
-    return None
 
 
 # -- what the oracle is told

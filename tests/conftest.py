@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import json
 import shutil
@@ -220,11 +221,26 @@ def short_root():
         shutil.rmtree(directory, ignore_errors=True)
 
 
+def alive_as(pid: int, token: str) -> bool:
+    """A test's check that `pid` is still the process whose start token is `token`, and no
+    zombie: one look at it (`runner_procid._proc_look`)."""
+    from dsl41.runner_procid import _proc_look, start_tokens_match
+
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass  # another uid's process: the token decides
+    look = _proc_look(pid)
+    return look is not None and start_tokens_match(look[0], token) and not look[1]
+
+
 def cleanup_owned_processes(
     root: Path, grace: float = 1.0, *, evidence: list[str] | None = None
 ) -> list[str]:
     """Stop verified test-owned processes; report survivors and rejected live candidates."""
-    from dsl41.runner_procid import proc_is_zombie, proc_start_token, signal_ours, verify_alive
+    from dsl41.runner_procid import proc_is_zombie, proc_start_token
 
     evidence = [] if evidence is None else evidence
     reports = []
@@ -257,7 +273,7 @@ def cleanup_owned_processes(
             check=False,
         )
         token = proc_start_token(pid)
-        verified = token is not None and verify_alive(pid, token)
+        verified = token is not None and alive_as(pid, token)
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
@@ -281,19 +297,20 @@ def cleanup_owned_processes(
     survivors = {
         identity: path
         for identity, path in owned.items()
-        if identity[0] not in rejected and verify_alive(*identity)
+        if identity[0] not in rejected and alive_as(*identity)
     }
     for sig in (signal.SIGTERM, signal.SIGKILL):
         for pid, token in survivors:
-            if verify_alive(pid, token):
-                signal_ours(pid, token, sig)
+            if alive_as(pid, token):
+                with contextlib.suppress(OSError):
+                    os.kill(pid, sig)
         deadline = time.monotonic() + grace
-        while any(verify_alive(*identity) for identity in survivors):
+        while any(alive_as(*identity) for identity in survivors):
             if time.monotonic() >= deadline:
                 break
             time.sleep(0.01)
     return reports + [
-        f"pid={pid} token={token!r} ownership={path} alive={verify_alive(pid, token)}"
+        f"pid={pid} token={token!r} ownership={path} alive={alive_as(pid, token)}"
         for (pid, token), path in survivors.items()
     ]
 

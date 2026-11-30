@@ -1,14 +1,11 @@
-"""The process cookie's primitives: the scan of /proc (`runner_procid.ours`), the signal that
-goes only to the process a scan found (`signal_ours`), the /proc group check, and the stop
-ladder that signals an attempt's own processes (`runner_adapters.stop_ladder` with
-`members`).
+"""The process cookie's primitives: the scan of /proc for the marker (`runner_procid.ours`) and
+the /proc group check. The engine signals what a scan found with a plain `os.kill` (DL-580).
 
 The platform arms run against a stand-in /proc tree and a stand-in `sys`, so they hold on
 any host; the real-process twins run on Linux only, where the cookie is read."""
 
 from __future__ import annotations
 
-import asyncio
 import errno
 import os
 import selectors
@@ -22,7 +19,6 @@ from typing import Any
 
 import pytest
 
-from dsl41 import runner_adapters
 from dsl41 import runner_procid as procid
 
 linux_only = pytest.mark.skipif(
@@ -31,6 +27,9 @@ linux_only = pytest.mark.skipif(
 
 RUN_ID = "5b0c3f0e-6a52-4d3e-9a0b-2f7d6c1e4a10"
 OTHER_ID = "0f6a8f4c-1c2d-4b5e-8f90-a1b2c3d4e5f6"
+#: the scanning process's pid in a stand-in /proc tree: outside every fixture pid, so the real
+#: pid of this test process, whatever it is, never meets a fixture's
+SELF = 999_999
 
 
 def _platform(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
@@ -82,21 +81,21 @@ def test_the_scan_finds_each_process_carrying_the_cookie(
     unreadable = _proc(tmp_path, 17, environ=_env(DSL41_COOKIE=mine), stat=_stat(17, "S", 1, 1))
     (unreadable / "environ").chmod(0)
     try:
-        scan = procid.ours("inst.")
+        scan = procid.ours("inst.", me=SELF)
     finally:
         (unreadable / "environ").chmod(0o600)
     assert scan is not None
-    assert scan.pids == {11: (RUN_ID, "ticks:900")}
+    assert scan.pids == {11: RUN_ID}
     assert scan.skipped == (0 if os.geteuid() == 0 else 1)
-    other = procid.ours("other.")
-    assert other is not None and other.pids == {12: (OTHER_ID, "ticks:5")}
+    other = procid.ours("other.", me=SELF)
+    assert other is not None and other.pids == {12: OTHER_ID}
     other_uid = os.getuid() + 1
     monkeypatch.setattr(procid.os, "getuid", lambda: other_uid)
-    stranger = procid.ours("")
+    stranger = procid.ours("", me=SELF)
     assert stranger is not None and stranger.pids == {}  # another uid's processes
 
 
-@pytest.mark.parametrize("where", ["directory", "environ", "stat"])
+@pytest.mark.parametrize("where", ["directory", "environ"])
 def test_a_read_that_fails_for_another_reason_cuts_the_scan_short(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, where: str
 ) -> None:
@@ -117,11 +116,52 @@ def test_a_read_that_fails_for_another_reason_cuts_the_scan_short(
         return real_open(path, flags, *args, **kwargs)
 
     monkeypatch.setattr(procid.os, "open", failing)
-    failed = procid.ours("inst.")
+    failed = procid.ours("inst.", me=SELF)
     assert failed is not None and (failed.pids, failed.error) == ({}, errno.EMFILE)
     failure[0] = errno.ESRCH
-    gone = procid.ours("inst.")
+    gone = procid.ours("inst.", me=SELF)
     assert gone is not None and (gone.pids, gone.error) == ({}, None)
+
+
+def test_the_scan_reads_no_stat_and_never_finds_this_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DL-580: the marker is the one proof, so the scan reads no start token. Every `stat` open
+    fails, and each readable matching `environ` still answers its pid and run id; the scan goes
+    on past each. This process carries the marker too and is never in the answer, so an engine
+    started by a job's descendant does not signal itself."""
+    _platform(monkeypatch, "linux")
+    monkeypatch.setattr(procid, "_PROC", str(tmp_path))
+    mine = procid.cookie("inst", RUN_ID)
+    for pid in (41, 42, SELF):
+        _proc(tmp_path, pid, environ=_env(DSL41_COOKIE=mine), stat=_stat(pid, "S", pid, 1))
+    real_open = os.open
+    opened: list[str] = []
+
+    def no_stat(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        opened.append(os.fspath(path))
+        if os.fspath(path) == "stat":
+            raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(procid.os, "open", no_stat)
+    scan = procid.ours("inst.", me=SELF)
+    assert (scan.pids, scan.error) == ({41: RUN_ID, 42: RUN_ID}, None)
+    assert "stat" not in opened and str(tmp_path / str(SELF)) not in opened
+
+
+def test_the_scan_leaves_out_the_real_pid_of_its_process_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DL-580: with no `me` given, the scan leaves out `os.getpid()`. The stand-in tree holds that
+    one entry alone, so no fixture pid can meet it."""
+    _platform(monkeypatch, "linux")
+    monkeypatch.setattr(procid, "_PROC", str(tmp_path))
+    mine = procid.cookie("inst", RUN_ID)
+    me = os.getpid()
+    _proc(tmp_path, me, environ=_env(DSL41_COOKIE=mine), stat=_stat(me, "S", me, 1))
+    assert procid.ours("inst.").pids == {}
+    assert procid.ours("inst.", me=me + 1).pids == {me: RUN_ID}
 
 
 def test_a_foreign_process_hidden_by_hidepid_is_not_a_failed_scan(
@@ -144,9 +184,9 @@ def test_a_foreign_process_hidden_by_hidepid_is_not_a_failed_scan(
         return real_open(path, flags, *args, **kwargs)
 
     monkeypatch.setattr(procid.os, "open", hidden)
-    scan = procid.ours("inst.")
+    scan = procid.ours("inst.", me=SELF)
     assert scan is not None
-    assert (scan.pids, scan.skipped, scan.error) == ({11: (RUN_ID, "ticks:900")}, 1, None)
+    assert (scan.pids, scan.skipped, scan.error) == ({11: RUN_ID}, 1, None)
 
 
 @pytest.mark.parametrize(
@@ -207,7 +247,7 @@ def _until_file(path: Path) -> None:
 def test_the_scan_reports_a_missing_proc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _platform(monkeypatch, "linux")
     monkeypatch.setattr(procid, "_PROC", str(tmp_path / "absent"))
-    unlisted = procid.ours("")
+    unlisted = procid.ours("", me=SELF)
     assert unlisted is not None and unlisted.error == errno.ENOENT
 
 
@@ -270,7 +310,7 @@ def test_the_scan_finds_a_real_process_and_its_children() -> None:
         scan = procid.ours("realscan.")
         assert scan is not None and scan.error is None
         assert set(scan.pids) == {parent.pid, child}
-        assert scan.pids[child] == (RUN_ID, procid.proc_start_token(child))
+        assert scan.pids[child] == RUN_ID
     finally:
         if child is not None:
             os.kill(child, signal.SIGKILL)
@@ -283,329 +323,3 @@ def test_the_scan_finds_a_real_process_and_its_children() -> None:
         stranger.wait(5)
         assert parent.stdout is not None
         parent.stdout.close()
-
-
-# ------------------------------------------------------------------- the signal
-
-
-@linux_only
-@pytest.mark.parametrize("pidfd", [True, False], ids=["pidfd", "no-pidfd"])
-def test_a_signal_goes_only_to_the_process_the_scan_found(
-    monkeypatch: pytest.MonkeyPatch, pidfd: bool
-) -> None:
-    """Both primitives recheck the start token: a mismatch and a gone pid get nothing;
-    the matching process gets the signal (DL-436)."""
-    supported = procid.pidfd_supported()
-    if pidfd and not supported:
-        pytest.skip("this Python or kernel has no pidfd")
-    monkeypatch.setattr(procid, "pidfd_supported", lambda: pidfd)
-    proc = subprocess.Popen(["sleep", "30"])
-    try:
-        token = None
-        while token is None:
-            token = procid.proc_start_token(proc.pid)
-        assert not procid.signal_ours(proc.pid, "ticks:1", signal.SIGKILL)
-        assert proc.poll() is None
-        assert procid.signal_ours(proc.pid, token, signal.SIGKILL)
-        assert proc.wait(5) == -signal.SIGKILL
-        assert not procid.signal_ours(proc.pid, token, signal.SIGKILL)  # reaped: gone
-    finally:
-        proc.kill()
-        proc.wait()
-
-
-@linux_only
-@pytest.mark.parametrize("pidfd", [True, False], ids=["pidfd", "no-pidfd"])
-def test_a_process_that_ends_before_its_signal_is_not_an_error(
-    monkeypatch: pytest.MonkeyPatch,
-    pidfd: bool,
-) -> None:
-    if pidfd and not procid.pidfd_supported():
-        pytest.skip("this Python or kernel has no pidfd")
-    proc = subprocess.Popen(["sleep", "30"])
-    try:
-        token = procid.proc_start_token(proc.pid)
-        assert token is not None
-
-        def gone(*_args: Any) -> None:
-            raise ProcessLookupError
-
-        monkeypatch.setattr(procid, "pidfd_supported", lambda: pidfd)
-        if pidfd:
-            monkeypatch.setattr(procid.signal, "pidfd_send_signal", gone)
-        else:
-            monkeypatch.setattr(procid.os, "kill", gone)
-        assert not procid.signal_ours(proc.pid, token, signal.SIGTERM)
-    finally:
-        monkeypatch.undo()
-        proc.kill()
-        proc.wait()
-
-
-# ------------------------------------------------------------------- the ladder
-
-
-class _Signals:
-    """Stand-ins for the ladder's signals, keeping what was sent in order."""
-
-    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        self.sent: list[tuple[str, int, int]] = []
-        monkeypatch.setattr(procid, "killpg_quiet", lambda g, s: self.sent.append(("pg", g, s)))
-        monkeypatch.setattr(procid, "signal_ours", self._one)
-        monkeypatch.setattr(runner_adapters, "SPOOL_POLL_S", 0.0)
-
-    def _one(self, pid: int, start: str, sig: int, **_kwargs: Any) -> bool:
-        self.sent.append(("pid", pid, sig))
-        return True
-
-
-TERM, KILL = signal.SIGTERM, signal.SIGKILL
-
-
-def test_the_ladder_signals_each_process_once_per_step_and_never_the_group(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Each step reads what is left afresh and signals every process by itself, once; no group
-    signal goes. The wait watches the processes the TERM reached by their start tokens and
-    ends once they are gone; one forked after the TERM's reading gets the KILL's."""
-    signals = _Signals(monkeypatch)
-    alive = {"t7": True, "t8": True}
-    looks: list[int] = []
-
-    def verify(_pid: int, token: str) -> bool:
-        looks.append(1)
-        alive["t8"] = len(looks) < 3  # 8 ends inside the grace
-        return alive[token]
-
-    monkeypatch.setattr(procid, "verify_alive", verify)
-    readings = iter([{7: "t7", 8: "t8"}, {7: "t7", 9: "t9"}])
-    asyncio.run(runner_adapters.stop_ladder(70, "t", 0.0, members=lambda: next(readings)))
-    assert signals.sent == [("pid", 7, TERM), ("pid", 8, TERM), ("pid", 7, KILL), ("pid", 9, KILL)]
-    signals.sent.clear()
-    alive["t7"] = False
-    readings = iter([{7: "t7"}, {}])
-    asyncio.run(runner_adapters.stop_ladder(70, "t", 30.0, members=lambda: next(readings)))
-    assert signals.sent == [("pid", 7, TERM)]  # gone inside the grace: nothing to KILL
-
-
-@pytest.mark.parametrize("move", ["out-of-the-group", "into-the-group"])
-def test_a_process_that_moves_between_groups_gets_one_term_and_one_kill(
-    monkeypatch: pytest.MonkeyPatch, move: str
-) -> None:
-    """Astra M2, M3: signals go by process, so a move between the reading and the signal, out
-    of the recorded group (`setsid`) or into it, changes nothing: one TERM, then one KILL."""
-    signals = _Signals(monkeypatch)
-    group = {8: 7 if move == "out-of-the-group" else 8}
-    monkeypatch.setattr(procid, "verify_alive", lambda *_: False)
-
-    def reading() -> dict[int, str]:
-        group[8] = 8 if move == "out-of-the-group" else 7  # it moves after this reading
-        return {8: "t8"}
-
-    asyncio.run(runner_adapters.stop_ladder(7, "t", 0.0, members=reading))
-    assert signals.sent == [("pid", 8, TERM), ("pid", 8, KILL)]
-
-
-def test_the_ladder_without_members_is_the_group_ladder(monkeypatch: pytest.MonkeyPatch) -> None:
-    """With no cookie to read, a gone leader ends the ladder at once, as before it."""
-    signals = _Signals(monkeypatch)
-    monkeypatch.setattr(procid, "verify_alive", lambda *_: False)
-    asyncio.run(runner_adapters.stop_ladder(7, "t", 0.0))
-    assert signals.sent == []
-
-
-# ------------------------------------------------------------------- the pidfd gate
-
-
-def test_the_probe_selects_pidfd_or_token_checked_os_kill(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """O, DL-436: missing APIs and ENOSYS select os.kill; a refused selected pidfd
-    never retries by pid (DL-436)."""
-    sent: list[int] = []
-    killed: list[tuple[int, int]] = []
-    fake_os = SimpleNamespace(
-        pidfd_open=lambda _pid: 3,
-        getpid=os.getpid,
-        close=lambda _fd: None,
-        getuid=os.getuid,
-        kill=lambda pid, sig: killed.append((pid, sig)),
-    )
-    fake_signal = SimpleNamespace(pidfd_send_signal=lambda _fd, sig: sent.append(sig))
-    monkeypatch.setattr(procid, "os", fake_os)
-    monkeypatch.setattr(procid, "signal", fake_signal)
-    monkeypatch.setattr(procid, "proc_start_token", lambda _pid: "t")
-    assert procid.pidfd_supported()
-    assert sent == [0]
-    sent.clear()
-    assert procid.signal_ours(5, "t", 9, pidfd=True) and sent == [9]
-    assert not procid.signal_ours(5, "other", 9, pidfd=True)  # no longer the process the scan found
-
-    def refused(_fd: int, _sig: int) -> None:
-        raise PermissionError(errno.EPERM, "setuid")
-
-    fake_signal.pidfd_send_signal = refused
-    assert not procid.signal_ours(5, "t", 9, pidfd=True)
-    assert killed == []
-
-    def no_pidfd(_pid: int) -> int:
-        raise OSError(errno.ENOSYS, "no pidfd")
-
-    fake_os.pidfd_open = no_pidfd
-    assert not procid.pidfd_supported()
-    assert not procid.signal_ours(5, "t", 9, pidfd=True)
-    assert procid.signal_ours(5, "t", 9)
-    del fake_os.pidfd_open
-    assert not procid.pidfd_supported()
-    assert procid.signal_ours(5, "t", 9)
-    fake_os.pidfd_open = lambda _pid: 3
-    del fake_signal.pidfd_send_signal
-    assert not procid.pidfd_supported()
-    assert procid.signal_ours(5, "t", 9)
-    assert sent == [9]
-    assert killed == [(5, 9)] * 3
-    fake_os.kill = refused
-    assert not procid.signal_ours(5, "t", 9)
-
-
-@pytest.mark.parametrize("stage", ["open", "send"])
-@pytest.mark.parametrize("error", [errno.EPERM, errno.ENOSYS, errno.EMFILE])
-def test_probe_failure_selects_a_working_fallback(
-    monkeypatch: pytest.MonkeyPatch, stage: str, error: int
-) -> None:
-    """O, DL-436: either failed capability check selects token-checked kill; close every fd."""
-    closed: list[int] = []
-    sent: list[tuple[int, int]] = []
-
-    def refused(*_args: object) -> None:
-        raise OSError(error, "synthetic probe refusal")
-
-    fake_os = SimpleNamespace(
-        pidfd_open=refused if stage == "open" else lambda _pid: 7,
-        getpid=lambda: 42,
-        close=closed.append,
-        kill=lambda pid, sig: sent.append((pid, sig)),
-    )
-    monkeypatch.setattr(procid, "os", fake_os)
-    monkeypatch.setattr(procid, "signal", SimpleNamespace(pidfd_send_signal=refused))
-    monkeypatch.setattr(procid, "proc_start_token", lambda _pid: "ticks:123")
-    assert not procid.pidfd_supported()
-    assert procid.signal_ours(42, "ticks:123", signal.SIGTERM)
-    assert not procid.signal_ours(42, "ticks:124", signal.SIGKILL)
-    assert sent == [(42, signal.SIGTERM)]
-    assert closed == ([7, 7, 7] if stage == "send" else [])
-
-
-def test_unsent_kill_fails_the_ladder_instead_of_claiming_a_survivor(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """O, DL-426/436: a live target with a refused KILL raises; a gone target does not."""
-    monkeypatch.setattr(procid, "signal_ours", lambda *_args, **_kw: False)
-    monkeypatch.setattr(procid, "scanned_process_gone", lambda *_args: False)
-    with pytest.raises(OSError, match="KILL not sent to pid 7"):
-        asyncio.run(runner_adapters.stop_ladder(7, "ticks:1", 0, members=lambda: {7: "ticks:1"}))
-    monkeypatch.setattr(procid, "scanned_process_gone", lambda *_args: True)
-    asyncio.run(runner_adapters.stop_ladder(7, "ticks:1", 0, members=lambda: {7: "ticks:1"}))
-
-
-@pytest.mark.parametrize("pidfd", [True, False], ids=["pidfd", "no-pidfd"])
-@pytest.mark.parametrize("new_start", [901, None], ids=["reused", "gone"])
-def test_a_token_changed_after_the_scan_is_never_signalled(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pidfd: bool, new_start: int | None
-) -> None:
-    """A scan's token must still match at the signal, for either primitive (DL-436)."""
-    _platform(monkeypatch, "linux")
-    monkeypatch.setattr(procid, "_PROC", str(tmp_path))
-    entry = _proc(
-        tmp_path, 31, environ=_env(DSL41_COOKIE="inst." + RUN_ID), stat=_stat(31, "S", 31, 900)
-    )
-    scan = procid.ours("inst.")
-    assert scan is not None and scan.pids == {31: (RUN_ID, "ticks:900")}
-    if new_start is None:
-        (entry / "stat").unlink()
-    else:
-        (entry / "stat").write_bytes(_stat(31, "S", 31, new_start))
-    sent: list[tuple[int, int]] = []
-    closed: list[int] = []
-    monkeypatch.setattr(
-        procid,
-        "os",
-        SimpleNamespace(
-            pidfd_open=lambda _pid: 7,
-            close=closed.append,
-            kill=lambda pid, sig: sent.append((pid, sig)),
-        ),
-    )
-    monkeypatch.setattr(
-        procid, "signal", SimpleNamespace(pidfd_send_signal=lambda fd, sig: sent.append((fd, sig)))
-    )
-    monkeypatch.setattr(procid, "pidfd_supported", lambda: pidfd)
-    assert not procid.signal_ours(31, scan.pids[31][1], signal.SIGTERM)
-    assert sent == []
-    assert closed == ([7] if pidfd else [])
-
-
-@linux_only
-@pytest.mark.parametrize("pidfd", [True, False], ids=["pidfd", "no-pidfd"])
-def test_the_ladder_stops_a_setsid_escape_that_ignores_term(
-    monkeypatch: pytest.MonkeyPatch, pidfd: bool
-) -> None:
-    """A real `setsid` child carrying the cookie and ignoring TERM is outside the leader's
-    group, so a group kill misses it; the ladder finds it by its cookie and KILLs it."""
-    if pidfd and not procid.pidfd_supported():
-        pytest.skip("this Python or kernel has no pidfd")
-    monkeypatch.setattr(procid, "pidfd_supported", lambda: pidfd)
-    mine = procid.cookie("realladder", RUN_ID)
-    escape = (
-        "import os,signal,time;os.setsid();signal.signal(signal.SIGTERM,signal.SIG_IGN);"
-        "print(os.getpid(),flush=True);time.sleep(30)"
-    )
-    env = {**os.environ, procid.COOKIE_ENV: mine}
-    child = subprocess.Popen([sys.executable, "-c", escape], env=env, stdout=-1)
-    try:
-        assert child.stdout is not None and int(child.stdout.readline()) == child.pid
-
-        def members() -> dict[int, str]:
-            scan = procid.ours(mine)
-            assert scan is not None
-            return {pid: start for pid, (_, start) in scan.pids.items()}
-
-        asyncio.run(runner_adapters.stop_ladder(2**22 + 3, "ticks:1", 0.3, members=members))
-        assert child.wait(5) == -signal.SIGKILL
-    finally:
-        child.kill()
-        child.wait()
-        assert child.stdout is not None
-        child.stdout.close()
-
-
-@pytest.mark.parametrize("error", [errno.ENOENT, errno.ESRCH, errno.EIO, errno.EMFILE, errno.EPERM])
-def test_only_disappearance_errors_prove_a_scanned_pid_gone(
-    monkeypatch: pytest.MonkeyPatch, error: int
-) -> None:
-    """O, DL-431: unreadable stat is unknown; only ENOENT/ESRCH proves disappearance."""
-    import builtins
-
-    def refused(*_args: object, **_kw: object) -> None:
-        raise OSError(error, "synthetic stat failure")
-
-    monkeypatch.setattr(builtins, "open", refused)
-    if error in (errno.ENOENT, errno.ESRCH):
-        assert procid.scanned_process_gone(42, "ticks:1")
-    else:
-        with pytest.raises(OSError) as found:
-            procid.scanned_process_gone(42, "ticks:1")
-        assert found.value.errno == error
-
-
-@pytest.mark.parametrize(
-    ("state", "token", "gone"),
-    [("S", "ticks:99", False), ("S", "ticks:98", True), ("Z", "ticks:99", True)],
-)
-def test_successful_stat_proves_reuse_or_zombie_but_keeps_matching_live_pid(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str, token: str, gone: bool
-) -> None:
-    """O, DL-431: a successful token/state reading can prove reuse or an exited target."""
-    _proc(tmp_path, 42, environ=b"", stat=_stat(42, state, 42, 99))
-    monkeypatch.setattr(procid, "_PROC", str(tmp_path))
-    assert procid.scanned_process_gone(42, token) is gone

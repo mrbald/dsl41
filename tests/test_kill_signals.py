@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from dsl41 import runner_procid
+from dsl41 import runner_procid, runner_stops
 from dsl41.ir import lower_source
 from dsl41.oracle import Oracle
 from dsl41.oracle_state import Event
@@ -260,8 +260,8 @@ def test_cli_kill_signals_end_to_end(
     TERMINATED."""
     command, ready, log = signal_command(short_root)
     sent: list[int] = []
-    for name in ("signal_ours", "killpg_quiet"):
-        monkeypatch.setattr(runner_procid, name, lambda *args, **_kw: sent.append(args[-1]))
+    monkeypatch.setattr(runner_procid, "killpg_quiet", lambda *args, **_kw: sent.append(args[-1]))
+    monkeypatch.setattr(runner_stops, "_signal_each", lambda *args: sent.append(args[-1]))
 
     async def scenario():
         root = short_root / "run"

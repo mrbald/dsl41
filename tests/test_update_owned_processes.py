@@ -72,7 +72,6 @@ def _observed(
     engine.adopt_attempt(AttemptFacts(attempt, job, 1, 1, spool, env))
     engine._restored.discard(attempt)  # dispatched by this engine, not found by a restart
     engine.stops.scan_available = True
-    engine.stops.note_boot(spawn)
     engine.attempts.spawn_recorded(attempt, spawn)
     return attempt, task
 
