@@ -138,7 +138,7 @@ Events within 2 minutes of either end of the window are not compared.
 | The median of those launch lags | 0 to 6 s |
 | A start the engine made from another job's status | a lag of 0 to 15 s |
 | A must alarm, a `term_run_time` kill, at their stamped deadline | the same second |
-| The kill's `outcome` record and the wrapper's status in it | an `oracle_kill` stop; signaled 0 to 6 s after the deadline |
+| The kill's `outcome` record and the wrapper's status in it | an `oracle_kill` stop; the wrapper's `terminated` with cause `kill requested`, and the command's `observed` end a signal 0 to 6 s after the deadline |
 | Each run's end status | equal |
 | Each scheduler tick in the two journals | admitted in both, or dropped at resume |
 

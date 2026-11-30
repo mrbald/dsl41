@@ -158,6 +158,22 @@ def _prove(engine: Engine, attempt: str = RUN_ID) -> None:
         assert engine.stops.left(PGID, "t", attempt).alive
 
 
+def test_no_scan_is_made_where_none_can_decide(tmp_path: Path) -> None:
+    """spec-restart §3: where the cookie cannot be read (off Linux, `scan_available` false)
+    the restart's reading makes no scan and answers None, on every host."""
+
+    async def scenario() -> None:
+        engine = _engine(tmp_path)
+        try:
+            engine.stops.scan_available = False
+            assert engine.stops.scan() is None
+        finally:
+            await engine.shutdown()
+            _close(engine)
+
+    asyncio.run(scenario())
+
+
 def test_what_is_left_is_the_group_and_the_cookie(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

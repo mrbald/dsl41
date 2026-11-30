@@ -20,7 +20,9 @@ with the rehearsal over the same window:
 - an engine timer (a must alarm, a `term_run_time` kill) matches to the
   second; it too is stamped at the computed deadline. A kill's `outcome`
   record must be an `oracle_kill` stop, and the wrapper's status in it must
-  show the command signaled within the tolerance of the deadline;
+  be the stop its `kill` line started (`terminated` with cause `kill requested`, DL-576)
+  with the command's own end in `observed` a signal, within the tolerance of
+  the deadline;
 - each run ends in the same status;
 - a scheduled start the rehearsal makes while the real engine was down is a
   `drop` record in the real journal at the same instant (E9), and a
@@ -39,6 +41,8 @@ from zoneinfo import ZoneInfo
 TRACE = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?) (\S+) (\S+) \[(.*)\]$")
 TERMINAL = ("SUCCESS", "FAILURE", "TERMINATED")
 TIMERS = ("MUST_START_ALARM", "MUST_COMPLETE_ALARM")
+#: the wrapper record's cause for a stop its `kill` line started (wrapper protocol, DL-575)
+KILL_REQUESTED = "kill requested"
 
 
 @dataclass(frozen=True)
@@ -221,8 +225,11 @@ def kill_rows(
     tolerance: timedelta,
 ) -> list[Row]:
     """A row per `term_run_time` kill: the job's `outcome` record is an
-    `oracle_kill` stop, and the wrapper's status in it shows the command
-    signaled 0 to `tolerance` after the deadline."""
+    `oracle_kill` stop, and the wrapper's status in it is the stop its `kill`
+    line started, `terminated` with cause `kill requested`, whose `observed`
+    end of the command is a signal, 0 to `tolerance` after the deadline
+    (DL-575, DL-576). A command that ended by itself, or that a signal did
+    not end, fails."""
     rows = []
     kills = []
     for record in records:
@@ -241,6 +248,8 @@ def kill_rows(
             problem = "no wrapper end (status.ended_at missing or invalid)"
         if problem is None and isinstance(status, dict) and status.get("wrapper_outcome") is None:
             problem = "missing status.wrapper_outcome"
+        if problem is None and isinstance(status, dict) and status.get("observed") is None:
+            problem = "missing status.observed"
         if record.get("job") is None:
             rows.append(_record_failure("kill applied", record, problem or "missing job"))
             continue
@@ -272,8 +281,19 @@ def kill_rows(
         status = found[2]["status"]
         assert isinstance(status, dict)
         outcome = status.get("wrapper_outcome")
-        ok = found[2].get("outcome") == "stopped" and outcome == "signaled" and late <= tolerance
-        got = f"run {found[2]['run_number']}: {found[2]['outcome']}; {outcome} +{late.total_seconds():.1f}s"
+        observed = status.get("observed")
+        ended_by = observed.get("outcome") if isinstance(observed, dict) else None
+        ok = (
+            found[2].get("outcome") == "stopped"
+            and outcome == "terminated"
+            and status.get("cause") == KILL_REQUESTED
+            and ended_by == "signaled"
+            and late <= tolerance
+        )
+        got = (
+            f"run {found[2]['run_number']}: {found[2]['outcome']}; {outcome}"
+            f" ({status.get('cause')}), {ended_by} +{late.total_seconds():.1f}s"
+        )
         rows.append(Row("kill applied", timer.job, want, got, ok))
     rows += [
         _record_failure("kill applied", record, problem)

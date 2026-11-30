@@ -685,10 +685,12 @@ def test_dst_drill_the_median_launch_catches_a_clock_that_makes_every_launch_lat
 
 def _outcome(**changes: object) -> dict[str, object]:
     """An `outcome` record of the kill at 01:03:00: the engine's `oracle_kill`
-    stop and the wrapper's status, signaled 1.2 s after the deadline."""
+    stop and the wrapper's status, the stop its `kill` line started, with the
+    command signaled 1.2 s after the deadline (DL-576)."""
     status = {
-        "wrapper_outcome": "signaled",
-        "signal": 15,
+        "wrapper_outcome": "terminated",
+        "cause": "kill requested",
+        "observed": {"outcome": "signaled", "signal": 2},
         "ended_at": "2026-03-29T01:03:01.2+00:00",
     }
     record: dict[str, object] = {
@@ -714,6 +716,8 @@ def _status(**changes: object) -> dict[str, object]:
         ([_outcome(cause="operator")], False),
         ([_outcome(job="DD_OTHER")], False),
         ([_outcome(**_status(wrapper_outcome="exited"))], False),
+        ([_outcome(**_status(cause="parent lost"))], False),
+        ([_outcome(**_status(observed={"outcome": "exited", "exit_code": 0}))], False),
         ([_outcome(**_status(ended_at="2026-03-29T01:03:20+00:00"))], False),
         ([_outcome(**_status(ended_at="2026-03-29T01:03:06+00:00"))], True),
         ([_outcome(**_status(ended_at="2026-03-29T01:03:06.5+00:00"))], False),
@@ -737,7 +741,7 @@ def test_dst_drill_complete_kill_record_requires_a_stopped_outcome() -> None:
         "kill applied",
         "DD_KILL",
         "signaled +0..6s",
-        "run 1: unobservable; signaled +1.2s",
+        "run 1: unobservable; terminated (kill requested), signaled +1.2s",
         False,
     )
 
@@ -755,10 +759,12 @@ def test_dst_drill_unobservable_kill_is_a_failed_row(status: object) -> None:
     assert "run 1" in row.got and "unobservable" in row.got and "wrapper end" in row.got
 
 
-@pytest.mark.parametrize("missing", ["job", "run_number", "outcome", "ended_at", "wrapper_outcome"])
+@pytest.mark.parametrize(
+    "missing", ["job", "run_number", "outcome", "ended_at", "wrapper_outcome", "observed"]
+)
 def test_dst_drill_incomplete_kill_outcome_is_a_failed_row(missing: str) -> None:
     record = _outcome()
-    if missing in ("ended_at", "wrapper_outcome"):
+    if missing in ("ended_at", "wrapper_outcome", "observed"):
         status = record["status"]
         assert isinstance(status, dict)
         del status[missing]
