@@ -20,11 +20,10 @@ Record kinds (`Record.kind`) and what each payload holds:
 - `dispatch_pending`: a start decision the engine did not dispatch (`event: pending`), and its
   discharge (`event: discharged`).
 - `outcome`: an attempt's end and how it was observed: `natural`, `spawn_failed`, `stopped` or
-  `unobservable`, with the STATUS fields the adapter's result maps to; `ladder: running` while
-  the cleanup of its group is not done.
+  `unobservable`, with the STATUS fields the adapter's result maps to.
 - `follow_up`: the plan the interruption rule chose for one outcome (`event: plan`), appended
-  with the outcome; each step's done mark (`event: done`), appended with the step's effect; and
-  `event: ladder_done` once the group of an outcome with `ladder: running` is gone.
+  with the outcome; and each step's done mark (`event: done`), appended with the step's
+  effect.
 - `drop`: a scheduler tick missed across downtime (E9).
 - `preflight`: the ss8 WARN items the engine started under.
 - `config`: a configuration rev the engine applied (`event: applied`), with, for an update,
@@ -649,8 +648,7 @@ def _wire_size(wire: Mapping[str, Any]) -> int:
 
 @dataclass(frozen=True)
 class OpenAttempt:
-    """A dispatched attempt the store has not closed: no `outcome` yet, or one committed while
-    the cleanup of its group was not done (`closing`)."""
+    """A dispatched attempt the store has not closed: no `outcome` yet."""
 
     attempt: str
     job: str
@@ -666,13 +664,6 @@ class OpenAttempt:
     #: (`engine_stop`, `update_stop`, `oracle_kill`), from the drain's and the shutdown's
     #: records; the restart adopts the attempt with it (DL-426)
     stop: str | None = None
-    #: its outcome is committed while its ladder still runs: it leaves the table only with the
-    #: ladder's end (`follow_up` `ladder_done`), and a restart finishes the ladder first
-    closing: bool = False
-    #: a closing attempt's committed outcome (`natural`, `stopped`, ...): a `natural` one's
-    #: ladder is a leak's, which `process-leak=leak` leaves alone; None in a snapshot older
-    #: than this field, read as a stop's
-    outcome: str | None = None
     dispatch: dict[str, Any] = field(default_factory=dict)
 
 
@@ -743,13 +734,7 @@ class OpenTable:
                 self.pending.pop(body["discharges"], None)
         elif record.kind == "outcome":
             attempt_id = str(body["attempt"])
-            held = self.attempts.get(attempt_id)
-            if body.get("ladder") == "running" and held is not None:
-                self.attempts[attempt_id] = replace(
-                    held, closing=True, outcome=str(body.get("outcome"))
-                )
-            else:
-                self.attempts.pop(attempt_id, None)
+            self.attempts.pop(attempt_id, None)
             self._ended = {attempt_id: outcome_end(body)}
         elif record.kind == "engine" and body.get("event") in _STOP_RECORDS:
             self._note_stops(body)
@@ -796,9 +781,6 @@ class OpenTable:
 
     def _note_follow_up(self, seq: int, body: Mapping[str, Any]) -> None:
         attempt = str(body["attempt"])
-        if body.get("event") == "ladder_done":  # written only for a closing attempt
-            self.attempts.pop(attempt, None)
-            return
         if body.get("event") == "plan":
             steps = [dict(step) for step in body.get("steps") or ()]
             if steps:
@@ -843,8 +825,6 @@ class OpenTable:
                     "env": dict(a.env),
                     "after": a.after,
                     "stop": a.stop,
-                    "closing": a.closing,
-                    "outcome": a.outcome,
                     "dispatch": dict(a.dispatch),
                 }
                 for a in sorted(self.attempts.values(), key=lambda a: a.seq)
@@ -936,8 +916,6 @@ class OpenTable:
                 env=dict(a["env"]),
                 after=a.get("after"),
                 stop=a.get("stop"),
-                closing=bool(a.get("closing")),
-                outcome=a.get("outcome"),
                 dispatch=dict(body),
             )
         for p in payload.get("pending") or ():
@@ -1604,12 +1582,6 @@ def discharged_record(pending: int, at: datetime) -> Record:
         None,
         {"event": "discharged", "pending": pending, "dispatch": None},
     )
-
-
-def ladder_done_record(attempt: str, at: datetime) -> Record:
-    """An attempt whose outcome was committed while its ladder ran: the ladder has ended and the
-    group is gone, so the attempt leaves the open table (DL-426)."""
-    return Record(at, "follow_up", None, None, {"event": "ladder_done", "attempt": attempt})
 
 
 def follow_up_done(attempt: str, step: int, seq: int | None, at: datetime) -> Record:

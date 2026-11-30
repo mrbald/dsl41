@@ -15,7 +15,6 @@ from reload_fixtures import prepare_estate, write_config
 
 import asyncio
 import json
-import signal
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -200,8 +199,6 @@ def test_config_applied_records_the_settled_follow_up(
                 row = engine.oracle.store.job["j"]
                 assert (row.status, row.run_number) == ("RUNNING", 2)
             engine.attempts.status_recorded(RUN_ID, SIGNALED)
-            await engine.attempts.join()
-            await asyncio.sleep(0)  # DL-431: the queued ladder-done callback releases the stop.
             await engine.run_until_quiescent(engine.clock.now())
             [applied] = [
                 c for c in _kinds(tmp_path, "config") if c["event"] == "applied" and "token" in c
@@ -222,61 +219,6 @@ def test_config_applied_records_the_settled_follow_up(
             _close(engine)
 
     asyncio.run(scenario())
-
-
-@pytest.mark.parametrize("case", ["record-mid-ladder", "record-after-the-kill-with-a-survivor"])
-def test_the_update_applies_only_once_each_stop_is_finished(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
-) -> None:
-    """DL-431: a stop is finished when its ladder is done and a reading finds nothing of it
-    left. A record that lands while the ladder runs, or after the KILL with a survivor the
-    held poll then KILLs, leaves the update STOPPING until that is so; only then does it
-    apply."""
-    box = _Procs(monkeypatch, p4194311=(PGID, True, True), p51=(PGID, False, True))
-    box.tokens[PGID] = "t"
-    if case == "record-after-the-kill-with-a-survivor":
-
-        def fork_after_the_kill(pid: int, sig: int) -> None:
-            if (pid, sig) == (PGID, signal.SIGKILL):
-                box.procs[77] = (PGID, True, True)
-
-        box.on_signal = fork_after_the_kill
-    seen: list[object] = []
-
-    async def scenario() -> None:
-        engine = _engine(tmp_path, _jil({"j": "sleep 30"}))
-        engine.inject(Event(at=T0, kind="FORCE_STARTJOB", payload={"job": "j"}))
-        await engine.run_until_quiescent(T0)
-        _adopt(engine, "j", RUN_ID, PGID)
-        _estate(tmp_path, _jil({"j": "sleep 31"}))
-        answer = await _request(engine, _plan(engine, tmp_path))
-        assert isinstance(answer.decision, Admitted)
-        if case == "record-mid-ladder":
-            await asyncio.sleep(0)  # the ladder has TERMed and waits out its grace
-            engine.attempts.status_recorded(RUN_ID, SIGNALED)
-            seen.append(engine.update.stopping)
-            await engine.attempts.join()
-        else:
-            await engine.attempts.join()
-            engine.attempts.status_recorded(RUN_ID, SIGNALED)
-            await engine.attempts.join()
-            seen.append(engine.update.stopping)
-            engine.stops._look()  # KILLs the survivor
-            seen.append(engine.update.stopping)
-            engine.stops._look()  # nothing left: the stop is finished
-        seen.append(engine.update.stopping)  # the end is a queued step of the single writer
-        await engine.run_until_quiescent(engine.clock.now())
-        seen.append(engine.update.stopping)
-        seen.append(engine.config_rev)
-        await engine.shutdown()
-        _close(engine)
-
-    asyncio.run(scenario())
-    stopping = [True] if case == "record-mid-ladder" else [True, True]
-    assert seen == [*stopping, True, False, 2]
-    assert box.procs == {}
-    order = [(k, b.get("event"), b.get("job")) for _, k, b in rows(tmp_path / "run")]
-    assert order.index(("outcome", None, "j")) > order.index(("config", "applied", None), 1)
 
 
 def test_an_interruption_of_a_newly_marked_job_waits_for_the_applied_marked_set(
@@ -302,11 +244,9 @@ def test_an_interruption_of_a_newly_marked_job_waits_for_the_applied_marked_set(
         assert isinstance(answer.decision, Admitted) and answer.decision.stop_set == ("j",)
         engine.attempts.stop(OTHER_ID, "wrapper_lost")
         engine.attempts.status_recorded(OTHER_ID, SIGNALED)
-        await engine.attempts.join()
         seen.append([p["job"] for p in _kinds(tmp_path, "follow_up") if p["event"] == "plan"])
         seen.append(engine.update.stopping)
         engine.attempts.status_recorded(RUN_ID, SIGNALED)
-        await engine.attempts.join()
         await engine.run_until_quiescent(engine.clock.now())
         seen.append(engine.oracle.store.job["b"].on_hold)
         await engine.shutdown()
@@ -477,39 +417,66 @@ def test_runs_reads_each_run_under_the_configuration_it_ran_under(tmp_path: Path
 # ---------------------------------------------------------------- round 2: one settlement rule
 
 
-def _park_ladders(
-    monkeypatch: pytest.MonkeyPatch, survivor: bool = False
-) -> tuple[asyncio.Event, asyncio.Event]:
-    """Every stop ladder waits for `release`; `entered` is set once one waits. The test releases
-    it after it has looked. `j`'s command (group `PGID`) reads alive until the release, so a
-    restart's reading finds it and its cleanup runs the ladder (spec-restart §4, §5). With
-    `survivor`, something of it outlives the KILL, which the held poll later finds gone."""
-    from dsl41 import runner_stops
-
-    entered, release = asyncio.Event(), asyncio.Event()
-
-    async def ladder(_self: Any, _pgid: int, _token: str, _grace: float) -> None:
-        entered.set()
-        await release.wait()
-
-    async def outlives(_self: Any, _pgid: int, _token: str, _grace: float) -> bool:
-        return survivor
-
-    def alive(_self: Any, pgid: int, _token: str) -> bool:
-        return pgid == PGID and not release.is_set()
-
-    monkeypatch.setattr(runner_stops.EngineStops, "ladder", ladder)
-    monkeypatch.setattr(runner_stops.EngineStops, "outlives", outlives)
-    monkeypatch.setattr(runner_stops.EngineStops, "command_alive", alive)
-    return entered, release
-
-
-def test_an_attempt_ended_before_the_admission_still_cleaning_holds_the_update(
+def test_a_command_that_traps_term_and_exits_0_during_an_update_s_stop_ends_with_the_stop(
     tmp_path: Path,
 ) -> None:
-    """A command records its end while its selected stop ladder still owns a child.
-    An update admitted then waits for cleanup before applying (DL-431, DL-491).
-    """
+    """DL-576 rule 5, on real processes: the update closes the wrapper's pipe, the wrapper
+    sends TERM, and the command traps it and exits 0. The record is `terminated / parent
+    lost` with the exit inside `observed`; the outcome is the stop's, `update_stop`, never a
+    natural SUCCESS, and the job reruns under the new revision."""
+    from dsl41.runner_adapters import LocalCommandAdapter
+    from dsl41.runner_clock import RealClock
+    from test_engine_stops import _script
+    from test_update_wiring import TIMEOUT_S, _finish, _until
+
+    ready = tmp_path / "ready"
+    command = _script(
+        tmp_path, "trapper", f"trap 'exit 0' TERM\ntouch {ready}\nsleep 30 &\nwait $!\n"
+    )
+    estate = prepare_estate(_estate(tmp_path, _jil({"j": command})))
+    run_root = tmp_path / "run"
+
+    async def scenario() -> None:
+        engine = start_run(
+            estate.catalog,
+            run_root,
+            clock=RealClock(),
+            adapters={"CMD": LocalCommandAdapter(grace_seconds=5.0)},
+            hold_open=True,
+            source_capture=main.encoded_parts(estate),
+            launched=main.profile_of(estate),
+        )
+        loop = asyncio.create_task(engine.run_until_quiescent(datetime.max))
+        try:
+            engine.inject(Event(at=engine.clock.now(), kind="FORCE_STARTJOB", payload={"job": "j"}))
+            await _until(ready.exists)
+            _estate(tmp_path, _jil({"j": _script(tmp_path, "changed", "exit 0\n")}))
+            request = UpdateRequest(_plan(engine, tmp_path), 1, engine.baseline_id, "u1")
+            answer = await engine.request_update(request)
+            assert isinstance(answer.decision, Admitted) and answer.decision.stop_set == ("j",)
+            assert answer.applied is not None
+            async with asyncio.timeout(TIMEOUT_S):
+                applied = await answer.applied
+            assert applied["rev"] == 2 and applied["stopped"] == [["j", "rerun"]]
+        finally:
+            await _finish(engine, loop)
+
+    asyncio.run(scenario())
+    first = _kinds(tmp_path, "outcome")[0]
+    assert (first["outcome"], first["cause"]) == ("stopped", "update_stop")
+    status = first["status"]
+    assert (status["wrapper_outcome"], status["cause"]) == ("terminated", "parent lost")
+    assert status["observed"] == {"outcome": "exited", "exit_code": 0}
+
+
+def test_a_command_that_exited_inside_a_killjob_s_sequence_holds_the_update_until_its_end(
+    tmp_path: Path,
+) -> None:
+    """DL-576: a KILLJOB writes its `kill` line, and the command's leader exits on its TERM
+    while a child that ignores TERM keeps the group alive. The wrapper's sequence goes on to its
+    KILL five seconds later and records only then, so the attempt is still STOPPING when an
+    update is admitted: the update waits for the wrapper's end and applies once, after the
+    outcome (DL-431, DL-491)."""
     import shlex
     import sys
 
@@ -520,14 +487,13 @@ def test_an_attempt_ended_before_the_admission_still_cleaning_holds_the_update(
     from test_engine_stops_cookie import _kill
     from test_update_wiring import TIMEOUT_S, _finish, _until
 
-    ready, termed, release = (tmp_path / name for name in ("ready", "termed", "release"))
+    ready, termed = (tmp_path / name for name in ("ready", "termed"))
     childfile = tmp_path / "child"
     program = tmp_path / "command.py"
     program.write_text(
         "import signal, sys, time\nfrom pathlib import Path\n"
         "def stop(*_):\n"
         f"    Path({str(termed)!r}).touch()\n"
-        f"    while not Path({str(release)!r}).exists(): time.sleep(0.01)\n"
         "    sys.exit(0)\n"
         "signal.signal(signal.SIGTERM, stop)\n"
         f"Path({str(ready)!r}).touch()\n"
@@ -576,32 +542,27 @@ def test_an_attempt_ended_before_the_admission_still_cleaning_holds_the_update(
                         )
                     )
                     await _until(lambda: engine.oracle.store.job["j"].status == "RUNNING")
-                    release.touch()
-                    await _until(lambda: bool(_kinds(tmp_path, "outcome")))
-                    assert _kinds(tmp_path, "outcome")[0]["ladder"] == "running"
+                    assert not _kinds(tmp_path, "outcome")  # the wrapper's KILL is to come
                     answer = await engine.request_update(request)
                     assert isinstance(answer.decision, Admitted) and answer.decision.stop_set == (
                         "j",
                     )
                     assert engine.update.stopping and engine.config_rev == 1
                     assert answer.applied is not None and not answer.applied.done()
-                    childfile.with_suffix(".exit").touch()
             except TimeoutError as exc:
                 raise AssertionError(
-                    "selected-stop update admission and child release exceeded 3 s, "
-                    "before the ladder's 5 s KILL"
+                    "the update's admission exceeded 3 s, before the wrapper's 5 s KILL"
                 ) from exc
             async with asyncio.timeout(TIMEOUT_S):
                 applied = await answer.applied
             assert applied["rev"] == engine.config_rev == 2 and not engine.update.stopping
             order = [(k, b.get("event")) for _, k, b in rows(run_root)]
             intent = order.index(("config", "intent"))
-            assert intent < order.index(("follow_up", "ladder_done"))
-            assert order.index(("follow_up", "ladder_done")) < order.index(
-                ("config", "applied"), intent
+            # the outcome is kept for the application, which comes at the wrapper's end
+            assert (
+                intent < order.index(("config", "applied"), intent) < order.index(("outcome", None))
             )
         finally:
-            release.touch()
             childfile.with_suffix(".exit").touch()
             await _finish(engine, loop)
 
@@ -799,90 +760,6 @@ def test_a_plan_without_its_estate_directory_is_refused_stale(
     [answer] = seen
     assert answer.code == "stale_plan" and "predates this engine" in str(answer.error)
     assert [c["event"] for c in _kinds(tmp_path, "config")] == ["applied"]
-
-
-@pytest.mark.parametrize("closing", [False, True], ids=["running-ladder", "closing-attempt"])
-def test_a_restart_starts_with_the_update_stopping_and_applies_it_as_a_loop_step(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, closing: bool
-) -> None:
-    """The fold restores the update and nothing waits for it: the engine starts with the
-    update STOPPING and its filter holding while `j`'s stop is not finished (the cleanup's
-    ladder on its command, parked; or, for an attempt whose cleanup the crash cut short, a
-    survivor of that ladder, held). A job of the plan the oracle starts waits
-    `dispatch_pending`; a job outside it runs. Once the stop is finished, the update applies as
-    a step of the loop, before any dispatch of a plan job; a closing attempt's rerun plan
-    dispatches exactly one replacement, after it (spec-restart §6, DL-432)."""
-    from dsl41.runner_startup import resume_run
-
-    run_root, attempt = _crashed_update(tmp_path, closing=closing, idle=True)
-    _Procs(monkeypatch)
-    entered, release = _park_ladders(monkeypatch, survivor=closing)
-    seen: dict[str, Any] = {}
-
-    def order() -> list[tuple[str, Any, Any, Any]]:
-        return [(k, b.get("event"), b.get("job"), b.get("ordinal")) for _, k, b in rows(run_root)]
-
-    async def restart() -> None:
-        engine = await resume_run(
-            prepare_estate(tmp_path / "estate").catalog,
-            run_root,
-            clock=VirtualClock(start=T0 + timedelta(minutes=1)),
-            adapters={"CMD": FakeAdapter(default=None)},
-            settings=EngineSettings(grace_term_s=0.05, grace_kill_s=0.1),
-        )
-        # the catch-up runs in the loop; quiescence waits for the parked ladder
-        loop = asyncio.ensure_future(engine.run_until_quiescent(engine.clock.now()))
-        async with asyncio.timeout(30):
-            await entered.wait()
-            if closing:
-                release.set()  # the ladder ends: something is left, and held
-                await loop
-                loop = asyncio.ensure_future(engine.run_until_quiescent(engine.clock.now()))
-            seen["view"] = engine.update.view()
-            for job in ("p", "u"):
-                at = engine.clock.now()
-                engine.inject(Event(at=at, kind="FORCE_STARTJOB", payload={"job": job}))
-            while not [o for o in order() if o[0] == "dispatch" and o[2] == "u"]:
-                await asyncio.sleep(0.01)
-            seen["before"] = order()
-            if closing:
-                engine.stops._look()  # the held poll finds nothing left: the stop is finished
-            else:
-                release.set()
-            seen["queued"] = engine.update.stopping  # the end waits for its loop step
-            await loop
-        await engine.run_until_quiescent(engine.clock.now())
-        seen["after"] = order()
-        seen["rev"] = engine.config_rev
-        await engine.shutdown()
-        _close(engine)
-
-    asyncio.run(restart())
-    assert seen["view"] is not None and seen["view"]["stopping"] == ["j"]
-    before = seen["before"]
-    intent = before.index(("config", "intent", None, None))
-    assert ("config", "applied", None, None) not in before[intent:]
-    assert ("dispatch_pending", "pending", "p", None) in before[intent:]
-    assert not [o for o in before[intent:] if o[0] == "dispatch" and o[2] in ("j", "p")]
-    assert [o for o in before[intent:] if o[0] == "dispatch" and o[2] == "u"]
-    assert seen["queued"] is True and seen["rev"] == 2
-    after = seen["after"]
-    applied = after.index(("config", "applied", None, None), intent)
-    if closing:
-        [closed] = [
-            i
-            for i, (_, kind, body) in enumerate(rows(run_root))
-            if kind == "follow_up"
-            and body.get("event") == "ladder_done"
-            and body.get("attempt") == attempt
-        ]
-        assert closed < applied
-    plan_jobs = [
-        i for i, o in enumerate(after) if i > intent and o[0] == "dispatch" and o[2] in ("j", "p")
-    ]
-    assert plan_jobs and min(plan_jobs) > applied  # no plan job before the application
-    replacements = [o for o in after[intent:] if o[0] == "dispatch" and o[2] == "j"]
-    assert replacements == [("dispatch", None, "j", 2)]  # exactly one, the rerun's
 
 
 @pytest.mark.parametrize("look", [True, False], ids=["first-look", "no-look"])
@@ -1210,7 +1087,6 @@ def test_a_run_keeps_the_rev_it_opened_under_when_its_replacement_runs_under_the
         answer = await _request(engine, _plan(engine, tmp_path))
         assert isinstance(answer.decision, Admitted)
         engine.attempts.status_recorded(RUN_ID, SIGNALED)
-        await engine.attempts.join()
         await engine.run_until_quiescent(engine.clock.now())  # applies; the rerun dispatches
         assert engine.journal is not None
         store = engine.journal.store
@@ -1364,7 +1240,7 @@ def test_live_update_selects_the_attempt_of_each_admitted_run(
             )
             assert selected == [("a", 3), ("b", 5)]
             assert update._attempts == {"a": "a-attempt", "b": None}
-            assert update._cleaning == {} and update._moved == {"b"}
+            assert update._moved == {"b"}
             assert update._held == {"a", "b"} and update._admitted == admitted
             assert update.tier is not None and update.tier.state == "IDLE"
         finally:
@@ -1400,9 +1276,7 @@ def test_resumed_update_selects_intent_attempts_and_waits_only_for_open_commands
             table = engine.journal.open.attempts
             for job in ("a", "b", "w"):
                 attempt = f"intent-{job}"
-                table[attempt] = OpenAttempt(
-                    attempt, job, 3, 1, None, 1, T0.isoformat(), closing=job in ("b", "w")
-                )
+                table[attempt] = OpenAttempt(attempt, job, 3, 1, None, 1, T0.isoformat())
 
             def no_live_selection(*_args: object) -> None:
                 pytest.fail("resume must select the intent's attempts")
@@ -1430,7 +1304,7 @@ def test_resumed_update_selects_intent_attempts_and_waits_only_for_open_commands
             }
             assert update.tier is not None and update.tier.open == {"a", "b"}
             assert update.tier.state == "STOPPING" and update.holds("w")
-            assert update._cleaning == {"intent-b": "b"} and update._moved == {"b"}
+            assert update._moved == {"b"}
             assert list(engine.journal.store.read_from(0)) == before
             assert update._answer is not None and not update._answer.applied.done()
         finally:

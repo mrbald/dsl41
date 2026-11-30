@@ -7,12 +7,11 @@ import contextlib
 import json
 import os
 import signal
-import subprocess
 import sys
 from datetime import datetime
 
 import pytest
-from test_engine_stops import GRACE, TIMEOUT_S, _finish, _script, _spawned, _start, _until
+from test_engine_stops import TIMEOUT_S, _finish, _script, _spawned, _until
 from test_engine_stops_cookie import _kill, _live, _written, linux_only
 from test_runner_lifecycle import proc_state
 from test_live_engine_branches import (
@@ -20,13 +19,11 @@ from test_live_engine_branches import (
     _config,
     _job,
     _kill_engine,
-    _ladder_done,
     _records,
 )
 
 from dsl41 import main_config as main
-from dsl41 import runner_adapters, runner_procid
-from dsl41.oracle_state import Event
+from dsl41 import runner_procid
 from dsl41.runner_adapters import LocalCommandAdapter, read_watch_log
 from dsl41.runner_clock import RealClock
 from dsl41.runner_config import EngineSettings
@@ -136,7 +133,9 @@ def _leader(directory):
 
 @linux_only
 def test_an_update_waits_past_its_first_gone_group_member_before_kill(short_root):
-    """The cookie ladder passes its first, gone member before its surviving member."""
+    """DL-575, DL-576: the update closes the wrapper's pipe; the wrapper's TERM ends the first
+    member, and the survivor that ignores TERM gets the KILL after the grace. The attempt ends
+    only then, and its replacement launches no earlier."""
     childfile = short_root / "child"
     leader_ready = short_root / "leader-ready"
     first_file = short_root / "first"
@@ -178,7 +177,7 @@ def test_an_update_waits_past_its_first_gone_group_member_before_kill(short_root
             await _until(lambda: all((short_root / f"termed.{pid}").exists() for pid in members))
             await _until(lambda: not _live(first))
             assert _live(survivor)
-            assert not _records(root, "outcome") and not _ladder_done(root)
+            assert not _records(root, "outcome")
             await _until(lambda: bool(_records(root, "outcome")))
             assert not any(_live(pid) for pid in members)
             [ended] = _records(root, "outcome")
@@ -199,71 +198,13 @@ def test_an_update_waits_past_its_first_gone_group_member_before_kill(short_root
         _kill(childfile)
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="the non-Linux group reading uses ps")
-def test_a_failed_ps_holds_a_real_stop_and_releases_its_next_start(short_root, monkeypatch):
-    """A command can lose its wrapper during TERM; failed ps cannot prove its group gone."""
-    program = short_root / "command.py"
-    ready = short_root / "ready"
-    program.write_text(
-        "import os, signal, sys\nfrom pathlib import Path\n"
-        "def stop(*_):\n"
-        "    os.kill(os.getppid(), signal.SIGKILL)\n"
-        "    sys.exit(0)\n"
-        "signal.signal(signal.SIGTERM, stop)\n"
-        f"Path({str(ready)!r}).write_text(str(os.getpid()))\n"
-        "while True: signal.pause()\n"
-    )
-    root = short_root / "run"
-    actual_run = subprocess.run
-    failures = []
-    broken = True
-
-    def host_run(args, *a, **kw):
-        if broken and args == ["ps", "-A", "-o", "pgid=,stat="]:
-            failures.append(args)
-            return subprocess.CompletedProcess(args, 1, stdout="", stderr="ps failed")
-        return actual_run(args, *a, **kw)
-
-    async def scenario():
-        nonlocal broken
-        engine = _start(root, _job(f"exec {sys.executable} {program}"), settings=GRACE)
-        loop = asyncio.create_task(engine.run_until_quiescent(datetime.max))
-        try:
-            engine.inject(Event(at=engine.clock.now(), kind="STARTJOB", payload={"job": "j"}))
-            await _written(ready)
-            await _spawned(root, "j")
-            monkeypatch.setattr(runner_adapters.subprocess, "run", host_run)
-            engine.inject(
-                Event(
-                    at=engine.clock.now(),
-                    kind="KILLJOB",
-                    payload={"job": "j", "kill_signals": [15, 9]},
-                )
-            )
-            await _until(lambda: bool(engine.held_groups))
-            assert failures and not (root / "runs/j.1/1/status.json").exists()
-            assert not _records(root, "outcome")
-            engine.inject(Event(at=engine.clock.now(), kind="STARTJOB", payload={"job": "j"}))
-            await _until(lambda: bool(_records(root, "dispatch_pending")))
-            assert len(_records(root, "dispatch")) == 1
-            broken = False
-            await _spawned(root, "j", run=2)
-            assert engine.fault is None and not loop.done()
-            assert not engine.held_groups
-            [ended] = _records(root, "outcome")
-            assert ended["outcome"] == "unobservable" and ended["cause"] == "oracle_kill"
-            pending = _records(root, "dispatch_pending")[0]
-            assert pending["run_number"] == 2
-            assert _records(root, "dispatch")[1]["discharges"] is not None
-        finally:
-            broken = False
-            await _finish(engine, loop)
-
-    asyncio.run(scenario())
-
-
-def test_an_exact_update_retry_waits_while_the_restarted_engine_still_stops(short_root):
-    """A real engine death leaves an update intent whose retry joins the resumed stop."""
+def test_an_exact_update_retry_after_an_engine_death_is_answered_with_the_application(
+    short_root,
+):
+    """A real engine death leaves an update intent. The restart ends what the engine left of
+    the stopped command before it serves, and its first look applies the update, since the
+    attempt ended with the engine (DL-576). An exact retry of the request, in this process and
+    over the socket, with `wait` or without, is answered with that one application."""
     childfile = short_root / "child"
     path = _config(short_root, _job(_leader(short_root)))
     root = short_root / "run"
@@ -282,12 +223,14 @@ def test_an_exact_update_retry_waits_while_the_restarted_engine_still_stops(shor
             main.prepare(path).catalog,
             root,
             clock=RealClock(),
-            adapters={"CMD": LocalCommandAdapter(grace_seconds=30)},
-            settings=EngineSettings(grace_term_s=30, grace_kill_s=0.5),
+            adapters={"CMD": LocalCommandAdapter(grace_seconds=0.5)},
+            settings=EngineSettings(grace_term_s=0.5, grace_kill_s=0.5),
             hold_open=True,
         )
+        server = ControlServer(engine, root / "control.sock")
         loop = asyncio.create_task(engine.run_until_quiescent(datetime.max))
         try:
+            await server.start()
             async with asyncio.timeout(TIMEOUT_S):
                 await engine.started.wait()
             [intent] = [b for b in _records(root, "config") if b["event"] == "intent"]
@@ -301,32 +244,47 @@ def test_an_exact_update_retry_waits_while_the_restarted_engine_still_stops(shor
                     )
                 )
             assert retry.decision is not None and list(retry.decision.stop_set) == admitted["stop"]
-            assert retry.application is None and retry.applied is not None
-            assert not retry.applied.done()
-            childfile.with_suffix(".exit").touch()
-            async with asyncio.timeout(TIMEOUT_S):
-                applied = await retry.applied
-            assert applied["rev"] == 2
+            assert retry.applied is not None and retry.applied.done()
+            assert retry.applied.result()["rev"] == 2
+            request = {
+                "v": 5,
+                "cmd": "update",
+                "baseline_id": engine.baseline_id,
+                "request_id": admitted["request_id"],
+            }
+            socket = root / "control.sock"
+            for wait in (False, True):
+                answer = await asyncio.to_thread(
+                    roundtrip, socket, {**request, "wait": wait}, timeout=TIMEOUT_S
+                )
+                assert answer["ok"] and answer["decision"] == "admitted"
+                assert answer["stop"] == admitted["stop"]
+                assert answer["application"]["rev"] == 2
             assert len([b for b in _records(root, "config") if b["event"] == "intent"]) == 1
             await _until(lambda: len(_records(root, "dispatch")) == 2)
             assert _records(root, "dispatch")[1]["after"] == "update_stop"
         finally:
             childfile.with_suffix(".exit").touch()
+            await server.close()
             await _finish(engine, loop)
 
     try:
         asyncio.run(scenario())
     finally:
+        childfile.with_suffix(".exit").touch()
         _kill(childfile)
 
 
-def test_an_exact_update_retry_with_wait_over_the_restarted_engines_socket_waits_for_the_stop(
+def test_an_exact_update_retry_over_the_socket_joins_the_restored_update_still_stopping(
     short_root,
 ):
-    """A real engine death leaves an update intent. The restarted engine runs in this process,
-    so the test sees its control server: over the socket an exact retry is answered with the
-    admission, and one with `wait` is parked by the handler on the application while the stop
-    is still open, then answered with the application once the stop ends (DL-463, DL-432)."""
+    """A real engine death leaves an update intent. `dsl41 run` binds the socket once
+    `resume_run` returns, before the loop takes the catch-up's steps, so an exact retry can
+    meet the restored update still STOPPING (DL-432, DL-463). The barrier is the loop itself:
+    it is not started until both retries are in. Over the socket a retry without `wait` is
+    answered with the admission and no application; one with `wait` is parked by the handler
+    on the application, and once the loop runs, the catch-up's first look applies the update
+    and the parked retry gets the applied revision. The store holds one intent."""
     childfile = short_root / "child"
     path = _config(short_root, _job(_leader(short_root)))
     root = short_root / "run"
@@ -344,8 +302,8 @@ def test_an_exact_update_retry_with_wait_over_the_restarted_engines_socket_waits
             main.prepare(path).catalog,
             root,
             clock=RealClock(),
-            adapters={"CMD": LocalCommandAdapter(grace_seconds=30)},
-            settings=EngineSettings(grace_term_s=30, grace_kill_s=0.5),
+            adapters={"CMD": LocalCommandAdapter(grace_seconds=0.5)},
+            settings=EngineSettings(grace_term_s=0.5, grace_kill_s=0.5),
             hold_open=True,
         )
         server = ControlServer(engine, root / "control.sock")
@@ -370,11 +328,10 @@ def test_an_exact_update_retry_with_wait_over_the_restarted_engines_socket_waits
 
         server._update_answer = recorded_answer  # type: ignore[method-assign]
         server._application_window = recorded_window  # type: ignore[method-assign]
-        loop = asyncio.create_task(engine.run_until_quiescent(datetime.max))
+        loop = None
         try:
-            await server.start()
-            async with asyncio.timeout(TIMEOUT_S):  # a guard against a hang only
-                await engine.started.wait()
+            await server.start()  # as `dsl41 run` does, before the loop runs
+            assert engine.update.stopping and engine.config_rev == 1
             request = {
                 "v": 5,
                 "cmd": "update",
@@ -383,7 +340,7 @@ def test_an_exact_update_retry_with_wait_over_the_restarted_engines_socket_waits
             }
             socket = root / "control.sock"
             retry = await asyncio.to_thread(roundtrip, socket, {**request, "wait": False})
-            assert retry["decision"] == admitted["decision"] == "admitted"
+            assert retry["ok"] and retry["decision"] == admitted["decision"] == "admitted"
             assert retry["stop"] == admitted["stop"] == ["j"]
             assert retry["application"] is None and not parked.is_set()
             waiting = asyncio.ensure_future(
@@ -391,19 +348,18 @@ def test_an_exact_update_retry_with_wait_over_the_restarted_engines_socket_waits
             )
             async with asyncio.timeout(TIMEOUT_S):  # a guard against a hang only
                 await parked.wait()
-            assert engine.update.stopping and engine.config_rev == 1
-            assert (engine.update.view() or {}).get("stopping") == ["j"]
-            assert not waiting.done()
-            childfile.with_suffix(".exit").touch()
+            assert engine.update.stopping and engine.config_rev == 1 and not waiting.done()
+            loop = asyncio.create_task(engine.run_until_quiescent(datetime.max))
             applied = await asyncio.wait_for(waiting, timeout=TIMEOUT_S)
             assert applied["ok"] and applied["decision"] == "admitted"
             assert applied["stop"] == admitted["stop"]
-            assert applied["application"]["rev"] == 2
+            assert applied["application"]["rev"] == 2 and engine.config_rev == 2
             assert len([b for b in _records(root, "config") if b["event"] == "intent"]) == 1
-            assert engine.config_rev == 2
         finally:
             childfile.with_suffix(".exit").touch()
             await server.close()
+            if loop is None:
+                loop = asyncio.create_task(engine.run_until_quiescent(datetime.max))
             await _finish(engine, loop)
 
     try:

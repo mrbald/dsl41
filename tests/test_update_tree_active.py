@@ -21,10 +21,9 @@ from typing import Any
 import pytest
 from reload_fixtures import prepare_estate
 from store_surgery import rows
-from test_engine_stops_cookie import PGID, T0
-from test_update_atomic import _Ladders
-from test_update_owned_processes import KILLJOB, _Box, _killed_by_the_engine, _observed, _teardown
-from test_update_settlement import _close, _engine, _estate
+from test_engine_stops_cookie import PGID, T0, _Procs
+from test_update_owned_processes import KILLJOB, _killed_by_the_engine, _observed
+from test_update_settlement import SIGNALED, _close, _engine, _estate
 
 from dsl41.ir import CatalogIR
 from dsl41.oracle_state import Event
@@ -340,13 +339,11 @@ def test_dl559_the_worker_snapshot_carries_the_names_the_engine_owns(tmp_path: P
 def test_dl559_a_terminal_row_whose_stop_still_runs_is_not_quiet(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """DL-559 rule 4, DL-525: a KILLJOB makes the member `j` TERMINATED at once while the
-    engine's stop of its command still runs, and its box `BX` ends. The engine still owns that
-    process, so the update that adds a member to `BX` is refused by `j`; once the stop is done,
-    the same update is admitted and applies at once."""
-    procs = _Box(monkeypatch)
-    ladders = _Ladders(monkeypatch)
-    ladders.alive.add(PGID)
+    """DL-559 rule 4, DL-525: a KILLJOB makes the member `j` TERMINATED at once while its
+    wrapper still stops its command, and its box `BX` ends. The engine still owns that process,
+    so the update that adds a member to `BX` is refused by `j`; once the wrapper has recorded
+    the end, the same update is admitted and applies at once (DL-576)."""
+    _Procs(monkeypatch)
     old = _box("BX") + _cmd("j", "BX")
     seen: list[object] = []
 
@@ -355,19 +352,18 @@ def test_dl559_a_terminal_row_whose_stop_still_runs_is_not_quiet(
         try:
             await _feed(engine, ("FORCE_STARTJOB", "BX"))
             attempt, wrapper = _observed(engine, "j", PGID)
-            procs.run_id = attempt
-            await _killed_by_the_engine(engine, ladders, attempt, wrapper, KILLJOB)
+            await _killed_by_the_engine(engine, attempt, wrapper, KILLJOB)
             seen.append({name: row.status for name, row in engine.oracle.store.job.items()})
             forecast, answer, token = await _try(engine, tmp_path, old + _cmd("NEW", "BX"))
             _refused(forecast, answer, token, ["j"])
-            await ladders.end(engine, attempt, PGID)
+            engine.attempts.status_recorded(attempt, SIGNALED)
             await engine.run_until_quiescent(T0)
             assert engine.owned_runs() == {}
             forecast, answer, _ = await _try(engine, tmp_path, old + _cmd("NEW", "BX"), "again")
             assert forecast["update_refusal"] is None
             assert isinstance(answer.decision, Admitted) and engine.config_rev == 2
         finally:
-            _teardown(engine, ladders)
+            engine.stops.cancel_all()
             await engine.shutdown()
             _close(engine)
 

@@ -764,7 +764,7 @@ stateDiagram-v2
 
 | Name | Kind | Prose |
 | --- | --- | --- |
-| begin_drain | action | Set the deadline to now plus both graces plus five seconds. Journal the draining record, send `stop` to every unsettled attempt, cancel the file watchers and arm the deadline. |
+| begin_drain | action | Set the deadline to now plus the longest stop sequence, `grace_term_s` for a closed pipe or `kill_s` for a KILLJOB already under way, which the close does not shorten, plus `grace_kill_s` and five seconds (DL-576). Journal the draining record, send `stop` to every unsettled attempt, cancel the file watchers and arm the deadline. |
 | shutdown_during_startup | action | A stop request during the replay: no attempt is live, so there is nothing to drain. Journal `shutdown_during_startup` and exit 0. |
 | deadline_now | action | A second stop request: the deadline is now. The attempts were already told to stop. |
 | clean_shutdown | action | Every attempt settled: record `clean_shutdown` and exit 0. |
@@ -772,7 +772,7 @@ stateDiagram-v2
 
 ## attempt
 
-Clock: logical. Time events: record_timeout (generation).
+Clock: logical.
 
 ```mermaid
 stateDiagram-v2
@@ -791,7 +791,6 @@ stateDiagram-v2
     s1 --> s3 : attempt.04 stop / stop
     s1 --> s0 : attempt.05 exit_recorded / end_from_record
     s3 --> s0 : attempt.06 exit_recorded / end_from_record
-    s3 --> s0 : attempt.07 record_timeout / end_unobservable
     s3 --> s0 : attempt.10 spawn_failed / end_spawn_failed
     s2 --> s0 : attempt.11 exit_recorded / end_from_record
     s2 --> s0 : attempt.12 wrapper_gone / end_unobservable
@@ -810,9 +809,8 @@ stateDiagram-v2
 | attempt.04 | RUNNING | stop |  | stop | STOPPING | external |  |
 | attempt.05 | RUNNING | exit_recorded |  | end_from_record | ENDED | external |  |
 | attempt.06 | STOPPING | exit_recorded |  | end_from_record | ENDED | external |  |
-| attempt.07 | STOPPING | record_timeout |  | end_unobservable | ENDED | external |  |
-| attempt.08 | STOPPING | stop |  | The ladder already runs, the first cause stands. |  | ignored |  |
-| attempt.09 | STOPPING | spawn_recorded |  | stop_attempt |  | internal |  |
+| attempt.08 | STOPPING | stop |  | The wrapper already stops the command, the first cause stands. |  | ignored |  |
+| attempt.09 | STOPPING | spawn_recorded |  | The command started before the stop reached the wrapper, which stops it, the tier keeps the pid and starts nothing (DL-576). |  | ignored |  |
 | attempt.10 | STOPPING | spawn_failed |  | end_spawn_failed | ENDED | external |  |
 | attempt.11 | SPAWNING | exit_recorded |  | end_from_record | ENDED | external |  |
 | attempt.12 | SPAWNING | wrapper_gone |  | end_unobservable | ENDED | external |  |
@@ -832,12 +830,11 @@ stateDiagram-v2
 
 | Name | Kind | Prose |
 | --- | --- | --- |
-| stop | action | Take the stop and keep its cause. One `stop_attempt` intent runs the whole ladder or, before the wrapper launched anything, kills the wrapper. The `record_timeout` timer is armed after the KILL, under a new generation. |
-| stop_attempt | action | The wrapper launched before the stop landed: run the ladder again, on the recorded pgid, with the cause the attempt already holds. The timer moves to a new generation, so the first ladder's timer is stale. |
+| stop | action | Take the stop and keep its cause. One `stop_attempt` intent asks the wrapper to stop the command, or kills a wrapper that has not got its spec line (DL-576). |
 | end_spawn_failed | action | The attempt never ran: outcome `spawn_failed`, with the error text. |
 | end_from_record | action | The wrapper recorded the command's end: the outcome is derived from the record (`outcome_of`). A command that exited before the TERM is `natural`, a record that names a stop or the lifeline is `stopped`, a wrapper that aborted its own launch is `spawn_failed`. |
-| end_unobservable | action | No record: the wrapper is gone, or none came `grace_kill` after the last KILL. Outcome `unobservable`, with the cause of the stop the attempt took, if any. A record that comes later is kept as evidence and does not reopen the attempt. |
-| end_engine_died | action | The engine that ran the attempt died and no record came: outcome `unobservable`, with the cause of the stop the attempt took first, else `engine_death`, or the outcome the restart gives (a quarantine). No ladder runs and no timer is armed (spec-restart §4, DL-433). |
+| end_unobservable | action | No record: the wrapper exited without one. Outcome `unobservable`, with the cause of the stop the attempt took first, else the event's (`WRAPPER_LOST`, DL-576). |
+| end_engine_died | action | The engine that ran the attempt died and no record came: outcome `unobservable`, with the cause of the stop the attempt took first, else `engine_death`, or the outcome the restart gives (a quarantine) (spec-restart §4, DL-433). |
 
 ## update
 

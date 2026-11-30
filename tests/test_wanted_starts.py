@@ -21,10 +21,9 @@ import pytest
 from reload_fixtures import prepare_estate
 from store_surgery import rows
 from test_engine_stops_cookie import PGID, _Procs
-from test_update_atomic import _Ladders
 from test_update_member_holds import SETTINGS, _adapters, _admit, _estate, _fw, _starts
 from test_update_member_holds import _start as _start_estate
-from test_update_owned_processes import _crash, _observed, _started, _teardown
+from test_update_owned_processes import _crash, _observed, _stopping
 from test_update_settlement import SIGNALED, _plan, _request
 from test_update_watches import _launches
 from transitions_check import (  # noqa: F401 -- autouse
@@ -434,8 +433,8 @@ def _hold(monkeypatch: pytest.MonkeyPatch, hold: str, held: set[str]) -> None:
     if hold == "group":
         real = Engine.blocked
 
-        def blocked(engine: Engine, job: str, replacing: str | None = None) -> str | None:
-            return "held" if job in held else real(engine, job, replacing)
+        def blocked(engine: Engine, job: str) -> str | None:
+            return "held" if job in held else real(engine, job)
 
         monkeypatch.setattr(Engine, "blocked", blocked)
     elif hold == "update":
@@ -649,8 +648,6 @@ def test_an_update_that_removes_or_retypes_a_waiting_job_retires_its_start(
     del launches[:]
 
     async def restart() -> None:
-        ladders = _Ladders(monkeypatch)
-        ladders.open_all()
         engine = await resume_run(
             prepare_estate(tmp_path / "estate").catalog,
             tmp_path / "run",
@@ -662,7 +659,7 @@ def test_an_update_that_removes_or_retypes_a_waiting_job_retires_its_start(
             await engine.run_until_quiescent(_at(2))
             assert engine.started.is_set()
         finally:
-            _teardown(engine, ladders)
+            engine.stops.cancel_all()
             await _close(engine)
 
     asyncio.run(restart())
@@ -777,8 +774,6 @@ def test_an_earlier_build_s_pending_of_a_job_an_update_retyped_is_discharged(
         raise _Died  # the engine dies once the application is recorded, before the release
 
     async def earlier_build() -> None:
-        ladders = _Ladders(monkeypatch)
-        ladders.alive.add(PGID)
         engine = _start_estate(tmp_path, old, ())
         with monkeypatch.context() as patch:
             patch.setattr(Engine, "retire", lambda _engine, _ended: [])
@@ -790,20 +785,18 @@ def test_an_earlier_build_s_pending_of_a_job_an_update_retyped_is_discharged(
                 assert wrapper is not None
                 _estate(tmp_path, new, ())
                 await _request(engine, _plan(engine, tmp_path))
-                await _started(ladders, PGID)
+                await _stopping(engine, attempt)
                 engine.inject(go)
                 await engine.run_until_quiescent(T0)
                 assert [item.job for item in engine._held_starts] == ["j"]
                 engine.attempts.status_recorded(attempt, SIGNALED)
                 wrapper.cancel()
-                await engine.run_until_quiescent(engine.clock.now())
-                with pytest.raises(_Died):
+                with pytest.raises(_Died):  # the record ends the stop: the update applies
                     async with asyncio.timeout(30):  # a guard against a hang only
-                        await ladders.end(engine, attempt, PGID)
                         await engine.run_until_quiescent(engine.clock.now())
                 assert engine.config_rev == 2
             finally:
-                _teardown(engine, ladders)
+                engine.stops.cancel_all()
         await _crash(engine)
 
     asyncio.run(earlier_build())
@@ -817,8 +810,6 @@ def test_an_earlier_build_s_pending_of_a_job_an_update_retyped_is_discharged(
     del launches[:]
 
     async def restart() -> None:
-        ladders = _Ladders(monkeypatch)
-        ladders.open_all()
         at = _at(2)
         engine = await resume_run(
             prepare_estate(tmp_path / "estate").catalog,
@@ -833,7 +824,7 @@ def test_an_earlier_build_s_pending_of_a_job_an_update_retyped_is_discharged(
             assert engine.started.is_set()
             assert engine.oracle.store.job["j"].status == status
         finally:
-            _teardown(engine, ladders)
+            engine.stops.cancel_all()
             await _close(engine)
 
     asyncio.run(restart())

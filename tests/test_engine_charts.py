@@ -20,9 +20,7 @@ from dsl41.engine_charts import (
     ABORT_DEADLINE,
     ALL_ATTEMPTS_SETTLED,
     ARM_ABORT_DEADLINE,
-    ARM_RECORD_TIMEOUT,
     ATTEMPT,
-    CANCEL_RECORD_TIMEOUT,
     CANCEL_WATCHERS,
     ENGINE_DIED,
     ENGINE_KEY,
@@ -34,7 +32,6 @@ from dsl41.engine_charts import (
     JOURNAL_SHUTDOWN_DURING_STARTUP,
     RECORD_CLEAN_SHUTDOWN,
     RECORD_OUTCOME,
-    RECORD_TIMEOUT,
     RECORD_UNCLEAN_SHUTDOWN,
     REPLAY_DONE,
     SPAWN_FAILED,
@@ -45,6 +42,7 @@ from dsl41.engine_charts import (
     STOP_REQUESTED,
     UPDATE_STOP,
     WRAPPER_GONE,
+    WRAPPER_LOST,
     AttemptOutcome,
     AttemptRecord,
     DrainRequest,
@@ -68,8 +66,8 @@ ATTEMPT_STATES = ("SPAWNING", "RUNNING", "STOPPING", "ENDED")
 REQUEST = DrainRequest(now=100.0, grace_term_s=10.0, grace_kill_s=5.0)
 # the spec's deadline: now + grace_term_s + grace_kill_s + 5 s = 100 + 10 + 5 + 5
 DEADLINE = 120.0
-#: the wrapper's records: a command that ended by itself, one the adapter's ladder killed, one the
-#: wrapper killed on lifeline EOF, and a launch the wrapper aborted
+#: the wrapper's records: a command that ended by itself, one a stop ended, one the wrapper killed
+#: on lifeline EOF with no stop recorded (a restart's), and a launch the wrapper aborted
 NATURAL = ExitRecord(
     exit_code=0, started_at="2026-10-30T01:00:00Z", ended_at="2026-10-30T01:00:05Z"
 )
@@ -98,7 +96,6 @@ def test_the_states_and_events_are_the_designs_and_an_update_has_no_engine_event
             STOP,
             EXIT_RECORDED,
             WRAPPER_GONE,
-            RECORD_TIMEOUT,
             ENGINE_DIED,
         ]
     )
@@ -148,13 +145,6 @@ class Bench:
         if to == "RUNNING":
             self.send(key, SPAWN_RECORDED)
         return record
-
-    def generation(self, key: str) -> int:
-        """The generation of `record_timeout` the chart holds: what the tier read when it armed."""
-        return self.executor.generation(key, RECORD_TIMEOUT)
-
-    def timeout(self, key: str, generation: int) -> None:
-        self.send(key, RECORD_TIMEOUT, generation=generation)
 
     def engine_state(self) -> str:
         return self.state(ENGINE_KEY, ENGINE_STATES)
@@ -229,6 +219,7 @@ ATTEMPT_ABSTRACTION = sc.Abstraction(
             "by_lifeline": BY_LIFELINE,
             "by_wrapper": BY_WRAPPER,
         },
+        WRAPPER_GONE: {"lost": WRAPPER_LOST},
     },
 )
 
@@ -266,8 +257,7 @@ ATTEMPT_DESIGN: Design = {
     "STOPPING": {
         STOP: ("ignored attempt.08", "", ""),
         EXIT_RECORDED: ("attempt.06", "ENDED", "end_from_record"),
-        RECORD_TIMEOUT: ("attempt.07", "ENDED", "end_unobservable"),
-        SPAWN_RECORDED: ("attempt.09", "", "stop_attempt"),
+        SPAWN_RECORDED: ("ignored attempt.09", "", ""),
         SPAWN_FAILED: ("attempt.10", "ENDED", "end_spawn_failed"),
         WRAPPER_GONE: ("attempt.14", "ENDED", "end_unobservable"),
         ENGINE_DIED: ("attempt.17", "ENDED", "end_engine_died"),
@@ -307,10 +297,16 @@ def test_the_engine_completeness_table_is_the_drain_design() -> None:
 
 def test_the_attempt_completeness_table_is_the_drain_design() -> None:
     table = sc.completeness_table(ATTEMPT, ATTEMPT_ABSTRACTION)
-    # a record has four partitions; the re-armable timer has the current generation and a stale one
-    _pin(ATTEMPT, table, ATTEMPT_DESIGN, {EXIT_RECORDED: 4, STOP: 2, RECORD_TIMEOUT: 2})
-    assert table[("STOPPING", RECORD_TIMEOUT, "any/stale")] == "discarded"
-    assert ("RUNNING", RECORD_TIMEOUT, "any") not in table
+    # a record has four partitions and a stop two; no event of the attempt is a time event
+    _pin(ATTEMPT, table, ATTEMPT_DESIGN, {EXIT_RECORDED: 4, STOP: 2})
+    assert ATTEMPT.time_events == ()
+
+
+def test_no_timer_ends_a_stopping_attempt() -> None:
+    """DL-576 rule 3: an attempt in STOPPING ends only on its wrapper's exit. The chart declares
+    no time event, and no row of it fires on a timeout."""
+    assert ATTEMPT.time_events == ()
+    assert not [r.id for r in ATTEMPT.rows if "timeout" in r.event.lower()]
 
 
 @pytest.mark.parametrize(
@@ -388,10 +384,8 @@ def test_a_drain_with_one_running_attempt_waits_for_its_record() -> None:
         ("intent", ENGINE_KEY, ARM_ABORT_DEADLINE, DEADLINE),
         ("row", "a", "attempt.04"),
         ("intent", "a", STOP_ATTEMPT, ENGINE_STOP),
-        ("intent", "a", ARM_RECORD_TIMEOUT, None),
         ("row", "a", "attempt.06"),
         ("intent", "a", RECORD_OUTCOME, stopped),
-        ("intent", "a", CANCEL_RECORD_TIMEOUT, None),
         ("row", ENGINE_KEY, "engine_lifecycle.04"),
         ("intent", ENGINE_KEY, RECORD_CLEAN_SHUTDOWN, None),
         ("intent", ENGINE_KEY, EXIT_PROCESS, 0),
@@ -432,6 +426,20 @@ def test_a_drain_with_twenty_attempts_in_three_states_settles_every_one() -> Non
         ("intent", ENGINE_KEY, RECORD_CLEAN_SHUTDOWN, None),
         ("intent", ENGINE_KEY, EXIT_PROCESS, 0),
     ]
+
+
+@pytest.mark.parametrize(
+    ("kill_s", "deadline"),
+    [(0.0, DEADLINE), (5.0, DEADLINE), (15.0, 125.0)],
+    ids=["no_kill_line", "a_kill_line_inside_the_grace", "a_kill_line_longer_than_the_grace"],
+)
+def test_the_deadline_covers_the_longest_stop_sequence(kill_s: float, deadline: float) -> None:
+    # a closed pipe takes grace_term_s; a KILLJOB of n signals takes 5(n-1) s, which the drain's
+    # close does not shorten (DL-576): 100 + max(10, kill_s) + 5 + 5
+    bench = Bench()
+    life = bench.engine()
+    bench.send(ENGINE_KEY, STOP_REQUESTED, DrainRequest(100.0, 10.0, 5.0, kill_s))
+    assert life.deadline == deadline
 
 
 def test_a_second_stop_request_moves_the_deadline_to_now_and_stays_in_draining() -> None:
@@ -500,11 +508,8 @@ def test_the_deadline_wins_when_it_comes_first_and_the_settle_after_it_is_ignore
 
 
 def _ending(outcome: AttemptOutcome) -> list[tuple[Any, ...]]:
-    """The two intents every ENDED row emits, in order."""
-    return [
-        ("intent", "a", RECORD_OUTCOME, outcome),
-        ("intent", "a", CANCEL_RECORD_TIMEOUT, None),
-    ]
+    """The one intent every ENDED row emits."""
+    return [("intent", "a", RECORD_OUTCOME, outcome)]
 
 
 def test_a_stop_during_spawning_kills_the_wrapper_and_ends_stopped() -> None:
@@ -519,7 +524,6 @@ def test_a_stop_during_spawning_kills_the_wrapper_and_ends_stopped() -> None:
     assert bench.since(mark) == [
         ("row", "a", "attempt.03"),
         ("intent", "a", STOP_ATTEMPT, ENGINE_STOP),
-        ("intent", "a", ARM_RECORD_TIMEOUT, None),
         ("row", "a", "attempt.06"),
         *_ending(stopped),
     ]
@@ -600,15 +604,15 @@ def test_a_wrapper_that_exits_without_a_record_ends_unobservable(state: str) -> 
         bench.send("a", STOP, ENGINE_STOP)
     assert bench.attempt_state("a") == state
     mark = bench.mark()
-    bench.send("a", WRAPPER_GONE)
-    # the outcome keeps the cause of the stop the attempt took
-    unobservable = AttemptOutcome("unobservable", cause=record.cause)
+    bench.send("a", WRAPPER_GONE, WRAPPER_LOST)
+    # the outcome keeps the cause of the stop the attempt took, else the wrapper is lost
+    unobservable = AttemptOutcome("unobservable", cause=record.cause or WRAPPER_LOST)
     assert record.outcome == unobservable
     rows = {"SPAWNING": "attempt.12", "RUNNING": "attempt.13", "STOPPING": "attempt.14"}
     assert bench.since(mark) == [("row", "a", rows[state]), *_ending(unobservable)]
 
 
-def test_a_second_stop_keeps_the_first_cause_and_runs_no_second_ladder() -> None:
+def test_a_second_stop_keeps_the_first_cause_and_asks_the_wrapper_once() -> None:
     bench = Bench()
     record = bench.attempt("a")
     bench.send("a", STOP, UPDATE_STOP)
@@ -620,29 +624,18 @@ def test_a_second_stop_keeps_the_first_cause_and_runs_no_second_ladder() -> None
     assert record.outcome == AttemptOutcome("stopped", cause=UPDATE_STOP, record=BY_STOP)
 
 
-def test_a_spawn_recorded_during_stopping_runs_the_ladder_again_and_re_arms_the_timer() -> None:
+def test_a_spawn_recorded_during_stopping_keeps_the_pid_and_starts_nothing() -> None:
+    # the wrapper got its spec line before the stop: the command started, and the closed pipe
+    # or the kill line already stops it (DL-576)
     bench = Bench()
     record = bench.attempt("a", "SPAWNING")
     bench.send("a", STOP, ENGINE_STOP)
-    first = bench.generation("a")
     mark = bench.mark()
     bench.send("a", SPAWN_RECORDED)
-    second = bench.generation("a")
-    assert second == first + 1
     assert bench.attempt_state("a") == "STOPPING"
-    assert bench.since(mark) == [
-        ("row", "a", "attempt.09"),
-        ("intent", "a", STOP_ATTEMPT, ENGINE_STOP),
-        ("intent", "a", ARM_RECORD_TIMEOUT, None),
-    ]
-    # the first ladder's timer fires mid-ladder: it is stale and does nothing
-    mark = bench.mark()
-    bench.timeout("a", first)
-    assert bench.since(mark) == [("discarded", "a", RECORD_TIMEOUT)]
-    assert bench.attempt_state("a") == "STOPPING"
-    assert record.outcome is None
-    bench.timeout("a", second)
-    assert record.outcome == AttemptOutcome("unobservable", cause=ENGINE_STOP)
+    assert bench.since(mark) == [("row", "a", "attempt.09")]
+    bench.send("a", EXIT_RECORDED, BY_STOP)
+    assert record.outcome == AttemptOutcome("stopped", cause=ENGINE_STOP, record=BY_STOP)
 
 
 def test_a_failed_spawn_during_stopping_ends_spawn_failed() -> None:
@@ -657,24 +650,21 @@ def test_a_failed_spawn_during_stopping_ends_spawn_failed() -> None:
     assert bench.since(mark) == [("row", "a", "attempt.10"), *_ending(failed)]
 
 
-def test_a_record_after_the_record_timeout_is_ignored_and_the_outcome_stands() -> None:
+def test_a_record_after_the_wrapper_left_none_is_ignored_and_the_outcome_stands() -> None:
     bench = Bench()
     record = bench.attempt("a")
     bench.send("a", STOP, ENGINE_STOP)
-    generation = bench.generation("a")
     mark = bench.mark()
-    bench.timeout("a", generation)
+    bench.send("a", WRAPPER_GONE, WRAPPER_LOST)
     unobservable = AttemptOutcome("unobservable", cause=ENGINE_STOP)
     assert record.outcome == unobservable
     bench.send("a", EXIT_RECORDED, BY_STOP)
-    bench.timeout("a", generation)
     assert bench.attempt_state("a") == "ENDED"
     assert record.outcome == unobservable
     assert bench.since(mark) == [
-        ("row", "a", "attempt.07"),
+        ("row", "a", "attempt.14"),
         *_ending(unobservable),
         ("implicit ignore", "a", EXIT_RECORDED),
-        ("implicit ignore", "a", RECORD_TIMEOUT),
     ]
 
 
@@ -687,14 +677,6 @@ def test_a_stop_then_a_kill_record_ends_stopped_with_the_cause() -> None:
     assert record.outcome == AttemptOutcome(
         "stopped", cause=ENGINE_STOP, record=ExitRecord(signal=9, terminated_by="stop")
     )
-
-
-def test_a_stop_then_a_record_timeout_ends_unobservable() -> None:
-    bench = Bench()
-    record = bench.attempt("a")
-    bench.send("a", STOP, ENGINE_STOP)
-    bench.timeout("a", bench.generation("a"))
-    assert record.outcome == AttemptOutcome("unobservable", cause=ENGINE_STOP)
 
 
 # ---- an update stop: the engine chart is not involved

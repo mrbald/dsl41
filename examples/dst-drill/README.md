@@ -16,17 +16,16 @@ The engine's waits on real processes use engine seconds.
 Above speed 1, the drill writes the root's `engine.toml` with the default
 `grace_term_s` and `grace_kill_s` multiplied by the speed.
 At speed 60 these are 600 and 300 engine seconds: up to 10 real seconds from TERM to KILL,
-and 5 real seconds for the wrapper's record after the last KILL of any ladder,
-including the drain's TERM-then-KILL ladder.
-The wrapper also uses `grace_term_s` when its lifeline closes: up to 10 real seconds at speed 60.
+and 5 real seconds of the drain's deadline for the wrapper's record after its last KILL.
+The wrapper uses `grace_term_s` when its pipe closes, at every stop but a KILLJOB:
+up to 10 real seconds at speed 60.
 A leaving engine waits for the wrapper for up to this grace plus the spool margin,
 about 10.08 real seconds at speed 60.
 The restart reads the same settings. At speed 1 the engine keeps its defaults.
 The 5 seconds between selected signals and the 5-second drain and spool margins stay fixed.
 At speed 60, each fixed wait allows about 83 ms of real time.
-A slow runner can miss the record timeout even when the wrapper writes its end record.
-The verdict reports that kill as a failed `kill applied` row naming the job, run
-and `unobservable` outcome, with no wrapper end available in the engine's record.
+The engine waits for the wrapper's exit with no timer, so a slow runner delays a kill's
+outcome but never ends it `unobservable` (DL-576).
 
 A control verb's default reply timeout is 10 seconds on its process's clock.
 The driver runs control verbs without libfaketime, so that budget is 10 real seconds:

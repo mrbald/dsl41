@@ -8,7 +8,7 @@ import signal
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import PurePosixPath
-from typing import Annotated, Literal
+from typing import Annotated, Final, Literal
 
 from pydantic import (
     AfterValidator,
@@ -63,6 +63,10 @@ def reserve_attributes(value: dict[str, str]) -> dict[str, str]:
 
 JobEnvironment = Annotated[BaseJobEnvironment, AfterValidator(reserve_attributes)]
 
+#: The most signals a KILLJOB list holds, so its `kill` line is one write well under PIPE_BUF
+#: and every admitted list reaches the wrapper as selected (DL-576).
+MAX_KILL_SIGNALS: Final = 64
+
 
 class RuntimePolicySettings(BaseModel):
     """Revisioned execution settings (DL-492)."""
@@ -107,6 +111,8 @@ class RuntimePolicySettings(BaseModel):
             raise ValueError("kill_signals requires a nonempty list of supported positive signals")
         if value[-1] != signal.SIGKILL:
             raise ValueError("kill_signals must end with KILL (9) for bounded escalation")
+        if len(value) > MAX_KILL_SIGNALS:
+            raise ValueError(f"kill_signals holds at most {MAX_KILL_SIGNALS} signals")
         return value
 
 

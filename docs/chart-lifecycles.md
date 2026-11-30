@@ -117,7 +117,7 @@ STOPPED = STARTING + stop_requested
 
 ## attempt
 
-Shown: 15. Folded: 2 (ignored 1, internal 1). Rows in the chart: 17.
+Shown: 14. Folded: 2 (ignored 2). Rows in the chart: 16.
 
 ### phase
 
@@ -135,7 +135,6 @@ ENDED = SPAWNING + engine_died
      || RUNNING + wrapper_gone
      || STOPPING + engine_died
      || STOPPING + exit_recorded
-     || STOPPING + record_timeout
      || STOPPING + spawn_failed
      || STOPPING + wrapper_gone
 ```

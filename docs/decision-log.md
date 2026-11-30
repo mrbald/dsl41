@@ -28688,3 +28688,27 @@ relitigate an entry; append a new one.
   status is written after the group's sequence, so a restart inside a grace can find no
   status where it found one; the follow-up is the same. Where `os.waitid` is missing (macOS
   before Python 3.13) the observation reaps the leader and the sequence ends at its exit.
+- DL-576 A running attempt is stopped only through its wrapper
+  (2026-11-29; owner ruling; follows DL-575; narrows DL-426, DL-431, DL-433, DL-462, DL-524;
+  runner_adapters.py, runner_stops.py, runner_attempts.py, engine_charts.py, runner.py;
+  docs: runner-design, wrapper-protocol, control-protocol, blocks/attempts)
+  THE RULE. The engine sends no signal to a command and reads no `/proc` for a running
+  attempt. A KILLJOB writes one `kill` line with its signals on the wrapper's pipe; every
+  other stop closes the pipe. The engine then waits for the wrapper's exit: no ladder, no
+  timer, no survivor check. A stop's outcome is the first cause the engine recorded,
+  whatever the wrapper's record says. After an attempt ended nothing is looked for: the
+  leak rule, the held attempts and the `process-leak` switch are gone, and a later run is
+  not kept back by what an earlier one left. A wrapper lost with no status has its
+  command found by the marker and killed, and the attempt is unobservable.
+  THE REASON. The owner's rule: one protocol with the direct child, signals to the
+  process group as a supervisor sends them, no guard over what a command leaves behind,
+  and the least state and messaging. The engine is not the command's parent; every proof
+  it kept that a process was its own was a sample of numbers. The wrapper needs none.
+  WHAT IT COSTS. A helper a command leaves behind lives on, and the next run can start
+  beside it; a restart names it once and leaves it. A process that left the command's
+  group gets no stop signal. A command that survives its KILL holds its attempt in
+  STOPPING. A KILLJOB list has at most 64 signals, so its line is always one write.
+  This build refuses a run root of an earlier state version.
+  WHAT IT IS NOT. A new way to restart. The restart reads as before, with one change: it
+  ends what the engine that died left (TERM, `grace_term_s`, KILL) before it serves,
+  where DL-433 let no step of a start wait. A later entry replaces the restart's reading.

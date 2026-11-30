@@ -209,8 +209,9 @@ def test_dl535_a_demand_with_room_says_so() -> None:
             "  dispatch: the start of run 3 waits for the engine's drain",
         ),
         (
-            {"run_number": 3, "kind": "replacement", "wait": "cleanup", "attempt": "a-7"},
-            "  dispatch: the replacement of run 3 waits for attempt a-7 to settle",
+            # a replacement waits only for the drain (DL-576); a start waits for a cleanup
+            {"run_number": 3, "kind": "start", "wait": "cleanup", "attempt": "a-7"},
+            "  dispatch: the start of run 3 waits for attempt a-7 to settle",
         ),
         (
             {

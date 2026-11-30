@@ -555,8 +555,9 @@ def test_killjob_mid_run_terminates_and_no_completion_overwrites_it(tmp_path: Pa
     assert engine.oracle.store.job["kj"].exit_code is None
     assert engine.drops == []
     status = json.loads((run_root / "runs" / "kj.1" / "1" / "status.json").read_text())
-    assert status["outcome"] == "signaled"
-    assert status["signal"] == signal.SIGINT
+    # the KILLJOB's `kill` line: the wrapper's INT ended the command (DL-462, DL-576)
+    assert (status["outcome"], status["cause"]) == ("terminated", "kill requested")
+    assert status["observed"] == {"outcome": "signaled", "signal": signal.SIGINT}
 
 
 def _launch() -> Launch:

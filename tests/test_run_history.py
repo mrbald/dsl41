@@ -987,7 +987,7 @@ async def _killed_run_then_late_completion(run_root: Path) -> None:
     await engine.run_until_quiescent(datetime.max)
     await killer  # a spawn that never came surfaces here, not as a silent no-kill
     status = json.loads((run_root / "runs/j1.1/1/status.json").read_text())
-    assert status["signal"] == 2
+    assert status["observed"]["signal"] == 2  # the wrapper's INT, from the KILLJOB's line
     engine.inject(
         Event(
             at=clock.now(),

@@ -124,6 +124,7 @@ event as a positional argument. The supported events are listed in
 `sendevent --help` for their options. CHANGE_STATUS's `--exit-code` is optional; `CODE` is an integer
 exit code. In SET_GLOBAL, `NAME` names the global to set.
 For KILLJOB, `-k LIST` selects an ordered list of numeric signals ending in 9.
+The list holds at most 64 signals.
 
 `query status` prints focused groups with full host-local timestamps;
 `--json` keeps complete UTC JSON. `--brief` prints the neutral table. Exit 0 means
@@ -328,8 +329,10 @@ Correct the application's fault before sending an intervention.
 A `BOX` has no process; `query deps` names its members.
 A live `FW` polls a file; its `watching` field identifies the watch.
 For a `CMD`, read `attempt.state`, `after`, `cause` and `note`.
-A stop ladder, failed process scan or surviving process can keep a start
-held even after an outcome. Do not infer a missing process from status alone.
+An attempt in `STOPPING` waits for its wrapper's exit, and `attempt.since`
+says when its stop began; a command that survives its KILL keeps it there.
+Nothing is looked for after an attempt ended: a helper its command left can
+still run (DL-576). Do not infer a missing process from status alone.
 Command evidence is under `runs/<job>.<run>/<ordinal>/` in the run root;
 `spawn.json` and `status.json` identify that attempt.
 Do not signal an unverified PID or edit those records.

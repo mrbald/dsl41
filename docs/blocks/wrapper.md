@@ -77,7 +77,7 @@ flowchart TD
 - The wrapper alone, or the whole tree, is killed with -9, and no `status.json` lands. The restart ends the attempt `unobservable{engine_death}` and its cleanup stops what is left of the command; it never waits for a wrapper, and a record a live wrapper writes after the restart's reading is read by nobody ([runner-design §7](../runner-design.md#7-journal-and-recovery-e1-prod-grade); §3, status.json; DL-424, DL-433).
 - A reboot: a `boot_id` mismatch voids liveness checks and proves nothing survived (§3, spawn.json; DL-42 item 5).
 - A full disk: the record write fails and the wrapper exits 3. The missing record gives an `unobservable` attempt outcome (§3; §4 step 6; DL-426).
-- An oracle kill in tethered mode: the engine sends TERM to the group, waits the grace, then sends KILL, and the wrapper records the death ([runner-design §6](../runner-design.md#6-adapters)).
+- An oracle kill: the engine writes the KILLJOB's `kill` line, and the wrapper sends its signals to the group five seconds apart and records the death; every other stop closes the pipe, and the wrapper sends TERM, waits the grace, then KILL (DL-576, [runner-design §6](../runner-design.md#6-adapters)).
 - A command that escapes its group with `setsid` or a double fork is not contained. That is a stated limit (runner-design §6a, "Containment honesty").
 
 ## Owning modules
@@ -86,8 +86,8 @@ flowchart TD
 - `src/dsl41/runner_procid.py`: the liturgy, the boot id, start-time tokens and the quiet group kill.
 - `src/dsl41/runner_adapters.py`: the spawner, the spec builder and the natural-outcome mapping.
 - `src/dsl41/engine_charts.py`: attempt-outcome derivation.
-- `src/dsl41/runner_attempts.py`: record observations and follow-up plans; it calls the stop ladder.
-- `src/dsl41/runner_adapters.py`: the stop ladder.
+- `src/dsl41/runner_attempts.py`: record observations and follow-up plans; it asks the wrapper to stop.
+- `src/dsl41/runner_adapters.py`: the `Launch` that writes the stop's line or closes the pipe, and a restart's ladder.
 
 ## Tests
 

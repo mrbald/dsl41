@@ -1675,7 +1675,9 @@ def test_restart_accepts_current_kill_signals(
                 await _finish(engine, loop)
 
         asyncio.run(resume())
-    assert json.loads(status_file.read_text())["signal"] == 9 and not signals.exists()
+    # the kill line carried the list; the wrapper's KILL is inside its record (DL-576)
+    status = json.loads(status_file.read_text())
+    assert status["observed"] == {"outcome": "signaled", "signal": 9} and not signals.exists()
     before = (root / "engine.db").read_bytes()
     config_file(short_root, engine="kill_signals = [2]\n")
     result = CliRunner().invoke(app, ["run", "--config", str(path)])

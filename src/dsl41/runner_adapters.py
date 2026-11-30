@@ -16,7 +16,7 @@ Lifecycle (ss6-ss7; DL-41a and DL-42 pin the semantics): LocalCommandAdapter run
 under the ss6a Tier-0 wrapper (runner_wrapper.py, spawned BY FILE PATH), and the wrapper's
 status.json is the sole outcome channel; the wrapper's exit only notifies the engine to read it.
 It is an `ObservedAdapter`: it reports the spool to the attempt tier, which decides the outcome
-and stops the command with `stop_ladder` (spec-wiring 2b, DL-426).
+and stops the command through the wrapper, its `Launch` (spec-wiring 2b, DL-426, DL-576).
 """
 
 from __future__ import annotations
@@ -28,10 +28,10 @@ import json
 import logging
 import os
 import resource
+import select
 import shlex
 import signal
 import stat
-import subprocess
 import sys
 import time
 import uuid
@@ -122,8 +122,9 @@ class AttemptObserver(Protocol):
 
 @dataclass
 class Launch:
-    """One observed attempt's wrapper, as the adapter holds it: what `abort` needs to stop a
-    wrapper that has not recorded a launch (DL-359), and the observer its reports go to."""
+    """One observed attempt's wrapper, as the adapter holds it: the one channel to it, the
+    decision `release` makes for every way out of a launch (DL-359, DL-575), the lines a stop
+    writes (DL-576), and the observer its reports go to."""
 
     observer: AttemptObserver
     #: the attempt's spool directory, where `spawn.json` appears
@@ -135,19 +136,25 @@ class Launch:
     #: it the pipe is the lifeline (DL-575)
     lifeline: asyncio.StreamWriter | None = None
     aborted: bool = False
-    wait_for_spawn: bool = False
     #: True once `abort` killed a wrapper that had launched nothing
     killed: bool = False
+    #: True from the first time the transport's buffer was seen empty after the spec line
+    delivered: bool = False
 
     @property
     def spec_sent(self) -> bool:
         """Whether the whole spec line reached the kernel: written, and no byte of it left in
         the transport's buffer. Until then the wrapper cannot hold the line's newline, its last
-        byte, so it has launched nothing (DL-359, DL-575). A lifeline this process closed was
-        closed after the line was delivered; a killed wrapper got no line."""
+        byte, so it has launched nothing (DL-359, DL-575). It latches: a line queued after the
+        spec never makes it false, so `release` never kills a wrapper whose command runs
+        (DL-576). A lifeline this process closed was closed after the line was delivered; a
+        killed wrapper got no line."""
         if not self.spec_written or self.killed:
             return False
-        return self.lifeline is None or self.lifeline.transport.get_write_buffer_size() == 0
+        if not self.delivered:
+            lifeline = self.lifeline
+            self.delivered = lifeline is None or lifeline.transport.get_write_buffer_size() == 0
+        return self.delivered
 
     def release(self) -> bool:
         """The one decision on the wrapper's stdin, for every way a launch lets go of it: the
@@ -171,25 +178,30 @@ class Launch:
             self.lifeline = None
         return self.killed
 
-    def abort(self) -> bool:
-        """Stop the wrapper before the tier has seen `spawn.json` (the tier's `kill_wrapper`).
-        Until the whole spec line reached the kernel `release` kills the wrapper, which has
-        launched nothing (DL-359, DL-575). After it, a `spawn.json` already written names the
-        command, and the adapter's next poll posts it, so the tier's ladder stops it. A
-        selected KILLJOB keeps the lifeline until spawn observation starts its ladder (DL-462).
-        Otherwise `release` closes the lifeline: the wrapper starts no command, or ends what it
-        launched, and records it, as at engine death. True means that launch is still pending.
-        A wrapper not yet spawned is stopped by the adapter as soon as it exists."""
+    def abort(self) -> None:
+        """A stop that writes no line (the tier's `stop`): `release` kills a wrapper that has
+        not got its whole spec line, else closes the pipe, and the wrapper starts no command or
+        runs its stop sequence, TERM, then KILL after the grace (DL-575, DL-576). A wrapper not
+        yet spawned is stopped by the adapter as soon as it exists."""
         self.aborted = True
-        if self.proc is None:
-            return False
-        if self.spec_sent:
-            if self.wait_for_spawn:
-                return self.proc.returncode is None
-            if self.spool is not None and (self.spool / "spawn.json").exists():
-                return False
         self.release()
-        return False
+
+    def send(self, line: Mapping[str, Any]) -> str | None:
+        """Write one line after the spec, the KILLJOB's `kill` line, as one write smaller than
+        PIPE_BUF, so the wrapper reads it whole (DL-576). The caller writes only once the spec
+        line reached the kernel (`spec_sent`). Answers why it was not written, None when it
+        was: a line too long for one atomic write, or a wrapper whose pipe is gone (EPIPE). A
+        failed write never raises: the transport closes the pipe."""
+        data = json.dumps(line, separators=(",", ":")).encode("ascii") + b"\n"
+        if len(data) >= select.PIPE_BUF:
+            return f"the line has {len(data)} bytes, one write takes fewer than {select.PIPE_BUF}"
+        lifeline = self.lifeline
+        if lifeline is None or lifeline.transport.is_closing():
+            return "the wrapper's pipe is closed"
+        lifeline.write(data)
+        if lifeline.transport.is_closing():
+            return "the write failed: the wrapper is gone"
+        return None
 
 
 @runtime_checkable
@@ -469,9 +481,10 @@ class LocalCommandAdapter:
     runs it with -c; the child applies job limits before exec.
     PENDING: E5 vendor parity for profile failure.
 
-    The attempt tier stops the command (`stop_ladder`, `Launch.abort`). `Launch.release` decides
-    for every way out of a launch: before the whole spec line reached the kernel it SIGKILLs the
-    wrapper, which has launched nothing, and after it it closes the pipe. The wrapper's stdin is its
+    The attempt tier stops the command through the wrapper (`Launch.abort`, `Launch.send`,
+    DL-576). `Launch.release` decides for every way out of a launch: before the whole spec line
+    reached the kernel it SIGKILLs the wrapper, which has launched nothing, and after it it
+    closes the pipe. The wrapper's stdin is its
     one channel: the spec line, then the lifeline (DL-575). Its write end lives in this
     process ONLY and is closed in a finally: engine death EOFs every wrapper (tethered
     semantics, ss6a)."""
@@ -484,8 +497,8 @@ class LocalCommandAdapter:
     ) -> None:
         """Run one attempt under the wrapper for the attempt tier (spec-wiring 2b): report
         `spawn.json` when it appears, then the wrapper's `status.json`, a failed spawn, or a
-        wrapper that exited with no record. The tier stops the command itself (`stop_ladder`)
-        and decides the outcome; this method only observes. Every spool record must name this
+        wrapper that exited with no record. The tier stops the command through `launch` and
+        decides the outcome; this method only observes. Every spool record must name this
         attempt's run id (DL-118).
 
         Cancelled, the engine is leaving: `Launch.release` kills a wrapper that has not got
@@ -604,29 +617,6 @@ def group_exists(pgid: int) -> bool:
     return True
 
 
-def group_has_live_member(pgid: int) -> bool:
-    """Whether the process group has a member that is not a zombie: a member that outlived a
-    stop, as opposed to a dead leader its parent has not reaped yet. Linux reads /proc
-    (`runner_procid.linux_group_has_live_member`); elsewhere `ps` lists the groups. A listing
-    that fails proves nothing gone, so it reads as a live member (DL-426)."""
-    if sys.platform.startswith("linux"):
-        return _procid.linux_group_has_live_member(pgid)
-    listing = subprocess.run(
-        ["ps", "-A", "-o", "pgid=,stat="],
-        capture_output=True,
-        text=True,
-        env={**os.environ, "LC_ALL": "C"},
-        check=False,
-    )
-    if listing.returncode != 0:
-        return True
-    for line in listing.stdout.splitlines():
-        group, _, state = line.strip().partition(" ")
-        if group == str(pgid) and not state.strip().startswith("Z"):
-            return True
-    return False
-
-
 async def stop_ladder(
     pgid: int,
     start_token: str,
@@ -636,9 +626,10 @@ async def stop_ladder(
     term: bool = True,
     pidfd: bool | None = None,
 ) -> None:
-    """The stop ladder on a command (spec-drain): TERM, wait up to `grace_term_s`, then KILL.
-    The ladder ends at its KILL. `term` False starts the cookie's ladder at the wait: a
-    restart's first reading, which reads the cookie, sent the TERM already (spec-restart §3).
+    """A restart's ladder on what the engine that died left (spec-restart §3): TERM, wait up to
+    `grace_term_s`, then KILL. The ladder ends at its KILL. `term` False starts the cookie's
+    ladder at the wait: the restart's first reading, which reads the cookie, sent the TERM
+    already. A live engine signals no command: its wrapper does (DL-576).
 
     `members`, where the process cookie can be read, is one reading of everything left of the
     attempt, by pid with each one's start token (`runner_stops.EngineStops.left`). Each step
@@ -693,75 +684,6 @@ async def stop_ladder(
         await asyncio.sleep(SPOOL_POLL_S)
     if _procid.verify_alive(pgid, start_token) or group_exists(pgid):
         _procid.killpg_quiet(pgid, signal.SIGKILL)
-
-
-async def selected_signal_ladder(
-    pgid: int,
-    start_token: str,
-    signals: tuple[int, ...],
-    members: Callable[[], _procid.Left] | None = None,
-    *,
-    pidfd: bool | None = None,
-) -> None:
-    """Use fresh cookie proofs at each step, or the initially proved group's continuity.
-    Retain signal failures, as the ordinary stop ladder does (DL-462)."""
-    # RuntimePolicySettings validates every selected ladder as nonempty (DL-462).
-    assert signals
-    group_proved = members is None and _procid.verify_alive(pgid, start_token)
-    if members is None and not group_proved:
-        return
-
-    def reading() -> _procid.Left:
-        if members is not None:
-            return members()
-        if group_proved and group_has_live_member(pgid):
-            return _procid.Left("ours")
-        return _procid.NOTHING_LEFT
-
-    failures: list[str] = []
-
-    def remember(message: str) -> None:
-        if message not in failures:
-            failures.append(message)
-
-    def finish() -> None:
-        if failures:
-            raise OSError("; ".join(failures))
-
-    for index, sig in enumerate(signals):  # pragma: no branch -- nonempty; last returns
-        found = reading()
-        if found.kind == "none":
-            finish()
-            return
-        if found.kind == "unknown":
-            remember(found.reason or "target reading unknown")
-        if members is None:
-            _procid.killpg_quiet(pgid, sig)
-        else:
-            for pid, token in found.pids.items():
-                if not _procid.signal_ours(pid, token, sig, pidfd=pidfd):
-                    try:
-                        gone = _procid.scanned_process_gone(pid, token)
-                    except OSError as exc:
-                        remember(f"identity read failed: {exc}")
-                    else:
-                        if not gone:
-                            remember(f"signal {sig} not sent to pid {pid}")
-        if index == len(signals) - 1:
-            finish()
-            return
-        deadline = time.monotonic() + 5.0
-        while True:
-            left = reading()
-            if left.kind == "none":
-                finish()
-                return
-            if left.kind == "unknown":
-                remember(left.reason or "target reading unknown")
-            delay = deadline - time.monotonic()
-            if delay <= 0:
-                break
-            await asyncio.sleep(min(SPOOL_POLL_S, delay))
 
 
 def default_log_paths(job: str, run_number: int, run_root: Path) -> tuple[Path, Path]:

@@ -363,18 +363,18 @@ def test_a_real_start_launches_once(tmp_path: Path, case: str) -> None:
     assert _genesis_spawns(run) == set(want)
 
 
-def test_a_start_held_behind_its_job_s_group_launches_once_when_released(
+def test_a_start_held_behind_its_job_s_attempt_launches_once_when_released(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A start decided while its job's group is held (`blocked`, DL-426) is durable as
-    `dispatch_pending` and launches once, under that record, when the group is gone."""
+    """A start decided while its job has an unsettled attempt (`blocked`, DL-426) is durable
+    as `dispatch_pending` and launches once, under that record, when that attempt settles."""
     run = tmp_path / "run"
     adapter = _Counting(default=None)
     held = {"j"}
     real = Engine.blocked
 
-    def blocked(engine: Engine, job: str, replacing: str | None = None) -> str | None:
-        return "held" if job in held else real(engine, job, replacing)
+    def blocked(engine: Engine, job: str) -> str | None:
+        return "held" if job in held else real(engine, job)
 
     monkeypatch.setattr(Engine, "blocked", blocked)
 
@@ -464,3 +464,61 @@ def test_a_recovered_owed_start_launches_once(tmp_path: Path) -> None:
     pending = _kinds(run, "dispatch_pending")
     assert [(r["job"], r["event"]) for r in pending] == [("b", "pending")]
     assert _genesis_spawns(run) == {("a", 1), ("b", 1)}
+
+
+def test_a_recovered_owed_start_its_job_blocks_is_held_and_launches_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DL-426, DL-576: an owed start whose job still has an unsettled attempt when the loop
+    discharges it waits behind that attempt, and launches once, under its record, when the
+    attempt settles."""
+    text = (
+        "insert_job: a\njob_type: c\ncommand: x\n\n"
+        "insert_job: b\njob_type: c\ncommand: y\ncondition: s(a)\n"
+    )
+    run = tmp_path / "run"
+
+    async def first() -> None:
+        engine = _start(run, text, FakeAdapter({("a", 1): (5.0, 0)}, default=None))
+        assert engine.journal is not None
+        real = engine.journal.append
+
+        def die_at_the_feed(*records: Any, **rows: Any) -> int:
+            if any(r.kind == "follow_up" and r.payload["event"] == "done" for r in records):
+                raise RuntimeError("the engine died before the completion landed")
+            return real(*records, **rows)
+
+        engine.journal.append = die_at_the_feed  # type: ignore[method-assign]
+        try:
+            engine.inject(_ev(0, "STARTJOB", job="a"))
+            with pytest.raises(RuntimeError, match="before the completion landed"):
+                await engine.run_until_quiescent(_at(1))
+        finally:
+            engine.journal.append = real  # type: ignore[method-assign]
+            await _close(engine)
+
+    asyncio.run(first())
+    adapter = _Counting(default=None)
+    held = {"b"}
+    real_blocked = Engine.blocked
+
+    def blocked(engine: Engine, job: str) -> str | None:
+        return "unsettled" if job in held else real_blocked(engine, job)
+
+    monkeypatch.setattr(Engine, "blocked", blocked)
+
+    async def restart() -> None:
+        engine = await _resume(run, text, adapter, 10)
+        try:
+            await engine.run_until_quiescent(_at(11))
+            assert adapter.calls == [] and [i.job for i in engine._held_starts] == ["b"]
+            held.clear()
+            engine._release("b")
+            await engine.run_until_quiescent(_at(12))
+        finally:
+            await _close(engine)
+
+    asyncio.run(restart())
+    assert adapter.calls == [("b", 1)]
+    [pending] = _kinds(run, "dispatch_pending")
+    assert (pending["job"], pending["event"]) == ("b", "pending")

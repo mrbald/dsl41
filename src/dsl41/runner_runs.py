@@ -359,12 +359,19 @@ def _attempts(owned: Sequence[tuple[int, Record]], run: int) -> list[dict[str, A
 
 
 def _outcome(body: Mapping[str, Any]) -> dict[str, Any]:
-    exit_code = (body.get("status") or {}).get("exit_code")
+    """An attempt's `outcome` record as the history shows it. A stop's record keeps the
+    command's own end in `observed`, whose exit code is the fallback. `ladder` is a key of
+    dialect 5 that is always null: the engine runs no ladder (DL-576)."""
+    status = body.get("status") or {}
+    exit_code = status.get("exit_code")
+    if not is_wire_int(exit_code):
+        observed = status.get("observed")
+        exit_code = observed.get("exit_code") if isinstance(observed, Mapping) else None
     return {
         "kind": body.get("outcome"),
         "exit_code": exit_code if is_wire_int(exit_code) else None,
         "ended_at": outcome_end(body),
-        "ladder": body.get("ladder"),
+        "ladder": None,
     }
 
 

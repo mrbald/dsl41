@@ -168,8 +168,8 @@ child, and the FW adapter starts no process.
 The terminal-status row makes KILLJOB and term_run_time work with no
 adapter timeout logic: the oracle decides, the shell kills. The shell's own
 act is the cancellation; what a cancellation costs is the adapter's
-business. A CMD cancellation signals the command pgid (§6a) and the wrapper
-records the outcome. An FW cancellation only stops polling — a watch owns
+business. A CMD cancellation goes to the command's wrapper, which signals the
+command pgid (§6a) and records the outcome (DL-576). An FW cancellation only stops polling — a watch owns
 no process. ON_NOEXEC needs
 no row. The SEM-22 bypass emits SUCCESS and never emits STARTING, so
 nothing spawns by construction. The alarm row writes no store record of its
@@ -272,8 +272,8 @@ end, at that start's own emitted STARTING. Starts go in the order the input
 made them; kills keep their emitted positions. The **ghost-run gate** keeps a
 start to one: its run must be past the last one this engine dispatched.
 
-A start that waits keeps its `dispatch_pending` record: one held behind its
-job's group or an update, deferred while a restart recovers, or pending while
+A start that waits keeps its `dispatch_pending` record: one held behind an
+unsettled attempt of its job or an update, deferred while a restart recovers, or pending while
 the engine drains. The input that ends its run discharges that record in the
 same transaction. So does the `config applied` record of an update that
 removes or retypes its job. No release launches it. A restart owes a start
@@ -403,17 +403,26 @@ uses `engine.kill_signals`, default `[2,9]` (INT, KILL), five monotonic seconds
 between rungs (DL-462). The list must end in KILL; escalation ends early when
 no verified target remains. `dsl41 sendevent KILLJOB -J job -k 9 --socket PATH`
 overrides one command and its causal kills, never unrelated time-half kills.
-Other stops use TERM, the command grace, then KILL. The wrapper
-observes the deaths and durably records the outcome like any other
+The wrapper's target is the command's group: it ends the list early once the
+group has no live member. A list holds at most 64 signals (DL-576).
+The engine sends no signal to a command (DL-576). Once the whole spec line
+reached the kernel, a KILLJOB writes one `kill` line with its list on the
+wrapper's pipe and leaves the pipe open; every other stop closes the pipe,
+and the wrapper sends TERM, the command grace, then KILL. A line is one write
+smaller than PIPE_BUF; a write that fails, the wrapper gone, is one line in
+the engine's log and the pipe is closed. The wrapper signals the command's
+group, observes the deaths and durably records the outcome like any other
 completion. A stop or a cancel before the whole spec line reached the
-kernel SIGKILLs the wrapper, which has launched nothing (DL-359). Once the
-line is in the pipe the wrapper may launch, so a cancel closes the
-lifeline instead (DL-575). After spec
-delivery, a selected kill keeps the lifeline open until the existing spawn
-observation starts its ladder.
-The attempt stays unsettled while that launch is pending. A broken wrapper
-that stays alive without writing its spawn record can hold the attempt; the
-ordinary drain deadline still bounds engine exit (DL-462).
+kernel SIGKILLs the wrapper, which has launched nothing (DL-359, DL-575).
+The engine then waits for the wrapper's exit and nothing else: no timer ends
+a stopping attempt. A wrapper stuck before its command starts, or a command
+that survives its KILL, holds the attempt in STOPPING, which `status` shows
+with the time its stop began. The drain then ends at its deadline and records
+an unclean shutdown. The engine exits after that and its teardown, which
+cancels each attempt's task and waits up to `grace_term_s` + 5 seconds for a
+wrapper still running before it leaves it. When the unit's stop command
+outlasts `TimeoutStopSec`, systemd ends the control group: SIGTERM, then
+SIGKILL after the same interval.
 No spawn is detached from the engine, so no separate cancellation rule exists
 for one (DL-424; DL-359).
 Stream paths resolve before profile execution (DL-447). The resolver
@@ -443,12 +452,14 @@ revision while boxes run and stops nothing. Running attempts retain their
 recorded environment; later dispatches and replacements use the new map.
 `kill_signals` is also excluded from job-definition hashes. A policy-only
 update stops nothing, including while boxes run. Later kill effects take
-the new list; an active ladder keeps the tuple captured at its first stop.
+the new list; a `kill` line already written keeps its list.
 The provenance and selection stay in memory, outside events and snapshots.
-Restart cleanup uses TERM and does not resume selected rungs (DL-462).
+A restart's ladder uses TERM and does not resume selected rungs (DL-462).
 The engine captures cwd once at start, so a later deleted cwd does not
-change path anchoring. Version-28 readers require valid dispatch data and S;
+change path anchoring. Version-29 readers require valid dispatch data and S;
 missing or damaged data refuses before recovery effects.
+What state version 29 changed is in the
+[compatibility matrix](protocol-evolution.md#1-the-matrix) (DL-576).
 
 `DSL41_SOCKET` is the absolute path of the engine's own control socket
 (DL-459). Rehearsals and engines without a socket omit it. An inherited
@@ -585,8 +596,7 @@ Duties:
    pgid, separate from the wrapper's** (`process_group=0` at spawn).
    This separation is load-bearing: `kill(-pgid, SIGKILL)` signals every
    member, and a wrapper inside the group dies *before it writes the
-   record*. The wrapper stays outside the group that it (or the engine)
-   signals.
+   record*. The wrapper stays outside the group that it signals.
 2. Durably write `runs/<job>.<run_number>/<ordinal>/spawn.json`: a schema `version`,
    run_id, job, run_number, wrapper pid + start-time, command pid,
    command pgid, command start-time, started_at, and
@@ -620,9 +630,11 @@ Duties:
    `KillMode=control-group` the unit's TERM may have ended the command
    before its wrapper acted. It is recorded as "parent lost", with the exit
    inside `observed`. An own exit that the engine's death follows before
-   the lifeline read is recorded the same way. The attempt is then
-   `stopped{lifeline}`, and the interruption rule (§7) runs it again or
-   holds its job. A `signal` line read there sends its signals to the
+   the lifeline read is recorded the same way. A restart that recorded no
+   stop of the attempt reads it as `stopped{lifeline}`, and the
+   interruption rule (§7) runs it again or holds its job; a record that
+   lands while the engine takes a stop is that stop's, with the first cause
+   the engine recorded (DL-576). A `signal` line read there sends its signals to the
    command's process, and the command runs on. A stop that arrived while
    the wrapper opened the job's files starts no command (DL-575).
 5. On child exit with the lifeline open: observe with `waitid(WNOWAIT)` where available, durably
@@ -655,20 +667,25 @@ it for this path (test_lifeline_write_end_leaks_nowhere,
 test_sigkill_engine_midrun_then_resume).
 
 **Containment honesty:** pgid kill does not catch `setsid`/double-fork
-escapees (`sh -c 'daemon & '`). On Linux the process cookie (§7) does,
-for an escapee that keeps its environment: the ladder signals each process
-that carries the attempt's cookie. Vendor agents share this limitation, and
+escapees (`sh -c 'daemon & '`), and nothing is looked for after an
+attempt ended (DL-576): a helper a command leaves behind lives on with no
+warning, and the job's next run can start beside it. On Linux the process
+cookie (§7) finds an escapee that keeps its environment at a restart and
+when a wrapper is lost. Vendor agents share this limitation, and
 supervisord's group-stop flags are the same group kill. A per-run cgroup
 would attribute such a helper to its run; it is a stated limit, not a
-hardening to build (DL-403): a forced stop that meets
-one ends `uncertain` and names it, the whole-estate stop under systemd
-kills the unit's cgroup regardless, and a job that must end its own
-helpers ends them itself. A `--scope` option is not built.
+hardening to build (DL-403): the whole-estate stop under systemd kills the
+unit's cgroup regardless, and a job that must end its own helpers ends them
+itself. A `--scope` option is not built.
 
 The crash matrix that remains after Tier 0: `kill -9` of a *wrapper*
-alone (the command survives, no status.json will ever appear) and `-9` of
-the whole tree at once (same). Both are sabotage-grade. Both are detected
-at reconciliation (§7) and reported truthfully, not guessed.
+alone and `-9` of the whole tree at once. A wrapper lost while the engine
+runs, one that exits with no status and that the engine did not kill, has
+its command found by the cookie: on Linux the engine reads the processes
+carrying it twice, 50 ms apart, KILLs each one, and the attempt is
+`unobservable` with cause `wrapper_lost`, or its stop's (DL-576). Off Linux
+nothing is looked for. Both cases are sabotage-grade and are reported
+truthfully, not guessed.
 
 ## 7. Journal and recovery (E1: prod grade)
 
@@ -689,8 +706,8 @@ Record kinds (`runner_journal.KINDS`):
 | `decision` | The admission's verdict, fingerprint and moved revisions. Input and decision commit in one transaction. |
 | `dispatch` | An attempt's launch intent: job, run number, uuid4 `attempt`, ordinal, spool, invocation environment and start time. The opening run also records its configuration `rev` (DL-432). |
 | `dispatch_pending` | A decided start awaiting dispatch, or its discharge. |
-| `outcome` | An attempt's `natural`, `spawn_failed`, `stopped` or `unobservable` end and its evidence; `ladder: running` keeps cleanup open. |
-| `follow_up` | The plan committed with an outcome, each step's done mark committed with its effect, and `ladder_done` after cleanup. |
+| `outcome` | An attempt's `natural`, `spawn_failed`, `stopped` or `unobservable` end and its evidence. |
+| `follow_up` | The plan committed with an outcome, and each step's done mark committed with its effect. |
 | `drop` | A scheduler tick missed across downtime (E9, DL-45). |
 | `preflight` | The WARN items the engine starts under. |
 | `config` | An update intent or an applied configuration revision. |
@@ -743,10 +760,10 @@ The applied catalog when the plan is chosen supplies `n_retrys`; no maximum
 is remembered. A run has at most `5 + max n_retrys applied` attempts, never
 more than 25, including across updates (DL-485).
 
-A job's next dispatch waits until its previous attempt settles: its plan
-is done and cleanup is finished. A natural outcome stands while the leak
-ladder runs (DL-431). The `process-leak` switch (§8a) controls natural
-leftovers; it never exempts a stop cut short by engine death.
+A job's next dispatch waits until its previous attempt settles: its wrapper
+has exited, its record was read, and its plan is done. Nothing is looked for
+after an attempt ended, and a later run is not kept back by what an earlier
+one left (DL-576).
 
 **Snapshots and retention.** At applied boundaries the engine snapshots
 its oracle, scheduler position, configuration rev, open attempts, pending
@@ -1351,16 +1368,17 @@ starting with non-empty state (DL-433):
    `--timezone` (§8a). A main-config restart skips the launch
    estate check and uses the stored revision (DL-437).
 2. Restore snapshot plus tail. Instantiate every open command attempt
-   before the first loop step. Restore a closing attempt ENDED with its
-   committed outcome; never observe its status again.
-3. Take one root cookie scan. Read what is left of each attempt and TERM
-   leftovers requiring cleanup. Grace, KILL and held polls run in the live
-   loop; startup awaits no process, wrapper, spool or timer.
+   before the first loop step.
+3. Take one root cookie scan. Read what is left of each attempt whose spool
+   holds no natural record and TERM it; then the ladder's grace and KILL
+   on a fresh reading, every attempt's together, before the loop's first
+   step. Off Linux the ladder runs on a recorded group whose leader still
+   passes its start token. Startup awaits no wrapper, spool or timer.
 4. Bind the control socket before catch-up. `status.engine` stays STARTING.
-   In record order, observe each open attempt once, clean each closing
-   attempt, and take up each FW log. Missing command records mean
-   `unobservable{engine_death}`, or the first recorded stop's cause. A
-   wrapper record written after this observation is not read.
+   In record order, observe each open attempt once and take up each FW log.
+   Missing command records mean `unobservable{engine_death}`, or the first
+   recorded stop's cause. A wrapper record written after this observation is
+   not read.
 5. Complete owed plans in sequence order, discharge pending starts, and
    take one look at a resumed update. Its application stays a loop step.
    Advance time last, lift the recovery barrier, release deferred
@@ -1409,8 +1427,9 @@ A valid spawn retained in quarantine names a candidate group. DL-431's proof
 checks govern Linux cookie cleanup; off Linux or without a cookie, the
 leader-token guard governs the group ladder (DL-444). DL-436's primitive
 selection and refusal of per-target fallback still apply.
-A failed scan holds cleanup as `scan failed` and is retried under both leak
-policies. A KILL survivor remains held and is KILLed again per poll.
+Step 3's reading reads that candidate group.
+A scan that failed TERMs nothing; the ladder then reads each owed attempt
+afresh, and one whose KILL it cannot confirm is one line in the log.
 An FW restores scalar or per-path sampled progress from `watch.jsonl` without a
 second `start`. A completing observation supplies its completion without re-polling
 (DL-129, DL-461), even if the file has disappeared. Only attempt one's first poll can be
@@ -1420,7 +1439,8 @@ complete under `fw-existence=immediate` (DL-566).
 `DSL41_COOKIE=<root_id>.<run_id>` (DL-431, DL-433).
 The store creates `root_id` at genesis; the same prefix covers attempts
 across restarts. The wrapper and command inherit the cookie; scans exclude
-the wrapper pid recorded in `spawn.json`. On Linux the scan works with or
+the wrapper pid recorded in `spawn.json`. The engine reads the cookie only at
+a restart and for a lost wrapper (DL-576). On Linux the scan works with or
 without pidfd (DL-436). Where supported, the engine opens a pidfd, rechecks the start token, then
 signals through it; without pidfd, it uses a token-checked `os.kill`. A selected
 pidfd path never falls back after open or send failure. The final
@@ -1650,7 +1670,6 @@ use that stored interpretation. Adopt changed interpretation through
 uses the applied revision; legacy launch drift checks still apply (DL-437).
 A switch can affect a job's definition, its calendars or estate-wide
 settings; the reload plan identifies the changed jobs and box refusals.
-`process-leak` changes cleanup policy, not oracle job semantics.
 
 Defaults live in code. Changing a default changes how existing estates are
 read, so it is a state-machine change and bumps `STATE_MACHINE_VERSION`.
@@ -1683,7 +1702,6 @@ its default; only a short allow-list of static callers may.
 | `box-terminator-on-terminated` | `true`, `false` | `true` | `true` | A box member with `box_terminator`, a subbox included, that ends TERMINATED: killed, given the status, killed while queued, or ended by `term_run_time`. `true`: it terminates its running box, as a FAILURE does. "Force the Job or the Box to Stop Running" (AutoSys 12.1 and 24.2) says "if the job completes with a FAILURE or TERMINATED status, the box terminates." `false`: only a FAILURE does, the reading of the value line of the 24.2 `box_terminator` reference page. SEM-14. |
 | `box-start-all-members-out` | `complete`, `wait` | `complete` | unknown | A box whose start leaves no member in the run: every direct member on ice, or no members. `complete`: the start is a completion moment, so the box completes at once through the completion door, overrides first, then the default fold, which is SUCCESS over no member that ran. `wait`: the box stays RUNNING until an operator acts; the rest of DL-304 (an iced member that is live, or holds a live or queued job, is not out of the run) applies under both values. No vendor sentence names the case. "Basic Box Job Concepts" (AutoSys 12.0 and 24.2) keeps a box RUNNING "as long as there are jobs in it with ACTIVATED or RUNNING status", and "Events" (12.0 and 24.2) says of JOB_ON_ICE: "If the job is in a box, the scheduler does not execute the job for the entire run of the box." The runbook's Q15 protocol settles which value AutoSys follows. SEM-11, DL-304. |
 | `idle-box-iced-member` | `ignore`, `vote` | `ignore` | unknown | A box that is not running and re-derives its status when a member changes (SEM-15). `ignore`: an iced member that is out of the run, on ice with nothing inside it live or queued, is dropped from the re-derivation, as an INACTIVE member is, so a completed box does not flip when a job inside an iced subbox, or an iced member given a status, ends later. Nor is such a member's own change a verdict: if no other member votes, the box keeps its status, so a box that never ran stays INACTIVE; when the member that changed is in the run, DL-242's vacuous SUCCESS stands. An iced member that is live, or holds a live or queued job, is not dropped: its own status votes, and a live one blocks the re-derivation. `vote`: the iced member's status counts. A member that is not iced votes under both values. "Basic Box Job Concepts" (AutoSys 12.0 and 24.2) ignores only INACTIVE members and does not name ON_ICE; "Job States" (12.0 and 24.2) says an ON_ICE job "is removed from the job stream but is still defined", and SEM-11's fold already skips such a member (DL-304). The runbook's Q16 protocol settles which value AutoSys follows. SEM-15, SEM-20. |
-| `process-leak` | `terminate`, `leak` | `terminate` | `leak` | The processes a job's command leaves running when it exits: what is left of its recorded process group and every process carrying its `DSL41_COOKIE` (the wrapper protocol). `terminate`: a leak, stopped like any stop, TERM, `grace_term_s`, then KILL, each process by itself; the outcome stays what the command returned, the attempt closes with `ladder_done`, and the job's next run waits for it. `leak`: left running with a warning naming the job, the run and the pids, and the attempt settles at once; the drain and the restart leave them too. KILLJOB "kills the currently running process and the associated process group but does not kill orphan processes" (AutoSys events reference); a command that exits on its own leaves its processes running under the vendor. Linux with either pidfd or start-token-checked `os.kill`; elsewhere the leader and the group decide as before the cookie. |
 
 ## 9. Time domains (E2)
 
@@ -2105,7 +2123,9 @@ Mail and pager integrations remain site-owned. The optional best-effort status
 hook is §4's notification boundary (DL-446); delivery guarantees and durable
 alarm delivery are non-goals. An alarm is never a store record of its own.
 Also per-run cgroup or scope containment: a stated limit, not a hardening to
-build, and no `--scope` option exists (§6a, DL-403).
+build, and no `--scope` option exists (§6a, DL-403). Also any guard over what a
+command leaves behind after it ended: no leak check, no warning and no held
+attempt (DL-576).
 Resource/load management is single-node (DL-50): the oracle honors it as
 capacity buckets, and preflight refuses the unmodelable. Out of scope:
 DEPLETABLE replenishment (mid-run `update_resource` = SEM-16), and
@@ -2205,7 +2225,7 @@ the split cannot decay into a second name for one file.
   `transitions` query's request and answer (DL-536).
 - `runner_runs.py`: the `history` query: a job's past runs, one page folded from the
   history index (DL-540).
-- `runner_attempts.py` and `runner_stops.py`: interruption plans and process cleanup (DL-429).
+- `runner_attempts.py` and `runner_stops.py`: interruption plans, stops through the wrapper and a restart's cleanup (DL-429, DL-576).
 - `engine_charts.py`: attempt and engine lifecycle declarations (DL-426).
 - `reload_update.py` and `runner_update.py`: update declaration and wiring (DL-432).
 - `main_config.py`, `reload_plan.py` and `cli_reload.py`: main config,

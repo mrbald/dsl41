@@ -4,26 +4,25 @@
 dispatched run's process: SPAWNING, RUNNING, STOPPING, ENDED. The charts run on the engine's
 executor, `ENGINE_KEY` for the one lifecycle instance and one instance per attempt.
 
-An attempt instance is keyed by the attempt id, never by the job or the run: a late timer of a
+An attempt instance is keyed by the attempt id, never by the job or the run: a late record of a
 settled attempt must not reach its successor.
 
-Events of the attempt: `spawn_recorded`, `spawn_failed`, `stop` (cause `engine_stop`,
-`update_stop` or `wrapper_lost`), `exit_recorded`, `wrapper_gone`, `record_timeout` and
-`engine_died`. `wrapper_gone` means the wrapper exited without a record and the command is dead;
-the tier establishes both before it posts. A wrapper lost while its command lives is a `stop`
-with cause `wrapper_lost`. `engine_died` is a restart's: the engine that ran the attempt died
-and its wrapper left no record, so the attempt ended with that engine, whatever is left of its
-command (spec-restart §4, DL-433).
+Events of the attempt: `spawn_recorded`, `spawn_failed`, `stop` (cause `oracle_kill`,
+`engine_stop` or `update_stop`), `exit_recorded`, `wrapper_gone` and `engine_died`.
+`wrapper_gone` means the wrapper exited without a record: one the engine killed before it had
+the spec line, or one lost, whose command the tier ended first by its marker (DL-576).
+`engine_died` is a restart's: the engine that ran the attempt died and its wrapper left no
+record, so the attempt ended with that engine (spec-restart §4, DL-433).
 
 The charts do no I/O and read no clock. A tier posts the events, with the time it read in the
 payload, and carries out the `Intent`s an outcome reports. Both charts end in a final state, which
 ignores every later event (statechart-engine ss10), so a late record or a second `abort_deadline`
 needs no row.
 
-Two stops use one attempt path. A drain sends `stop` with cause `engine_stop` to every unsettled
+Every stop uses one attempt path. A drain sends `stop` with cause `engine_stop` to every unsettled
 attempt; an update sends `stop` with cause `update_stop` to the attempts of the jobs it touches.
-The engine chart has no event for an update. The TERM, grace, KILL ladder is the one `stop`
-intent; the attempt arms one timer, `record_timeout`, and only in STOPPING.
+The engine chart has no event for an update. The one `stop` intent asks the wrapper to stop its
+command; the attempt then waits for the wrapper's exit, with no timer (DL-576).
 """
 
 from __future__ import annotations
@@ -64,25 +63,24 @@ ABORT_DEADLINE: Final = "abort_deadline"
 SPAWN_RECORDED: Final = "spawn_recorded"
 #: The spawn failed and the attempt never ran. The payload is the error text, or None.
 SPAWN_FAILED: Final = "spawn_failed"
-#: Stop the attempt. The payload is the cause, `ENGINE_STOP` or `UPDATE_STOP`.
+#: Stop the attempt. The payload is the cause: `ORACLE_KILL`, `ENGINE_STOP` or `UPDATE_STOP`.
 STOP: Final = "stop"
 #: The wrapper's record of the command's end. The payload is an `ExitRecord`.
 EXIT_RECORDED: Final = "exit_recorded"
-#: The wrapper exited and left no record, and the command is dead. The tier establishes both
-#: before it posts the event. A wrapper lost while its command lives gets `stop` with cause
-#: `WRAPPER_LOST` instead, so the ladder runs and `record_timeout` ends the attempt.
+#: The wrapper exited and left no record. The payload is the cause of an attempt that took no
+#: stop: `WRAPPER_LOST` for a wrapper the engine did not kill, whose command the tier ended by
+#: its marker before it posts the event (DL-576).
 WRAPPER_GONE: Final = "wrapper_gone"
-#: `grace_kill` passed after the last KILL and no record came. It is re-armable: the tier posts
-#: it with the generation the chart holds when the timer was armed.
-RECORD_TIMEOUT: Final = "record_timeout"
 #: A restart found the attempt open with no record: the engine that ran it died, and so did the
 #: attempt (spec-restart §4, DL-433). The payload is None, or the `AttemptOutcome` the restart
 #: gives it instead (a quarantine, ss7). What is left of its command is cleanup, never this
 #: event's.
 ENGINE_DIED: Final = "engine_died"
 
-#: The causes of `stop`. `WRAPPER_LOST` is for a wrapper that exited with no record while its
-#: command may still live.
+#: The causes of `stop`, and `WRAPPER_LOST`, the cause of an attempt whose wrapper the engine
+#: did not kill exited with no record and no stop taken first. `ORACLE_KILL` is a stop the
+#: oracle decided: a KILLJOB, a `term_run_time`, a run the oracle ended.
+ORACLE_KILL: Final = "oracle_kill"
 ENGINE_STOP: Final = "engine_stop"
 UPDATE_STOP: Final = "update_stop"
 WRAPPER_LOST: Final = "wrapper_lost"
@@ -93,7 +91,11 @@ ENGINE_DEATH: Final = "engine_death"
 #: or do not read, or its processes cannot be read (spec-restart §7, DL-433).
 QUARANTINED: Final = "quarantined"
 
-#: The seconds the drain's deadline adds to `grace_term_s + grace_kill_s`.
+#: The `status.json` cause the wrapper writes for a stop a `kill` line started (DL-575): the
+#: engine writes one only for an oracle kill (DL-576).
+KILL_REQUESTED: Final = "kill requested"
+
+#: The seconds the drain's deadline adds to the longest stop sequence and `grace_kill_s`.
 DRAIN_MARGIN_S: Final = 5.0
 
 # -- the intents: the named effects a tier carries out, in the order an outcome lists them
@@ -106,12 +108,6 @@ RECORD_CLEAN_SHUTDOWN: Final = "record_clean_shutdown"
 RECORD_UNCLEAN_SHUTDOWN: Final = "record_unclean_shutdown"
 EXIT_PROCESS: Final = "exit_process"
 STOP_ATTEMPT: Final = "stop_attempt"
-#: Arm `record_timeout` at `grace_kill` after the last KILL. The chart moves the timer to a new
-#: generation in the same microstep; the action cannot see it, so the tier reads
-#: `Executor.generation(key, RECORD_TIMEOUT)` right after the macrostep, before it posts any
-#: other event, and posts the timer's event with that generation.
-ARM_RECORD_TIMEOUT: Final = "arm_record_timeout"
-CANCEL_RECORD_TIMEOUT: Final = "cancel_record_timeout"
 JOURNAL_SHUTDOWN_DURING_STARTUP: Final = "journal_shutdown_during_startup"
 RECORD_OUTCOME: Final = "record_outcome"
 
@@ -126,11 +122,14 @@ class Intent:
 
 @dataclass(frozen=True)
 class DrainRequest:
-    """The payload of `stop_requested`: the time the tier read and the engine's two graces."""
+    """The payload of `stop_requested`: the time the tier read, the engine's two graces, and
+    the longest KILLJOB sequence a wrapper may still run, `5(n-1)` seconds for a list of `n`
+    signals (DL-462, DL-576)."""
 
     now: float
     grace_term_s: float
     grace_kill_s: float
+    kill_s: float = 0.0
 
 
 @dataclass
@@ -188,11 +187,14 @@ class AttemptRecord:
 
 
 def _begin_drain(ctx: Context) -> Effects:
-    """Set the deadline to now plus both graces plus five seconds. Journal the draining record,
-    send `stop` to every unsettled attempt, cancel the file watchers and arm the deadline."""
+    """Set the deadline to now plus the longest stop sequence, `grace_term_s` for a closed pipe
+    or `kill_s` for a KILLJOB already under way, which the close does not shorten, plus
+    `grace_kill_s` and five seconds (DL-576). Journal the draining record, send `stop` to every
+    unsettled attempt, cancel the file watchers and arm the deadline."""
     life: Lifecycle = ctx.data
     request: DrainRequest = ctx.event.payload
-    life.deadline = request.now + request.grace_term_s + request.grace_kill_s + DRAIN_MARGIN_S
+    sequence = max(request.grace_term_s, request.kill_s)
+    life.deadline = request.now + sequence + request.grace_kill_s + DRAIN_MARGIN_S
     return Effects(
         intents=(
             Intent(JOURNAL_DRAINING),
@@ -338,47 +340,36 @@ ENGINE_LIFECYCLE: Final = Statechart(
 
 
 def _stop(ctx: Context) -> Effects:
-    """Take the stop and keep its cause. One `stop_attempt` intent runs the whole ladder or,
-    before the wrapper launched anything, kills the wrapper. The `record_timeout` timer is
-    armed after the KILL, under a new generation."""
+    """Take the stop and keep its cause. One `stop_attempt` intent asks the wrapper to stop the
+    command, or kills a wrapper that has not got its spec line (DL-576)."""
     record: AttemptRecord = ctx.data
     cause: str = ctx.event.payload
     record.cause = cause
-    return Effects(
-        intents=(Intent(STOP_ATTEMPT, cause), Intent(ARM_RECORD_TIMEOUT)),
-        rearm=(RECORD_TIMEOUT,),
-    )
-
-
-def _stop_again(ctx: Context) -> Effects:
-    """The wrapper launched before the stop landed: run the ladder again, on the recorded pgid,
-    with the cause the attempt already holds. The timer moves to a new generation, so the first
-    ladder's timer is stale."""
-    record: AttemptRecord = ctx.data
-    return Effects(
-        intents=(Intent(STOP_ATTEMPT, record.cause), Intent(ARM_RECORD_TIMEOUT)),
-        rearm=(RECORD_TIMEOUT,),
-    )
+    return Effects(intents=(Intent(STOP_ATTEMPT, cause),))
 
 
 def _end(record: AttemptRecord, outcome: AttemptOutcome) -> Effects:
-    """Keep the outcome, journal it and cancel the `record_timeout` timer."""
+    """Keep the outcome and journal it."""
     record.outcome = outcome
-    return Effects(intents=(Intent(RECORD_OUTCOME, outcome), Intent(CANCEL_RECORD_TIMEOUT)))
+    return Effects(intents=(Intent(RECORD_OUTCOME, outcome),))
 
 
 def outcome_of(exit_record: ExitRecord, cause: str | None) -> AttemptOutcome:
     """The one place an outcome is derived from a wrapper record. `terminated_by` None is
-    `natural`. `lifeline` is `stopped{lifeline}`. `stop` is `stopped` with the cause of the stop
-    the attempt holds, or `stop` when it holds none. `wrapper` is `spawn_failed`. Every outcome
-    carries the record as evidence."""
+    `natural`. `lifeline` is `stopped{lifeline}`. `stop` is `stopped` with the first cause of
+    the stop the attempt holds, whatever cause the record carries (DL-576). When it holds none
+    (a restart's), a record of a `kill` line is the oracle's kill, the one stop that writes
+    one, and any other is `stop`. `wrapper` is `spawn_failed`. Every outcome carries the record
+    as evidence."""
     match exit_record.terminated_by:
         case None:
             return AttemptOutcome("natural", record=exit_record)
         case "lifeline":
             return AttemptOutcome("stopped", cause="lifeline", record=exit_record)
         case "stop":
-            return AttemptOutcome("stopped", cause=cause or "stop", record=exit_record)
+            if cause is None:
+                cause = ORACLE_KILL if exit_record.cause == KILL_REQUESTED else "stop"
+            return AttemptOutcome("stopped", cause=cause, record=exit_record)
         case "wrapper":
             return AttemptOutcome("spawn_failed", record=exit_record)
 
@@ -398,17 +389,17 @@ def _end_from_record(ctx: Context) -> Effects:
 
 
 def _end_unobservable(ctx: Context) -> Effects:
-    """No record: the wrapper is gone, or none came `grace_kill` after the last KILL. Outcome
-    `unobservable`, with the cause of the stop the attempt took, if any. A record that comes later is kept as evidence and does not reopen the
-    attempt."""
+    """No record: the wrapper exited without one. Outcome `unobservable`, with the cause of the
+    stop the attempt took first, else the event's (`WRAPPER_LOST`, DL-576)."""
     record: AttemptRecord = ctx.data
-    return _end(record, AttemptOutcome("unobservable", cause=record.cause))
+    given: str | None = ctx.event.payload
+    return _end(record, AttemptOutcome("unobservable", cause=record.cause or given))
 
 
 def _end_engine_died(ctx: Context) -> Effects:
     """The engine that ran the attempt died and no record came: outcome `unobservable`, with the
     cause of the stop the attempt took first, else `engine_death`; or the outcome the restart
-    gives (a quarantine). No ladder runs and no timer is armed (spec-restart §4, DL-433)."""
+    gives (a quarantine) (spec-restart §4, DL-433)."""
     record: AttemptRecord = ctx.data
     given: AttemptOutcome | None = ctx.event.payload
     death = AttemptOutcome("unobservable", cause=record.cause or ENGINE_DEATH)
@@ -446,15 +437,21 @@ ATTEMPT: Final = Statechart(
         Row("attempt.04", "RUNNING", STOP, "STOPPING", action="stop"),
         Row("attempt.05", "RUNNING", EXIT_RECORDED, "ENDED", action="end_from_record"),
         Row("attempt.06", "STOPPING", EXIT_RECORDED, "ENDED", action="end_from_record"),
-        Row("attempt.07", "STOPPING", RECORD_TIMEOUT, "ENDED", action="end_unobservable"),
         Row(
             "attempt.08",
             "STOPPING",
             STOP,
             kind="ignored",
-            note="The ladder already runs; the first cause stands.",
+            note="The wrapper already stops the command; the first cause stands.",
         ),
-        Row("attempt.09", "STOPPING", SPAWN_RECORDED, kind="internal", action="stop_attempt"),
+        Row(
+            "attempt.09",
+            "STOPPING",
+            SPAWN_RECORDED,
+            kind="ignored",
+            note="The command started before the stop reached the wrapper, which stops it; the"
+            " tier keeps the pid and starts nothing (DL-576).",
+        ),
         Row("attempt.10", "STOPPING", SPAWN_FAILED, "ENDED", action="end_spawn_failed"),
         Row("attempt.11", "SPAWNING", EXIT_RECORDED, "ENDED", action="end_from_record"),
         Row("attempt.12", "SPAWNING", WRAPPER_GONE, "ENDED", action="end_unobservable"),
@@ -466,20 +463,13 @@ ATTEMPT: Final = Statechart(
     ),
     actions={
         "stop": _stop,
-        "stop_attempt": _stop_again,
         "end_spawn_failed": _end_spawn_failed,
         "end_from_record": _end_from_record,
         "end_unobservable": _end_unobservable,
         "end_engine_died": _end_engine_died,
     },
-    time_events=(TimeEvent(RECORD_TIMEOUT, generation=True),),
     clock="logical",
     exclusions=(
-        Exclusion(
-            "SPAWNING",
-            RECORD_TIMEOUT,
-            "the timer is armed in STOPPING only",
-        ),
         Exclusion(
             "RUNNING",
             SPAWN_RECORDED,
@@ -490,11 +480,6 @@ ATTEMPT: Final = Statechart(
             "RUNNING",
             SPAWN_FAILED,
             "a spawn that left spawn.json did not fail",
-        ),
-        Exclusion(
-            "RUNNING",
-            RECORD_TIMEOUT,
-            "the timer is armed in STOPPING only",
         ),
     ),
 )

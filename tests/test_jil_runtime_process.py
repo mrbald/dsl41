@@ -1,12 +1,10 @@
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import signal
 import subprocess
 import sys
-import time
 from datetime import datetime
 from pathlib import Path
 
@@ -98,56 +96,6 @@ def test_watcher_bad_and_torn_evidence(tmp_path: Path):
         adapters.read_watch_log(tmp_path)
 
 
-def test_selected_ladder_real_target_and_spacing():
-    process = subprocess.Popen(
-        [
-            sys.executable,
-            "-c",
-            "import signal,time; signal.signal(signal.SIGINT,signal.SIG_IGN); print('ready',flush=True); time.sleep(30)",
-        ],
-        stdout=subprocess.PIPE,
-        start_new_session=True,
-        text=True,
-    )
-    assert process.stdout is not None and process.stdout.readline().strip() == "ready"
-    token = procid.proc_start_token(process.pid)
-    assert token is not None
-    start = time.monotonic()
-    try:
-        asyncio.run(
-            adapters.selected_signal_ladder(process.pid, token, (signal.SIGINT, signal.SIGKILL))
-        )
-        assert process.wait(timeout=5) == -signal.SIGKILL
-        assert time.monotonic() - start >= 5.0
-    finally:
-        if process.poll() is None:
-            process.kill()
-        process.wait()
-        process.stdout.close()
-
-
-def test_selected_ladder_guards_and_unknown(monkeypatch):
-    sent = []
-    monkeypatch.setattr(
-        procid, "signal_ours", lambda pid, token, sig, **kw: sent.append((pid, token, sig)) or True
-    )
-    asyncio.run(
-        adapters.selected_signal_ladder(
-            1, "old", (9,), lambda: procid.Left("ours", {123: "token"}), pidfd=False
-        )
-    )
-    assert sent == [(123, "token", 9)]
-    with pytest.raises(OSError, match="unknown"):
-        asyncio.run(
-            adapters.selected_signal_ladder(
-                1, "old", (9,), lambda: procid.Left("unknown", reason="unknown")
-            )
-        )
-    sent.clear()
-    asyncio.run(adapters.selected_signal_ladder(1, "old", (9,), lambda: procid.NOTHING_LEFT))
-    assert not sent
-
-
 def test_pid_token_guard_leaves_real_unrelated_process_alive():
     process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
     try:
@@ -158,68 +106,6 @@ def test_pid_token_guard_leaves_real_unrelated_process_alive():
     finally:
         process.terminate()
         process.wait(timeout=5)
-
-
-def test_signal_ladder_stops_after_early_exit():
-    process = subprocess.Popen(
-        [sys.executable, "-c", "import time; print('ready',flush=True); time.sleep(30)"],
-        stdout=subprocess.PIPE,
-        start_new_session=True,
-        text=True,
-    )
-    assert process.stdout is not None and process.stdout.readline().strip() == "ready"
-    token = procid.proc_start_token(process.pid)
-    assert token is not None
-    start = time.monotonic()
-    try:
-        asyncio.run(
-            adapters.selected_signal_ladder(process.pid, token, (signal.SIGTERM, signal.SIGKILL))
-        )
-        assert process.wait(timeout=5) == -signal.SIGTERM
-        assert time.monotonic() - start < 5.0
-    finally:
-        if process.poll() is None:
-            process.kill()
-        process.wait()
-        process.stdout.close()
-
-
-def test_signal_ladder_target_failures(monkeypatch):
-    monkeypatch.setattr(procid, "signal_ours", lambda *args, **kwargs: False)
-    monkeypatch.setattr(procid, "scanned_process_gone", lambda *args: True)
-    asyncio.run(
-        adapters.selected_signal_ladder(1, "token", (9,), lambda: procid.Left("ours", {2: "old"}))
-    )
-    monkeypatch.setattr(procid, "scanned_process_gone", lambda *args: False)
-    with pytest.raises(OSError, match="not sent"):
-        asyncio.run(
-            adapters.selected_signal_ladder(
-                1, "token", (9,), lambda: procid.Left("ours", {2: "old"})
-            )
-        )
-
-    def failed_read(*args):
-        raise OSError("permission denied")
-
-    monkeypatch.setattr(procid, "scanned_process_gone", failed_read)
-    with pytest.raises(OSError, match="identity read failed"):
-        asyncio.run(
-            adapters.selected_signal_ladder(
-                1, "token", (9,), lambda: procid.Left("ours", {2: "old"})
-            )
-        )
-
-
-def test_signal_ladder_group_requires_leader_proof(monkeypatch):
-    calls = []
-    monkeypatch.setattr(procid, "verify_alive", lambda *args: False)
-    monkeypatch.setattr(procid, "killpg_quiet", lambda *args: calls.append(args))
-    asyncio.run(adapters.selected_signal_ladder(123, "wrong", (9,)))
-    assert calls == []
-    monkeypatch.setattr(procid, "verify_alive", lambda *args: True)
-    monkeypatch.setattr(adapters, "group_has_live_member", lambda *args: False)
-    asyncio.run(adapters.selected_signal_ladder(123, "right", (9,)))
-    assert calls == []
 
 
 def test_pattern_observe_race_and_duplicate(tmp_path: Path, monkeypatch):
@@ -478,104 +364,6 @@ def test_pattern_complete_bad_start_is_not_no_start(tmp_path: Path):
     log.write_bytes(b"{bad}\n")
     with pytest.raises(EngineError, match="line"):
         adapters.read_watch_log(tmp_path)
-
-
-def test_signal_ladder_sends_terminal_to_all_after_early_refusal(monkeypatch):
-    from types import SimpleNamespace
-
-    calls = []
-    reads = []
-    times = iter([0.0, 6.0])
-    monkeypatch.setattr(adapters, "time", SimpleNamespace(monotonic=lambda: next(times)))
-    monkeypatch.setattr(procid, "scanned_process_gone", lambda *args: False)
-    monkeypatch.setattr(
-        procid, "killpg_quiet", lambda *args: pytest.fail("unexpected group signal")
-    )
-
-    def send(pid, token, sig, **kwargs):
-        calls.append((pid, token, sig))
-        return not (pid == 101 and sig == signal.SIGINT)
-
-    monkeypatch.setattr(procid, "signal_ours", send)
-
-    def members():
-        reads.append(1)
-        tokens = ("A-final", "B-final") if len(reads) >= 3 else ("A-first", "B-first")
-        return procid.Left("ours", {101: tokens[0], 202: tokens[1]})
-
-    with pytest.raises(OSError, match="signal 2 not sent to pid 101"):
-        asyncio.run(
-            adapters.selected_signal_ladder(
-                1, "leader", (signal.SIGINT, signal.SIGKILL), members, pidfd=False
-            )
-        )
-    assert calls == [
-        (101, "A-first", signal.SIGINT),
-        (202, "B-first", signal.SIGINT),
-        (101, "A-final", signal.SIGKILL),
-        (202, "B-final", signal.SIGKILL),
-    ]
-    assert len(reads) >= 3
-
-
-def test_signal_ladder_terminal_refusal_still_sends_other_target(monkeypatch):
-    calls = []
-    monkeypatch.setattr(procid, "scanned_process_gone", lambda *args: False)
-
-    def send(pid, token, sig, **kwargs):
-        calls.append((pid, token, sig))
-        return pid != 101
-
-    monkeypatch.setattr(procid, "signal_ours", send)
-    with pytest.raises(OSError, match="signal 9 not sent to pid 101"):
-        asyncio.run(
-            adapters.selected_signal_ladder(
-                1,
-                "leader",
-                (signal.SIGKILL,),
-                lambda: procid.Left("ours", {101: "A", 202: "B"}),
-                pidfd=False,
-            )
-        )
-    assert calls == [(101, "A", signal.SIGKILL), (202, "B", signal.SIGKILL)]
-
-
-def test_signal_ladder_reports_prior_failure_after_proven_disappearance(monkeypatch):
-    readings = iter([procid.Left("ours", {101: "A"}), procid.NOTHING_LEFT])
-    calls = []
-    monkeypatch.setattr(
-        procid, "signal_ours", lambda pid, token, sig, **kwargs: calls.append((pid, sig)) or False
-    )
-    monkeypatch.setattr(procid, "scanned_process_gone", lambda *args: False)
-    with pytest.raises(OSError, match="signal 2 not sent") as exc:
-        asyncio.run(
-            adapters.selected_signal_ladder(
-                1, "leader", (signal.SIGINT, signal.SIGKILL), lambda: next(readings)
-            )
-        )
-    assert calls == [(101, signal.SIGINT)] and "still alive" not in str(exc.value)
-
-
-def test_signal_ladder_unknown_membership_keeps_verified_terminal_sends(monkeypatch):
-    from types import SimpleNamespace
-
-    calls = []
-    times = iter([0.0, 6.0])
-    monkeypatch.setattr(adapters, "time", SimpleNamespace(monotonic=lambda: next(times)))
-    monkeypatch.setattr(
-        procid, "signal_ours", lambda pid, token, sig, **kwargs: calls.append((pid, sig)) or True
-    )
-
-    def unreadable():
-        return procid.Left("unknown", {202: "B"}, "membership unreadable")
-
-    with pytest.raises(OSError, match="membership unreadable"):
-        asyncio.run(
-            adapters.selected_signal_ladder(
-                1, "leader", (signal.SIGINT, signal.SIGKILL), unreadable
-            )
-        )
-    assert calls == [(202, signal.SIGINT), (202, signal.SIGKILL)]
 
 
 def test_pattern_corrupt_interior_record_does_not_redispatch(tmp_path: Path):

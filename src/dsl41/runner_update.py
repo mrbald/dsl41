@@ -295,11 +295,9 @@ class EngineUpdate:
         self.tier: UpdateTier | None = None
         #: the outcomes of stop-set attempts that ended while the update stops, by run id
         self._kept: dict[str, AttemptOutcome] = {}
-        #: kept attempts whose stop's cleanup is not done yet, and kept interruptions of jobs
-        #: whose mark the plan changes, each by run id with its job
-        self._cleaning: dict[str, str] = {}
         #: the stop-set jobs that ended during a restart's catch-up, for its first look
         self._ended_meanwhile: list[str] = []
+        #: kept interruptions of jobs whose mark the plan changes, by run id with its job
         self._others: dict[str, str] = {}
         #: the jobs whose `non-idempotent.toml` mark the plan adds or removes
         self._moved: frozenset[str] = frozenset()
@@ -510,7 +508,7 @@ class EngineUpdate:
     def _begin(self, request: UpdateRequest, opened: OpenedPlan, admitted: Admitted) -> None:
         """Install a new admission."""
         attempts = {job: self.engine.attempt_of_run(job, run) for job, run in admitted.stop_runs}
-        self._install(request, opened, admitted, attempts, {})
+        self._install(request, opened, admitted, attempts)
 
     def _install(
         self,
@@ -518,17 +516,15 @@ class EngineUpdate:
         opened: OpenedPlan,
         admitted: Admitted,
         attempts: dict[str, str | None],
-        cleaning: dict[str, str],
     ) -> None:
         """Install the update and its selected attempts before creating its tier (DL-432)."""
         engine = self.engine
         self._request, self._opened = request, opened
-        self._kept, self._cancelled, self._cleaning, self._others = {}, [], {}, {}
+        self._kept, self._cancelled, self._others = {}, [], {}
         self._moved = frozenset(engine.marked ^ set(opened.marked.names))
         self._held = admitted.dispatch_filter
         self._admitted = admitted
         self._attempts = attempts
-        self._cleaning = cleaning
         self.tier = UpdateTier(self, self._prepare)
 
     def _post[T](self, post: Callable[[UpdateTier], T]) -> T:
@@ -604,10 +600,7 @@ class EngineUpdate:
             # a watch is no clearance to wait for: the fold reads its log (DL-526)
             if run_id in table and catalog[job].job_type != "FW"
         }
-        # an attempt whose outcome is in while its cleanup was cut short is down once the
-        # catch-up's cleanup step has finished it (`cleaned`)
-        cleaning = {run_id: job for job, run_id in still.items() if table[run_id].closing}
-        self._install(request, opened, admitted, attempts, cleaning)
+        self._install(request, opened, admitted, attempts)
         # the request's own answer: a retry under its id while it still stops waits on it
         self._answer = UpdateAnswer(admitted)
         self._answer.applied = asyncio.get_running_loop().create_future()
@@ -632,22 +625,12 @@ class EngineUpdate:
 
     def keep(self, run_id: str, job: str, outcome: AttemptOutcome) -> None:
         """Keep an ended attempt's outcome for the application (`keeps`). A stop-set attempt
-        is down once its stop is finished (`Engine.stop_done`: the ladder done, nothing of it
-        left), which may come after its record (`cleaned`); any other is only kept."""
+        is down at its outcome: its wrapper has exited and its record was read, which is the
+        end of its stop, told once (DL-576); any other is only kept."""
         self._kept[run_id] = outcome
         if self._attempts.get(job) != run_id:
             self._others[run_id] = job
-        elif self.engine.stop_done(run_id):
-            self.ended(job)
         else:
-            self._cleaning[run_id] = job  # down once `cleaned`
-
-    def cleaned(self, run_id: str) -> None:
-        """An attempt's ladder ended or its held group is gone: a kept stop-set attempt whose
-        stop is now finished is down."""
-        job = self._cleaning.get(run_id)
-        if job is not None and self.engine.stop_done(run_id):
-            del self._cleaning[run_id]
             self.ended(job)
 
     def ended(self, job: str | None) -> None:
@@ -657,7 +640,7 @@ class EngineUpdate:
         only in the loop."""
         if not self.direct and self.engine.catching_up:
             # the catch-up's own first look takes it (`look`, spec-restart §6)
-            # Only the loop's direct first look passes None; keep/cleaned name a job (DL-432).
+            # Only the loop's direct first look passes None; keep names a job (DL-432).
             assert job is not None
             self._ended_meanwhile.append(job)
         elif not self.direct:
@@ -722,10 +705,6 @@ class EngineUpdate:
         known = run_id is not None and tier.knows(run_id)
         if known and tier.state(str(run_id)) in UNSETTLED:
             tier.stop(str(run_id), cause)
-            return
-        if run_id is not None and not engine.stop_done(run_id):
-            # ended before the update, its cleanup still running: down once that is finished
-            self._cleaning[run_id] = job
             return
         if not known and (run := engine.cancel_and_reap(job, run_id)) is not None:
             self._cancelled.append((job, run, run_id))

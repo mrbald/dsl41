@@ -120,7 +120,10 @@ from dsl41.runner_clock import EngineError
 #: attempt's process cookie is `<root_id>.<run id>`, so one scan reads every attempt of the run
 #: root whichever engine start launched it. A store with no `root_id` refuses by name.
 #: 28 (DL-447): dispatches and snapshots retain runtime environments and absolute stream paths.
-STATE_MACHINE_VERSION = 28
+#: 29 (DL-576): a running attempt is stopped only through its wrapper. No `outcome` record
+#: carries `ladder`, no `follow_up` record is `ladder_done`, and no snapshot's open attempt is
+#: `closing`; the `process-leak` switch is gone. A store of an earlier version refuses at start.
+STATE_MACHINE_VERSION = 29
 
 LOCK_NAME = "leader.lock"
 

@@ -353,9 +353,9 @@ class EngineSettings(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    #: from TERM to KILL in a stop ladder
+    #: from TERM to KILL in a stop sequence: the wrapper's at a closed pipe, a restart's ladder
     grace_term_s: Annotated[float, Field(gt=0)] = GRACE_TERM_S
-    #: from KILL to the wrapper's record
+    #: what the drain's deadline allows from the last KILL to the wrapper's record
     grace_kill_s: Annotated[float, Field(gt=0)] = GRACE_KILL_S
     #: the snapshot cadence when the journal moved
     snapshot_interval_s: Annotated[float, Field(gt=0)] = 300.0

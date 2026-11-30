@@ -20,7 +20,7 @@ from dispatch_fixtures import dispatch_record
 from reload_fixtures import prepare_estate
 from store_surgery import rows
 from test_engine_stops_cookie import PGID, RUN_ID, T0, _Procs
-from test_update_atomic import _dispatched, _Ladders, _queued
+from test_update_atomic import _dispatched, _queued
 from test_update_settlement import (
     ANCHOR,
     SIGNALED,
@@ -70,10 +70,8 @@ def _status(engine: Engine, job: str) -> str:
     return engine.oracle.store.job[job].status
 
 
-def _teardown(engine: Engine, ladders: _Ladders | None = None) -> Any:
+def _teardown(engine: Engine) -> Any:
     async def down() -> None:
-        if ladders is not None:
-            ladders.open_all()
         engine.stops.cancel_all()
         await engine.shutdown()
         _close(engine)
@@ -144,9 +142,9 @@ def test_an_update_admission_and_an_exit_of_a_job_it_selects_take_effect_in_arri
     still selects `j` (its row is RUNNING until the plan's feed), finds its attempt ended and
     finished, and applies in the admission step with nothing kept for `j`. With the admission
     taken first, the exit arrives while `j` is stopping: it counts as the stop's, its outcome is
-    kept for the application, and `j` reruns under the new revision."""
+    kept for the application, which its notice brings at once (DL-576), and `j` reruns under
+    the new revision."""
     _Procs(monkeypatch)
-    ladders = _Ladders(monkeypatch)
     seen: list[object] = []
 
     async def scenario() -> None:
@@ -166,14 +164,13 @@ def test_an_update_admission_and_an_exit_of_a_job_it_selects_take_effect_in_arri
                 await engine.run_until_quiescent(T0)
                 engine.attempts.status_recorded(RUN_ID, EXIT_0)
                 seen.append(_queued(engine))
-                await ladders.end(engine, RUN_ID, PGID)
                 await engine.run_until_quiescent(T0)
             decision = answer.result().decision
             assert isinstance(decision, Admitted)
             seen.append(decision.stop_set)
             seen.append((engine.config_rev, _status(engine, "j")))
         finally:
-            await _teardown(engine, ladders)
+            await _teardown(engine)
 
     asyncio.run(scenario())
     order = [o for o in _journal(tmp_path) if o[3] in (RUN_ID, None) or o[0] == "dispatch"]
@@ -190,7 +187,7 @@ def test_an_update_admission_and_an_exit_of_a_job_it_selects_take_effect_in_arri
         assert applied < feed
         assert seen[1:] == [("j",), (2, "SUCCESS")]
     else:
-        assert seen[0] == []  # the outcome is kept: nothing is queued until the stop ends
+        assert seen[0] == [("update_exit", "j")]  # the record ends the stop: one notice
         assert order[outcome][1] == "stopped" and applied < outcome
         assert body["stopped"] == [["j", "rerun"]] and len(reruns) == 1 and reruns[0] > outcome
         assert seen[1:] == [("j",), (2, "RUNNING")]
@@ -225,37 +222,31 @@ def _spawning(engine: Engine, job: str, attempt: str) -> None:
     engine._restored.discard(attempt)
 
 
-@pytest.mark.parametrize("first", ["spawn_failed", "record_timeout"])
-def test_a_spawn_failure_and_a_current_record_timeout_the_first_to_arrive_ends_the_attempt(
+@pytest.mark.parametrize("first", ["spawn_failed", "wrapper_gone"])
+def test_a_spawn_failure_and_a_wrapper_gone_the_first_to_arrive_ends_the_attempt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: str
 ) -> None:
-    """DL-523: `j`'s attempt is stopping before any `spawn.json` and its spool holds nothing.
-    Whichever report arrives first ends the attempt in its turn, with its outcome and plan: a
-    spawn failure completes (its feed is queued), a current record timeout is unobservable and
-    reruns at once. The other report then meets an ended attempt and changes nothing. The stop
-    before any `spawn.json` is posted directly with cause `wrapper_lost`; no validated input is
-    known to reach it (DL-491)."""
+    """DL-523, DL-576: `j`'s attempt is stopping before any `spawn.json` and its spool holds
+    nothing. Whichever report arrives first ends the attempt in its turn, with its outcome and
+    plan: a spawn failure completes (its feed is queued), a wrapper that exited with no record
+    is unobservable and reruns at once. The other report then meets an ended attempt and
+    changes nothing. The stop before any `spawn.json` is posted directly with cause
+    `wrapper_lost`; no validated input is known to reach it (DL-491)."""
     _Procs(monkeypatch)
-    timers: list[tuple[str, int]] = []
     seen: list[object] = []
 
     async def scenario() -> None:
         engine = _engine(tmp_path, _jil({"j": "sleep 30"}))
-        monkeypatch.setattr(engine.stops, "kill_wrapper", lambda _attempt: False)
-        monkeypatch.setattr(
-            engine.stops, "arm_timer", lambda key, gen, _delay: timers.append((key, gen))
-        )
         try:
             engine.inject(Event(at=T0, kind="FORCE_STARTJOB", payload={"job": "j"}))
             await engine.run_until_quiescent(T0)
             _spawning(engine, "j", RUN_ID)
             engine.attempts.stop(RUN_ID, "wrapper_lost")
-            [(key, generation)] = timers
             reports = {
                 "spawn_failed": lambda: engine.attempts.spawn_failed(RUN_ID, "no such file"),
-                "record_timeout": lambda: engine.attempts.record_timeout(key, generation),
+                "wrapper_gone": lambda: engine.attempts.wrapper_exited(RUN_ID, None),
             }
-            second = "record_timeout" if first == "spawn_failed" else "spawn_failed"
+            second = "wrapper_gone" if first == "spawn_failed" else "spawn_failed"
             reports[first]()
             journal = len(rows(tmp_path / "run"))
             seen.append((engine.attempts.state(RUN_ID), _queued(engine)))
@@ -530,7 +521,6 @@ def test_no_writer_step_lets_a_ready_task_run_before_it_is_complete(
     tick's start, a restart's catch-up step) a task made ready right before the step has not run
     when the step returns, nor inside any step it nests."""
     _Procs(monkeypatch)
-    ladders = _Ladders(monkeypatch)
     steps = _Steps(monkeypatch)
     timed = {"t": "term_run_time: 1\n", "s": "date_conditions: 1\ndays_of_week: all\n"}
     timed["s"] += 'start_times: "08:03"\n' if domain == "virtual" else 'start_times: "00:00"\n'
@@ -586,7 +576,6 @@ def test_no_writer_step_lets_a_ready_task_run_before_it_is_complete(
             )
             await taken(engine, "admission", now)
             engine.attempts.status_recorded(RUN_ID, SIGNALED)
-            await ladders.end(engine, RUN_ID, PGID)
             await taken(engine, "notice", now)
             application = answer.result().applied
             assert application is not None and application.done()
@@ -597,7 +586,6 @@ def test_no_writer_step_lets_a_ready_task_run_before_it_is_complete(
             await taken(engine, "timer", later)
             await taken(engine, "tick", later)
         finally:
-            ladders.open_all()
             if loop is not None:
                 loop.cancel()
                 await asyncio.gather(loop, return_exceptions=True)
@@ -681,10 +669,6 @@ STEP_AWAITS = {
         (  # the idle wait
             "self.clock.wait_until(work.at if work.at is not None else datetime.max,"
             " interrupt=self._activity)",
-            None,
-        ),
-        (  # quiescence waits for a restart's ladders
-            "asyncio.wait([*ladders, woke], return_when=asyncio.FIRST_COMPLETED)",
             None,
         ),
     ],

@@ -155,8 +155,9 @@ if leftover or job in behaviour.get("_stubborn", []):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
 if not leftover:
-    # I6: one open description per attempt, shared with its leftover; the kernel drops the lock
-    # only when every process of the attempt is gone, whatever ended it
+    # I6: one lock per attempt's command, not shared with its leftover, which may run beside
+    # the job's next attempt (DL-576); the kernel drops the lock when the command is gone,
+    # whatever ended it
     lock = os.open(directory / "locks" / job, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -165,7 +166,7 @@ if not leftover:
     leaves = behaviour.get(job, [])
     if f"{run}.{ordinal}" in leaves or f"{run}.*" in leaves:
         subprocess.Popen(
-            [sys.executable, __file__, str(directory), "leftover", sys.argv[3]], pass_fds=(lock,)
+            [sys.executable, __file__, str(directory), "leftover", sys.argv[3]]
         )
         while not (gates / (name + ".leftover.ack")).exists():
             time.sleep(0.005)
@@ -1291,15 +1292,18 @@ def _plans_done(final: list[tuple[int, str, dict[str, Any]]]) -> list[str]:
 
 
 def _no_overlap(directory: Path) -> list[str]:
-    """I6: by the witness log, two attempts of one job never run at the same time. The gate's
-    per-attempt lock records `overlap` when an attempt starts while a process of another is
-    alive; start and exit lines bound the intervals the log can close."""
+    """I6: by the witness log, the commands of two attempts of one job never run at the same
+    time. A command's leftover is not counted: it may run beside the next attempt (DL-576). The
+    gate's per-command lock records `overlap` when a command starts while another's is alive;
+    start and exit lines bound the intervals the log can close."""
     path = directory / "witness.log"
     lines = path.read_text().splitlines() if path.exists() else []
     broken = [f"I6: {line}" for line in lines if line.startswith("overlap ")]
     started: dict[str, int] = {}
     for at, line in enumerate(lines):
         word, name, *_ = line.split()
+        if name.endswith(".leftover"):
+            continue
         if word == "start":
             started[name] = at
         elif word == "exit":

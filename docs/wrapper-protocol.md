@@ -18,10 +18,10 @@ a string, so the object is one line. The newline is the line's last byte.
 Until the whole line has reached the kernel, the wrapper cannot have read
 the newline and has launched nothing, so a spawner stop in that time kills
 it (DL-359). Once the line has reached the kernel, the wrapper may have
-read it or may read it later, so the spawner does not kill it. A cancel
-at the spawner's teardown, and a stop before `spawn.json` exists, close the
-pipe. A KILLJOB with selected signals keeps the pipe open until it sees
-`spawn.json`, and the engine's own ladder then ends the command (DL-462).
+read it or may read it later, so the spawner does not kill it. Then a
+KILLJOB writes its `kill` line (§2a) and leaves the pipe open; every other
+stop, and a cancel at the spawner's teardown, closes the pipe. The spawner
+signals no command itself and waits for the wrapper's exit (DL-576).
 The wrapper reads the line without a buffer, so the bytes after the
 newline begin the next line. It then keeps the pipe on a
 close-on-exec descriptor as the lifeline and points descriptor 0 at
@@ -66,9 +66,10 @@ same directory agree.
   (`>`, or no prefix under `engine.std_file_mode = "truncate"`) when it
   opens as a regular file. A failed open and a target that is not a regular
   file are left to the wrapper's own open (DL-460, DL-492).
-- `grace_seconds`: the SIGTERM→SIGKILL escalation window for the
-  parent-loss kill. Ordinary spawner stops use their command grace; KILLJOB
-  uses the selected signal list at five-second intervals (DL-462).
+- `grace_seconds`: the SIGTERM→SIGKILL window of the stop sequence the
+  pipe's EOF starts: every spawner stop but a KILLJOB, and the parent's
+  loss. A KILLJOB's `kill` line carries its own list, the signals five
+  seconds apart (DL-462, DL-576).
 - `shell`, optional: an absolute path without NUL, default `/bin/sh`. The child
   runs `[shell, "-c", command]` (DL-492).
 - `limits`, optional: a list of `[resource, soft, hard]` triples. `resource`
@@ -135,7 +136,10 @@ A number must be a signal of the wrapper's host. A line may arrive in
 pieces; the wrapper joins them. Any other line, one nested too deep for
 the decoder included, is ignored with one line on stderr. An attempt has one stop sequence: the first `kill` line or the
 EOF starts it, and a later `kill` line or an EOF during it changes nothing.
+So a wrapper in a `kill` line's sequence when the engine dies still records `kill requested`.
 The wrapper sends no reply. Its files and its exit are the answer.
+The engine writes a `kill` line for a KILLJOB of any origin, as one write
+smaller than PIPE_BUF; it writes no `signal` line yet (DL-576).
 
 ## 3. Spool format (frozen)
 
@@ -238,11 +242,11 @@ DL-424, DL-429):
 | --- | --- | --- |
 | `exited`, before a stop | `natural{exit_code}` | Feed the raw code through SEM-09; a failing code of a CMD job whose run is still STARTING or RUNNING and that has an `n_retrys` try left dispatches the next attempt instead, and nothing is fed (DL-485). |
 | `signaled`, before a stop | `natural{signal}` | Feed TERMINATED (E8). |
-| Exit or signal during the attempt's stop | `stopped{cause}` | Apply the interruption rule. |
-| `terminated`, `parent lost` | `stopped{lifeline}` | Apply the interruption rule. |
-| `terminated`, `kill requested` | `natural`, with the record's outcome | Feed TERMINATED. No engine writes a `kill` line yet (DL-575). |
+| Any record of a command during the attempt's stop | `stopped{cause}`, the first cause the engine recorded, whatever the record's (DL-576) | Apply the interruption rule. |
+| `terminated`, `parent lost`, with no stop recorded (a restart's) | `stopped{lifeline}` | Apply the interruption rule. |
+| `terminated`, `kill requested`, with no stop recorded (a restart's) | `stopped{oracle_kill}`: only an oracle kill writes a `kill` line | Apply the interruption rule: plan `none`, the oracle ended the run. |
 | `spawn_failed`, or a spawn record that could not be built or written | `spawn_failed` | Feed FAILURE `wrapper_spawn_failed`; retain whether launch occurred. |
-| No readable record (wrapper gone, record timeout, unread version, or restart) | `unobservable` | Apply the interruption rule. |
+| No readable record (wrapper gone, unread version, or restart) | `unobservable` | Apply the interruption rule. |
 
 The interruption rule can replace an idempotent attempt without ending its
 run, hold a marked job or a run at its attempt limit, or preserve an oracle
@@ -250,8 +254,8 @@ end. Missing records are not unconditional FAILURE `exit_status_unobservable`:
 DL-424 limits E7 to unobserved exits outside the interruption rule.
 At restart, a missing record carries the first stop's cause or
 `engine_death`. A restart reads each open attempt once and waits for no
-previous wrapper (DL-433). Cleanup of found processes runs in the live
-engine loop. Mismatched or unreadable records cause quarantine with
+previous wrapper (DL-433). It ends what its first reading found before the
+engine serves (DL-576). Mismatched or unreadable records cause quarantine with
 evidence; a missing record or failed process scan does not (DL-433). A
 valid spawn retained during quarantine names only a candidate group.
 DL-431 identity proof governs Linux cookie cleanup; off Linux or without a
@@ -272,7 +276,9 @@ empirically).
 ### DSL41_COOKIE env variable — the process cookie (an addition)
 
 DL-431 and DL-433 define the process cookie. It adds no spec key, spool
-file or wrapper behaviour: it uses the optional `env` field (DL-436).
+file or wrapper behaviour: it uses the optional `env` field (DL-436). The
+engine reads it at a restart and for a wrapper lost while the engine runs,
+and never for a running attempt (DL-576).
 The engine puts `DSL41_COOKIE=<root_id>.<run_id>` in the spec's
 `env` for every command attempt, and in the wrapper's own environment.
 `root_id` names the run root: a uuid written to the store's `meta` at
@@ -291,9 +297,11 @@ What is left of an attempt is the live membership of its proven process
 group and the processes that carry its cookie. A leader's start token or
 a member's cookie proves the group. Proof lasts until a reading finds it
 empty; a later nonempty group with no proof is left alone (DL-431). Both
-are taken as reliable: the engine is an orchestrator, not a jail. A
-process left when the command exits is a leak, stopped or left running by the `process-leak` switch
-(`docs/runner-design.md` §8a).
+are taken as reliable: the engine is an orchestrator, not a jail.
+Nothing is looked for after an attempt ended (DL-576). A wrapper that
+exits with no status and that the engine did not kill is lost: the
+processes carrying its attempt's cookie are read twice, 50 ms apart, and
+each one is KILLed with a plain `os.kill`.
 The limit: outside the recorded group the engine sees only what the
 scan can read. A process that leaves the group and drops the cookie
 (`setsid` with an exec that removes the variable, or with a main thread
@@ -307,9 +315,8 @@ or send failure never falls back to `os.kill`. Without pidfd support,
 the engine re-reads the start token (`proc_start_token`, `/proc/<pid>/stat`
 field 22) and calls `os.kill` only if it still matches the scanned token.
 The race between that check and the signal is accepted: the engine is an
-orchestrator, not a jail. Both primitives use the same ownership scan and
-selected signals. Ordinary stops and cleanup use TERM, grace and KILL;
-KILLJOB uses its selected list (DL-462). One log line per serving start
+orchestrator, not a jail. Both primitives use the same ownership scan. A
+restart's ladder uses TERM, grace and KILL (DL-462). One log line per serving start
 with a run root names the primitive; in-memory rehearsals print none.
 On other platforms, and for an attempt dispatched without the cookie, the
 (pid, start-time) tuple and the process group decide (DL-436).
@@ -348,8 +355,8 @@ On other platforms, and for an attempt dispatched without the cookie, the
    An engine child still between fork and exec holds the lifeline's write
    end for a moment, and a read in that moment finds the lifeline open
    (DL-503). A living engine also closes the
-   lifeline: when a stop lands before `spawn.json` exists and the launch is
-   aborted, and when an attempt's task is cancelled at teardown. An exit seen
+   lifeline: for every stop but a KILLJOB, which writes its `kill` line, and
+   when an attempt's task is cancelled at teardown (DL-576). An exit seen
    after that close is recorded `terminated / parent lost` as well (DL-503).
 4. On exit, the wrapper observes the exit with waitid(WNOWAIT), writes
    status.json, and then reaps. A stopped, continued or trapped report is

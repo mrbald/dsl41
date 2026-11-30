@@ -736,3 +736,58 @@ def test_dl560_an_uncut_update_shows_observers_its_intent_then_its_application(
     restart = trace_resumed.index(("", "RESTART"))
     assert trace_resumed[restart + 1 :] == trace_live[traced_before_update:]
     assert ("", CONFIG_MARKER) in trace_resumed[restart + 1 :]
+
+
+@pytest.mark.parametrize("change", ["changed", "removed"])
+def test_an_update_admitted_before_the_restart_s_barrier_applies_before_a_deferred_replacement(
+    tmp_path: Path, change: str
+) -> None:
+    """DL-527, DL-576: the engine dies with `Y` and `Z` running. The restart's catch-up ends
+    both attempts with the engine and defers their replacements until the barrier lifts. An
+    update naming `Y` and `Z` is admitted before it does (a request sorts after every catch-up
+    step and before the barrier). No attempt of a named job is unsettled then, so every stop is
+    down at once and the update applies in its admission step: no replacement is dispatched
+    through its filter, `Y`'s replacement launches under the applied rev, and `Z`'s launches
+    under it too, or is closed with no launch when the update removed `Z`."""
+    old = (
+        "insert_job: Y\njob_type: c\ncommand: sleep 30\n\n"
+        "insert_job: Z\njob_type: c\ncommand: sleep 30\nn_retrys: 1\n"
+    )
+    new = "insert_job: Y\njob_type: c\ncommand: sleep 31\n\n" + (
+        "insert_job: Z\njob_type: c\ncommand: sleep 31\nn_retrys: 1\n"
+        if change == "changed"
+        else ""
+    )
+
+    async def first() -> None:
+        engine = _engine(tmp_path, old)
+        await _feed(engine, "STARTJOB", "Y")
+        await _feed(engine, "STARTJOB", "Z")
+        await _down(engine)  # the engine dies with both running
+
+    async def restarted() -> tuple[Any, bool]:
+        engine = await _restart(tmp_path)
+        try:
+            token = _plan(engine, tmp_path, new)
+            answer = engine.request_update(UpdateRequest(token, 1, engine.baseline_id, "u"))
+            await engine.run_until_quiescent(engine.clock.now())
+            return answer.result(), engine.recovery is None
+        finally:
+            await _down(engine)
+
+    asyncio.run(first())
+    answer, recovered = asyncio.run(restarted())
+    assert isinstance(answer.decision, Admitted) and recovered
+    assert answer.decision.stop_set == ("Y", "Z")
+    run_root = tmp_path / "run"
+    [(intent, _)] = [
+        (s, b) for s, k, b in rows(run_root) if k == "config" and b["event"] == "intent"
+    ]
+    [(applied, _)] = [
+        (s, b) for s, k, b in rows(run_root) if k == "config" and b["event"] == "applied" and s > 1
+    ]
+    assert applied == intent + 1  # applied in its admission step
+    replacements = [(s, b) for s, k, b in rows(run_root) if k == "dispatch" and b["ordinal"] == 2]
+    assert all(s > applied and b["rev"] == 2 for s, b in replacements)
+    launched = sorted(b["job"] for _, b in replacements)
+    assert launched == (["Y", "Z"] if change == "changed" else ["Y"])

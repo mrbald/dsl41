@@ -504,10 +504,11 @@ def test_first_reading_skips_watches_and_commands_with_nothing_left(monkeypatch)
     attempts = {"watch": NS(seq=1, attempt="watch"), "cmd": NS(seq=2, attempt="cmd")}
     engine = NS(
         journal=NS(open=NS(attempts=attempts)),
-        stops=NS(scan=lambda: scan, leak_policy="terminate", left=lambda *args: NS(pids={})),
+        stops=NS(scan=lambda: scan, left=lambda *args: NS(pids={})),
         attempts=NS(knows=lambda key: key == "cmd"),
     )
     monkeypatch.setattr(runner_startup, "_spawn_record", lambda attempt: None)
+    monkeypatch.setattr(runner_startup, "_ended_by_its_record", lambda attempt, stopping: False)
     assert runner_startup._first_reading(engine, [], frozenset()) == scan
 
 

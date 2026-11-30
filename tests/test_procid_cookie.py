@@ -232,27 +232,6 @@ def test_the_proc_group_check_ignores_zombies_and_other_groups(
     assert procid.linux_group_pids(40) is None
 
 
-def test_the_adapter_reads_proc_for_the_group_on_linux(monkeypatch: pytest.MonkeyPatch) -> None:
-    seen: list[int] = []
-
-    def look(pgid: int) -> bool:
-        seen.append(pgid)
-        return True
-
-    monkeypatch.setattr(runner_adapters, "sys", SimpleNamespace(platform="linux"))
-    monkeypatch.setattr(procid, "linux_group_has_live_member", look)
-    assert runner_adapters.group_has_live_member(77) and seen == [77]
-
-
-def test_the_adapter_lists_the_groups_with_ps_elsewhere(monkeypatch: pytest.MonkeyPatch) -> None:
-    listing = subprocess.CompletedProcess(["ps"], 0, stdout="   40 Z\n   41 S+\n", stderr="")
-    monkeypatch.setattr(runner_adapters, "sys", SimpleNamespace(platform="darwin"))
-    monkeypatch.setattr(runner_adapters.subprocess, "run", lambda *_a, **_k: listing)
-    assert not runner_adapters.group_has_live_member(40)  # a zombie only
-    assert runner_adapters.group_has_live_member(41)
-    assert not runner_adapters.group_has_live_member(42)
-
-
 @linux_only
 def test_the_scan_finds_a_real_process_and_its_children() -> None:
     """O, DL-431: one scan finds both acknowledged cookies and excludes a stranger."""

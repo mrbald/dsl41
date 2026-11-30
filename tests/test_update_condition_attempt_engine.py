@@ -180,8 +180,6 @@ def test_dl564_an_update_that_stops_a_member_records_and_makes_the_attempt_at_it
             assert isinstance(answer.decision, Admitted) and answer.decision.stop_set == ("Z",)
             assert engine.update.stopping and _row(engine, "X") == ("INACTIVE", 0)
             engine.attempts.status_recorded(RUN_ID, SIGNALED)
-            await engine.attempts.join()
-            await asyncio.sleep(0)  # DL-431: the queued ladder-done callback releases the stop
             await engine.run_until_quiescent(engine.clock.now())
             assert not engine.update.stopping
             assert _row(engine, "X") == ("RUNNING", 1)
@@ -245,7 +243,6 @@ def test_dl564_a_death_after_the_application_makes_the_attempt_at_the_first_inpu
     own: `X` waits. The first input of any kind, here `Y`'s FORCE_STARTJOB, makes the attempt in
     its time half, once, with the DL-564 cause. The rows equal an uncut run's that took the same
     input, but for the times."""
-    _Procs(monkeypatch, p4194311=(PGID, True, False))
     stops = path == "update.08"
     member = "box_name: P\n"
     old = OLD + (_cmd("Z", member) if stops else "")
@@ -255,11 +252,11 @@ def test_dl564_a_death_after_the_application_makes_the_attempt_at_the_first_inpu
         directory.mkdir()
         engine = _engine(directory, old)
         try:
-            await _feed(engine, "STARTJOB", "P")
-            if stops:
-                _adopt(engine, "Z", RUN_ID, PGID)
+            await _feed(engine, "STARTJOB", "P")  # on update.08, `Z`'s one attempt runs
             with monkeypatch.context() as patch:
-                if cut and not stops:
+                if cut:
+                    # on update.08 the stop cancels `Z`'s task and the loop reaps it, so the
+                    # look applies inside this same quiescence
                     _DiesAfterApplied(patch)
                     with pytest.raises(Crash):
                         await _update(engine, directory, new)
@@ -267,17 +264,6 @@ def test_dl564_a_death_after_the_application_makes_the_attempt_at_the_first_inpu
                 answer = await _update(engine, directory, new)
                 assert isinstance(answer.decision, Admitted)
                 assert answer.decision.stop_set == (("Z",) if stops else ())
-                if stops:
-                    if cut:
-                        _DiesAfterApplied(patch)
-                    engine.attempts.status_recorded(RUN_ID, SIGNALED)
-                    await engine.attempts.join()
-                    await asyncio.sleep(0)  # DL-431: the ladder-done callback releases the stop
-                    if cut:
-                        with pytest.raises(Crash):
-                            await engine.run_until_quiescent(engine.clock.now())
-                        return None
-                    await engine.run_until_quiescent(engine.clock.now())
             assert _row(engine, "X") == ("RUNNING", 1)
             await _feed(engine, "FORCE_STARTJOB", "Y")
             return _rows_but_time(engine)

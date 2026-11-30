@@ -46,18 +46,15 @@ def _code(job: str, run: int, _ordinal: int) -> int | None:
 OVERDUE = Scenario(
     name="overdue",
     jil=_jil,
-    # J.1 leaves a TERM-ignoring child, so its retry plan waits for the leak ladder across the
-    # restart; off Linux nothing proves the group once its leader is gone (DL-444), so the plan
-    # dispatches at once and the leftover is Linux's part of the scenario
+    # J.1 leaves a TERM-ignoring child; nothing is looked for after an attempt ended, so its
+    # retry dispatches at once beside it (DL-576). The leftover is Linux's part of the scenario
     behaviour={"J": ["1.*"]} if LINUX else {},
     codes=_code,
     ends={
-        # FORCE_STARTJOB starts run 1, which exits 1 (SEM-09) and is retried (DL-485). On Linux
-        # the retry waits for the leak ladder of J.1's leftover, CHANGE_STATUS INACTIVE moves
-        # the row past the run first, and the restart never launches the retry: a start the
-        # current row superseded is not launched (runner-design §7). Off Linux no ladder holds
-        # it (DL-444): the retry is dispatched at once, is lost at the restart, and its plan
-        # is `none`, since its run is no longer the row's live run (the interruption rule).
+        # FORCE_STARTJOB starts run 1, which exits 1 (SEM-09) and is retried (DL-485). Nothing
+        # holds the retry (DL-576): it is dispatched at once, is lost at the restart, and its
+        # plan is `none`, since CHANGE_STATUS INACTIVE moved the row past its run (the
+        # interruption rule).
         # Either way K's TERMINATED makes t(K) true (SEM-02), which starts run 2 (SEM-01); it
         # exits 0 (SEM-09)
         "J": End("SUCCESS", 2, 0),

@@ -194,7 +194,6 @@ from dsl41.runner_journal import (
     Journal,
     OpenAttempt,
     best_effort_report,
-    ladder_done_record,
     outcome_end,
     dispatch_record,
     check_dispatch,
@@ -211,13 +210,7 @@ from dsl41.runner_procid import COOKIE_ENV, cookie, current_boot_id, invocation_
 from dsl41.runner_store import Record
 from dsl41.runner_scheduler import Scheduler
 from dsl41.runner_update import EngineUpdate, UpdateAnswer, UpdateRequest, now_of
-from dsl41.runner_stops import (
-    LADDER_RUNNING,
-    STOP_IN_PROGRESS,
-    AttemptFacts,
-    EngineStops,
-    Observer,
-)
+from dsl41.runner_stops import STOP_IN_PROGRESS, AttemptFacts, EngineStops, Observer
 from dsl41.semantics import ADAPTER_SWITCHES, SCHEDULER_SWITCHES, SemanticSwitches
 from dsl41.semantics import DEFAULTS as DEFAULT_SWITCHES
 from dsl41.state_machine import Executor, StatechartError
@@ -258,7 +251,7 @@ class _LiveRun:
 @dataclass(frozen=True)
 class Deferred:
     """A dispatch not launched at once: one startup owes, which the loop carries out once the
-    due work is processed, or one a held group keeps back (DL-426). It is a pending start
+    due work is processed, or one an unsettled attempt of its job keeps back (DL-426). It is a pending start
     (`pending` is its `dispatch_pending` record's seq, None on an engine with no store) or a
     plan's replacement attempt (`plan` is the interrupted attempt's id, `step` the step's
     position, `attempt` the replacement's id). Each is durable before it waits, so a crash
@@ -337,8 +330,8 @@ class _Pending:
     reply: asyncio.Future[str] | None = None
     update: UpdateRequest | str | None = None
     answer: asyncio.Future[UpdateAnswer] | None = None
-    #: a restart's catch-up step (`control` "catch_up"): an observation, a cleanup, the owed
-    #: work, each taken in queue order before the barrier lifts (spec-restart §6, DL-433)
+    #: a restart's catch-up step (`control` "catch_up"): an observation or the owed work, each
+    #: taken in queue order before the barrier lifts (spec-restart §6, DL-433)
     restart: Callable[[], None] | None = None
 
 
@@ -646,24 +639,10 @@ class Engine:
         #: the applied configuration's `non-idempotent.toml` names (DL-424)
         self.marked: frozenset[str] = frozenset()
         self.stops = EngineStops(self)
-        self.attempts = AttemptTier(
-            self.stops,
-            grace_term_s=settings.grace_term_s,
-            grace_kill_s=settings.grace_kill_s,
-            machines=self._machines,
-            command_alive=self.stops.command_alive,
-            unnamed_alive=self.stops.unnamed_alive,
-        )
+        self.attempts = AttemptTier(self.stops, machines=self._machines)
         self.lifecycle = EngineTier(self.stops, self.attempts)
-        self.attempts.on_ladder_done = self._ladder_ended
-        #: the held attempts (`AttemptTier.held`) by run id, with their group: their job starts
-        #: nothing until the group is gone (DL-426)
-        self.held_groups: dict[str, int] = {}
-        #: the plans whose replacement waits for a group: a ladder's end or a group gone
-        #: performs them
-        self._waiting_plans: set[str] = set()
-        #: the starts a held group keeps back, each durable as `dispatch_pending` when the
-        #: engine has a store
+        #: the starts an unsettled attempt of their job keeps back, each durable as
+        #: `dispatch_pending` when the engine has a store
         self._held_starts: list[Deferred] = []
         #: observed attempts by run id, and each job's latest
         self._facts: dict[str, AttemptFacts] = {}
@@ -708,11 +687,6 @@ class Engine:
     def attempt_facts(self, attempt: str) -> AttemptFacts:
         return self._facts[attempt]
 
-    @property
-    def fault(self) -> Exception | None:
-        """The engine's failure, the latch's first cause: one record of it (DL-563)."""
-        return self.failure.cause
-
     def fail(self, fault: Exception) -> None:
         """A fault raised outside any task, by a tier's timer or a done callback: it sets the
         latch, and the loop raises the latch's cause at its next turn (DL-563)."""
@@ -742,46 +716,23 @@ class Engine:
             self.failure.set(exc)
             raise
 
-    def adopt_attempt(
-        self,
-        facts: AttemptFacts,
-        outcome: AttemptOutcome | None = None,
-        *,
-        plan_done: bool = False,
-        observed: bool = True,
-    ) -> None:
-        """Instantiate an attempt a restart found open, under its run id, before the loop's
-        first step: in SPAWNING, or in ENDED with the `outcome` the store committed for a
-        closing one, which is never observed again (spec-restart §2, §5). A file watch the
-        restart quarantines (`observed` False) has no attempt instance. The loop waits for
-        the adopted attempts' ladders (`_restored_ladders`)."""
-        if observed and outcome is None:
+    def adopt_attempt(self, facts: AttemptFacts, *, observed: bool = True) -> None:
+        """Instantiate an attempt a restart found open, under its run id, in SPAWNING, before
+        the loop's first step (spec-restart §2). A file watch the restart quarantines
+        (`observed` False) has no attempt instance."""
+        if observed:
             self.attempts.dispatch(facts.run_id)
-        elif observed:
-            assert outcome is not None  # the branch above took every attempt without one
-            self.attempts.restore_ended(facts.run_id, outcome, plan_done=plan_done)
-            facts.finished = plan_done
         self._facts[facts.run_id] = facts
         self._job_attempt[facts.job] = facts.run_id
         self.stops.note_cookie(facts.run_id, facts.env)
         self._restored.add(facts.run_id)
 
-    def _restored_ladders(self) -> list[asyncio.Task[None]]:
-        """The ladders still running on what a restart found left: work the loop waits for, so
-        a virtual-clock quiescence is the catch-up's end (spec-restart §4, §5)."""
-        tier = self.attempts
-        return [
-            task
-            for task in tier.running_ladders()
-            if any(tier.knows(a) and tier.ladder_task(a) is task for a in self._restored)
-        ]
-
     def quarantine(self, run_id: str, reason: str) -> None:
         """A restart could not trust the attempt's records: it ends with one `unobservable`
         outcome whose cause is `quarantined` and whose note is the reason, committed or kept by
         an update in STOPPING as any outcome is; the interruption rule's plan holds the job
-        wherever it would rerun or hold. What is left of it is the live cleanup through its
-        cookie and any group a reading proved (DL-431). The engine runs on (spec-restart §7,
+        wherever it would rerun or hold. What the restart's first reading found of it was
+        ended before the catch-up (spec-restart §3). The engine runs on (spec-restart §7,
         DL-433)."""
         facts = self._facts[run_id]
         outcome = AttemptOutcome("unobservable", cause=QUARANTINED, note=reason)
@@ -1025,7 +976,9 @@ class Engine:
         if pending.control == "stop_requested":
             settings = self.settings or EngineSettings()
             self.lifecycle.stop_requested(
-                DrainRequest(time.monotonic(), settings.grace_term_s, settings.grace_kill_s)
+                DrainRequest(
+                    time.monotonic(), settings.grace_term_s, settings.grace_kill_s, self._kill_s()
+                )
             )
             if self.lifecycle.state == "STOPPED":
                 self._drop_catch_up()
@@ -1033,6 +986,20 @@ class Engine:
             self.lifecycle.abort_deadline()
         if pending.reply is not None and not pending.reply.done():
             pending.reply.set_result(self.lifecycle.state)
+
+    def _kill_s(self) -> float:
+        """The longest KILLJOB sequence a wrapper may still run: `5(n-1)` seconds for the
+        longest list a stopping attempt's `kill` line carried (DL-462, DL-576)."""
+        return max(
+            (
+                5.0 * (len(facts.kill_line) - 1)
+                for attempt, facts in self._facts.items()
+                if facts.kill_line
+                and self.attempts.knows(attempt)
+                and self.attempts.state(attempt) == "STOPPING"
+            ),
+            default=0.0,
+        )
 
     @property
     def draining(self) -> bool:
@@ -1182,12 +1149,6 @@ class Engine:
         ended = outcome_record(
             attempt, job, run, outcome.kind, _evidence_of(outcome), at, cause=outcome.cause
         )
-        tier = self.attempts
-        if tier.knows(attempt) and (tier.ladder_running(attempt) or tier.held(attempt)):
-            # the record ends the observation, not the stop: the attempt stays open until the
-            # ladder has ended its group, or its held group is gone (DL-426)
-            ended = replace(ended, payload={**ended.payload, "ladder": "running"})
-            facts.closing = True
         seq = self.journal.append(
             ended, plan_record(attempt, job, run, plan.kind, steps, at, **extra)
         )
@@ -1265,9 +1226,6 @@ class Engine:
                 # the dispatch waits for the restart's owed plans; the attempt is settled
                 self._plan_finished(attempt)
                 return
-            if self.attempts.knows(attempt) and self.attempts.ladder_running(attempt):
-                self._waiting_plans.add(attempt)  # the ladder's end performs it (`_ladder_ended`)
-                return
             item = Deferred(
                 plan.job,
                 plan.run_number,
@@ -1329,26 +1287,6 @@ class Engine:
             self._facts[attempt].exited = True
             self._forget_if_over(attempt)
 
-    def _ladder_ended(self, attempt: str) -> None:
-        """An attempt's ladder ended. A held group (one that outlived the ladder, or a ladder
-        that raised) keeps the attempt open and unsettled until the group is gone. Else an
-        outcome committed while the ladder ran is closed now, a replacement that waited for
-        the group goes, and the attempt may be forgotten (DL-426)."""
-        self.wake()  # a loop that waits on a ladder chooses again
-        if self.attempts.held(attempt):
-            return
-        facts = self._facts[attempt]
-        if facts.closing:
-            facts.closing = False
-            assert self.journal is not None  # only an engine with a store marks an attempt closing
-            self.journal.append(ladder_done_record(attempt, self.now_present()))
-        if attempt in self._waiting_plans:
-            self._waiting_plans.discard(attempt)
-            self.perform_plan(attempt)
-        self._forget_if_over(attempt)
-        self._release(facts.job)  # what it kept back may go now
-        self.update.cleaned(attempt)
-
     def attempt_of_run(self, job: str, run_number: int) -> str | None:
         """The run id of run `run_number` of `job`'s latest attempt: the observed one the
         attempt tier holds, else the live task's; None when the run has neither."""
@@ -1360,17 +1298,13 @@ class Engine:
 
     def owned_run(self, job: str) -> int | None:
         """The run number of `job`'s attempt whose process the engine still owns, whatever the
-        row says and whichever run it is: an observed attempt not yet ENDED or whose stop is
-        not done (its ladder or its held group), else a live task the attempt tier does not
-        run; None when there is none. A job has one such attempt at a time (`_must_wait`),
-        and an update stops it (DL-525)."""
+        row says and whichever run it is: an observed attempt not yet ENDED, whose wrapper has
+        not exited (DL-576), else a live task the attempt tier does not run; None when there is
+        none. A job has one such attempt at a time (`_must_wait`), and an update stops it
+        (DL-525)."""
         tier = self.attempts
         for attempt, facts in self._facts.items():
-            if facts.job != job:
-                continue
-            if (tier.knows(attempt) and tier.state(attempt) in UNSETTLED) or not self.stop_done(
-                attempt
-            ):
+            if facts.job == job and tier.knows(attempt) and tier.state(attempt) in UNSETTLED:
                 return facts.run_number
         live = self._live.get(job)
         return live.run_number if live is not None and live.attempt not in self._facts else None
@@ -1382,91 +1316,56 @@ class Engine:
         jobs = {facts.job for facts in self._facts.values()} | self._live.keys()
         return {job: run for job in sorted(jobs) if (run := self.owned_run(job)) is not None}
 
-    def stop_done(self, attempt: str) -> bool:
-        """Whether an ended attempt's stop is finished as its job's next run would wait for
-        it: its ladder done and its group not held, so a reading found nothing of it left
-        (DL-431)."""
-        tier = self.attempts
-        running = tier.knows(attempt) and (tier.ladder_running(attempt) or tier.held(attempt))
-        return not running and attempt not in self.held_groups
-
-    def hold_group(self, attempt: str, pgid: int) -> None:
-        """The attempt's group may live with no stop left to end it: nothing of its job is
-        dispatched until the group is gone, which the poll looks for (DL-426)."""
-        self.held_groups[attempt] = pgid
-        self.stops.watch_groups()
-
-    def group_gone(self, attempt: str) -> None:
-        """A held attempt's group has no live member left: the attempt ends or settles as its
-        ladder's end would have let it, and the starts its job kept back go (DL-426)."""
-        del self.held_groups[attempt]
-        facts = self._facts[attempt]
-        facts.note = None
-        tier = self.attempts
-        stopping = tier.knows(attempt) and tier.state(attempt) == "STOPPING"
-        tier.group_gone(attempt)
-        if not stopping:
-            self._ladder_ended(attempt)
-        self._release(facts.job)
-        self.update.cleaned(attempt)
-
-    def blocked(self, job: str, replacing: str | None = None) -> str | None:
-        """The unsettled attempt of `job` that keeps the job's next dispatch back, a held one
-        first; None when there is none. An attempt settles only once its plan is done, after
-        its record and its ladder, so every stop still in progress is one (DL-426). A plan's
-        replacement (`replacing` names the attempt it replaces) waits only for that attempt's
-        ladder or held group, since its plan is done only by this dispatch: `perform_plan`
-        waits for that ladder, and a held group is found first."""
-        held = next((a for a in self.held_groups if self._facts[a].job == job), None)
-        if held is not None:
-            return held
+    def blocked(self, job: str) -> str | None:
+        """The unsettled attempt of `job` that keeps the job's next dispatch back; None when
+        there is none. An attempt settles only once its plan is done, after its wrapper exited
+        and its record was read, so every stop still in progress is one (DL-426, DL-576). Only
+        a start waits for it: a plan's replacement waits for nothing (`_discharge`)."""
         tier = self.attempts
         for attempt, facts in self._facts.items():
             if facts.job != job or not tier.knows(attempt):
                 continue
-            if attempt != replacing and tier.is_unsettled(attempt):
+            if tier.is_unsettled(attempt):
                 return attempt
         return None
 
-    def _must_wait(self, job: str, run_number: int, replacing: str | None = None) -> bool:
-        """Whether a start of `job` the oracle still wants waits for a group of the job
-        (`blocked`). One live attempt per job: an injected INACTIVE (DL-235) leaves the earlier
+    def _must_wait(self, job: str, run_number: int) -> bool:
+        """Whether a start of `job` the oracle still wants waits for an unsettled attempt of the
+        job (`blocked`). One live attempt per job: an injected INACTIVE (DL-235) leaves the earlier
         run live in the shell while the oracle's row is not STARTING/RUNNING/QUE_WAIT, so the
         oracle's DL-81 refusal does not block a restart, and this start is for the new run.
         The earlier attempt is stopped first, as an oracle kill, and keeps this start back
-        until it settles; the vendor would run both. A task with no process group of
-        its own (a file watch) is cancelled, and nothing waits for it."""
+        until it settles; its stop closes the pipe. The vendor would run both. A task with no
+        process of its own (a file watch) is cancelled, and nothing waits for it."""
+        self._stop_earlier(job, run_number)
+        # an update that stops keeps every job of its plan from starting (spec-reload)
+        return self.update.holds(job) or self.blocked(job) is not None
+
+    def _stop_earlier(self, job: str, run_number: int) -> None:
+        """Before a dispatch of `job`'s current run, take the job's live task off `_live`, so
+        the new one does not take its place unreaped: a task of an earlier run gets the oracle
+        kill (`_kill`, DL-235); the task of the attempt a replacement replaces has ended, and
+        is only reaped."""
         if spawn_superseded(self.oracle.store.job.get(job), run_number) is None:
             earlier = self._live.pop(job, None)
             if earlier is not None:
                 self._kill(earlier)
-        # an update that stops keeps every job of its plan from starting (spec-reload)
-        return self.update.holds(job) or self.blocked(job, replacing) is not None
 
     def _release(self, job: str) -> None:
-        """Carry out what `job`'s unsettled attempts kept back, each once nothing of the job
-        blocks it (`blocked`): the plans' replacements in seq order, then the starts, unless
-        the engine drains (the restart launches those from their `dispatch_pending` records)
-        or recovers (the loop does, once due). Called whenever an attempt of the job settles,
-        its ladder ends or its group is gone."""
+        """Carry out the starts `job`'s unsettled attempts kept back, once nothing of the job
+        blocks them (`blocked`), unless the engine drains (the restart launches those from
+        their `dispatch_pending` records). Called whenever an attempt of the job settles, and
+        by the update's application."""
         if self.update.holds(job):
             return  # the update's application releases it
-        waiting = [a for a in self._waiting_plans if self._plans[a].job == job]
-        for plan in sorted(
-            waiting, key=lambda a: self._plans[a].seq
-        ):  # in seq order (spec-restart §6)
-            if plan in self._waiting_plans and self.blocked(job, plan) is None:
-                self._waiting_plans.discard(plan)
-                self.perform_plan(plan)
         if self.draining or self.blocked(job) is not None:
             return
         starts = [item for item in self._held_starts if item.job == job]
         self._held_starts = [item for item in self._held_starts if item.job != job]
+        # A start is held only by `_discharge`, which runs once the recovery's due work has run
+        # (`_finish_recovery` or the live loop), so a released one is discharged at once (DL-425).
         for item in starts:
-            if self.recovery is not None:
-                self.defer(item, after=self.clock.now())
-            else:
-                self._discharge(item)
+            self._discharge(item)
 
     def _forget_if_over(self, attempt: str) -> None:
         """An attempt whose plan is done and whose wrapper has exited can get no observation:
@@ -1474,10 +1373,7 @@ class Engine:
         facts = self._facts.get(attempt)
         if facts is None or not (facts.exited and facts.finished):
             return
-        known = self.attempts.knows(attempt)  # a quarantined file watch has no instance
-        if attempt in self.held_groups or (known and self.attempts.ladder_running(attempt)):
-            return  # the ladder's end forgets it; a held group's end does (DL-426)
-        if known:
+        if self.attempts.knows(attempt):  # a quarantined file watch has no instance
             self.attempts.forget(attempt)
         del self._facts[attempt]
         self._restored.discard(attempt)
@@ -1487,22 +1383,16 @@ class Engine:
 
     def attempt_view(self, job: str) -> dict[str, Any] | None:
         """The attempt `query` shows beside the job's status: its ordinal, its state, the cause
-        of the stop or failing exit it replaced, and why a stop could not be carried out
-        (DL-426, DL-485). An attempt that keeps the job's starts back (`blocked`) is shown with
-        `held` whatever its state,
-        when its group is held, it belongs to an earlier run than the row's, or it ended and
-        its ladder still runs (a leak being stopped). Else None when the job's current run has
-        no unsettled observed attempt."""
+        of the stop or failing exit it replaced, the cause of the stop it takes and when that
+        stop began (DL-426, DL-485, DL-576). An attempt of an earlier run than the row's that
+        keeps the job's starts back (`blocked`) is shown with `held` whatever its state. Else
+        None when the job's current run has no unsettled observed attempt."""
         row = self.oracle.store.job.get(job)
         blocking = self.blocked(job)
         held = (
             blocking is not None
             and row is not None
-            and (
-                blocking in self.held_groups
-                or self._facts[blocking].run_number < row.run_number
-                or self._ended_with_its_ladder_running(blocking)
-            )
+            and self._facts[blocking].run_number < row.run_number
         )
         attempt = blocking if held else self._job_attempt.get(job)
         if attempt is None or row is None:
@@ -1519,14 +1409,11 @@ class Engine:
             "state": state,
             "after": facts.after,
             "cause": self._stop_cause(attempt),
-            "note": facts.note,
+            "note": None,
+            "since": facts.stop_began if state == "STOPPING" else None,
         }
         if held:
-            running = known and self.attempts.ladder_running(attempt)
-            view |= {
-                "held": True,
-                "note": facts.note or (LADDER_RUNNING if running else STOP_IN_PROGRESS),
-            }
+            view |= {"held": True, "note": STOP_IN_PROGRESS}
         return view
 
     def dispatch_wait(self, job: str) -> dict[str, Any] | None:
@@ -1535,36 +1422,27 @@ class Engine:
         only: until recovery ends, a start can be owed with no record of it yet (DL-102), so
         `explain` makes no dispatch claim then.
 
-        The evidence is a pending start or a plan's replacement for that job and run. One a held
-        group or an update's filter keeps back waits for the `drain` while the engine drains
-        (the restart launches it), else for the `update` (its token, and whether its plan
-        removes the job), else for the `cleanup` of the attempt that blocks it: an unsettled
-        attempt of the job, or the replaced attempt whose own stop ladder still runs. A
-        `dispatch_pending` or a plan's dispatch step the store holds open while the engine drains
-        waits for the `drain`. A run the oracle has moved past is discharged with no launch, so
+        The evidence is a held start for that job and run. One an unsettled attempt or an
+        update's filter keeps back waits for the `drain` while the engine drains (the restart
+        launches it), else for the `update` (its token, and whether its plan removes the job),
+        else for the `cleanup` of the unsettled attempt of the job that blocks it. A plan's
+        replacement waits for nothing live (DL-576). A `dispatch_pending` or a plan's dispatch
+        step the store holds open while the engine drains waits for the `drain`. A run the oracle has moved past is discharged with no launch, so
         it owes none. The job's own running attempt is no evidence."""
         row = self.oracle.store.job.get(job)
         if row is None or spawn_superseded(row, row.run_number) is not None:
             return None
         run = row.run_number
         held = [item for item in self._held_starts if (item.job, item.run_number) == (job, run)]
-        plans = [
-            attempt
-            for attempt in sorted(self._waiting_plans)
-            if (self._plans[attempt].job, self._plans[attempt].run_number) == (job, run)
-        ]
         view: dict[str, Any] = {"run_number": run, "attempt": None, "token": None, "removes": False}
-        if held or plans:
-            view["kind"] = held[0].owes if held else "replacement"
+        if held:
+            view["kind"] = held[0].owes
             if self.draining:
                 return view | {"wait": "drain"}
             if self.update.holds(job):
                 token, removes = self.update.token, self.update.removes(job)
                 return view | {"wait": "update", "token": token, "removes": removes}
-            # a replacement parked behind its own attempt's ladder waits for that attempt
-            # (`perform_plan`), which `blocked` skips by design
-            blocking = self.blocked(job) if held else self.blocked(job, plans[0]) or plans[0]
-            return view | {"wait": "cleanup", "attempt": blocking}
+            return view | {"wait": "cleanup", "attempt": self.blocked(job)}
         if self.draining and self.journal is not None:
             carried = {item.pending for item in self._held_starts}
             table = self.journal.open
@@ -1577,18 +1455,11 @@ class Engine:
                 "replacement"
                 for attempt, plan in table.plans.items()
                 if (plan.job, plan.run_number) == (job, run)
-                and attempt not in self._waiting_plans
                 and any(step["step"] == "dispatch" for step in plan.steps)
             ]
             if stored:
                 return view | {"kind": stored[0], "wait": "drain"}
         return None
-
-    def _ended_with_its_ladder_running(self, attempt: str) -> bool:
-        tier = self.attempts
-        return (
-            tier.knows(attempt) and tier.state(attempt) == "ENDED" and tier.ladder_running(attempt)
-        )
 
     def _init_live_state(self) -> None:
         """The queue and the live-run books `__init__` starts empty."""
@@ -1828,11 +1699,7 @@ class Engine:
         # an observed attempt the oracle stopped is reaped once its wrapper records the end, and
         # that record and the plan it implies are still to come (spec-wiring 2b); a cancelled
         # task brings nothing more
-        busy = (
-            bool(self._live)
-            or any(id(task) in self._observed_tasks for task in self._reaping)
-            or bool(self._restored_ladders())
-        )
+        busy = bool(self._live) or any(id(task) in self._observed_tasks for task in self._reaping)
         if self.clock.virtual or (
             not self.hold_open
             and not busy
@@ -1949,18 +1816,8 @@ class Engine:
                 emitted.extend(out)
                 self._maybe_snapshot()
             elif work.do is _Do.QUIESCE:
-                # virtual: nothing can move without the clock but a stop ladder, which runs on
-                # the process's clock and is waited for (spec-restart §4); real: no work exists
-                # and none can appear, or everything left is beyond the horizon (_next_work's
-                # `0 0 0` row)
-                ladders = self._restored_ladders() if self.clock.virtual else []
-                if ladders:
-                    # an input that arrives meanwhile is taken at once
-                    self._activity.clear()
-                    woke = asyncio.ensure_future(self._activity.wait())
-                    await asyncio.wait([*ladders, woke], return_when=asyncio.FIRST_COMPLETED)
-                    woke.cancel()
-                    continue  # a ladder's end is not same-instant work: skip the budget
+                # virtual: nothing can move without the clock; real: no work exists and none
+                # can appear, or everything left is beyond the horizon (_next_work's `0 0 0` row)
                 return emitted
             else:
                 # real domain: block until queue activity or the instant _next_work chose; a
@@ -2281,7 +2138,7 @@ class Engine:
                 elif self.draining:
                     self._pending(job, run_number)  # launched by the restart (spec-drain)
                 elif self._must_wait(job, run_number):
-                    # held behind its job's group until that is gone (DL-426)
+                    # held behind its job's unsettled attempt until that settles (DL-426)
                     self._held_starts.append(
                         Deferred(job, run_number, pending=self._pending(job, run_number))
                     )
@@ -2293,8 +2150,9 @@ class Engine:
 
     def _kill(self, live: _LiveRun, signals: tuple[int, ...] | None = None) -> None:
         """Stop a live attempt the oracle ended. An observed attempt gets `stop` with cause
-        `oracle_kill` (one ended already gets nothing), and its task is reaped once the wrapper
-        has recorded the end. Any other task is cancelled through its adapter's ladder, and once
+        `oracle_kill` (one ended already gets nothing): a KILLJOB's `signals` go to its wrapper
+        as its `kill` line, and a stop without them closes the pipe (DL-462, DL-576). Its task
+        is reaped once the wrapper has recorded the end. Any other task is cancelled, and once
         it is reaped its attempt is closed with a `stopped` outcome and no plan: the oracle
         decided the run's end (spec-wiring 2b's interruption rule, step 3)."""
         self._reaping.append(live.task)
@@ -2335,8 +2193,8 @@ class Engine:
 
     def _pending(self, job: str, run_number: int) -> int:
         """A start this engine does not launch now, durable as `dispatch_pending`: one decided
-        while the engine drains (the restart's owed step launches it, spec-drain), or one a held
-        group keeps back (DL-426). Answers the record's seq."""
+        while the engine drains (the restart's owed step launches it, spec-drain), or one an
+        unsettled attempt of its job keeps back (DL-426). Answers the record's seq."""
         # Drains and held starts require a journal; play_once has neither (spec-drain).
         assert self.journal is not None
         at = self.now_present()
@@ -2409,7 +2267,7 @@ class Engine:
                 self.journal.append(discharged_record(item.pending, self.now_present(wall=wall)))
                 return
             if self._must_wait(item.job, item.run_number):
-                self._held_starts.append(item)  # until its job's group is gone (DL-426)
+                self._held_starts.append(item)  # until its job's attempt settles (DL-426)
                 return
             self._dispatched[item.job] = max(self._dispatched.get(item.job, 0), item.run_number)
             self.spawn(item.job, item.run_number, discharges=item.pending)
@@ -2421,10 +2279,13 @@ class Engine:
             self.journal.append(
                 follow_up_done(item.plan, item.step, None, self.now_present(wall=wall))
             )
-        elif self._must_wait(item.job, item.run_number, item.plan):
-            self._waiting_plans.add(item.plan)  # performed once the group is gone (DL-426)
-            return
         else:
+            # a replacement waits for nothing: its job's one unsettled attempt is the one it
+            # replaces. The filter holds only while an attempt the update stops is unsettled,
+            # and that outcome, so its plan, commits after the application. A restart's
+            # catch-up ends every open attempt before any request, so an update admitted
+            # before its barrier has nothing to wait for and applies at once (DL-527, DL-576)
+            self._stop_earlier(item.job, item.run_number)
             self.spawn(
                 item.job,
                 item.run_number,
@@ -2692,11 +2553,6 @@ class Engine:
         for task in tasks:
             task.cancel()
         results = await asyncio.gather(*tasks, return_exceptions=True)
-        # the stop ladders end within their grace; a ladder that raised was reported already
-        await asyncio.gather(self.attempts.join(), return_exceptions=True)
-        # a verdict taken while the join waited may have armed the held poll: teardown leaves
-        # no timer armed (DL-524)
-        self.stops.cancel_all()
         await self._stop_archive()
         await self._stop_retention()
         for task, result in zip(tasks, results, strict=True):
@@ -3058,7 +2914,6 @@ def facts_of(attempt: OpenAttempt) -> AttemptFacts:
         dict(attempt.env),
         attempt.after,
         exited=True,
-        closing=attempt.closing,
     )
 
 

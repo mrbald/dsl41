@@ -9,11 +9,14 @@ adapter's observations imply, and carries out the chart's intents through an inj
 out its intents through an injected `EngineEffects`. Neither tier reads a clock or touches a
 process itself; the engine (`runner.Engine`) is both injections.
 
+An attempt ends when its wrapper has exited and its record, or the absence of one, was read: a
+stop asks the wrapper and waits for nothing else, and nothing is looked for after the end
+(DL-576).
+
 The pure parts are here too: the translation of the wrapper's `status.json` into an
-`ExitRecord` (`exit_record_from_status`), the verdict for a wrapper that left no record
-(`missing_record_verdict`), what each outcome feeds the oracle (`oracle_input_for`), and the
-interruption rule's plan for each outcome (`follow_up_plan`). The spool files are the frozen
-`docs/wrapper-protocol.md` shapes.
+`ExitRecord` (`exit_record_from_status`), what each outcome feeds the oracle
+(`oracle_input_for`), and the interruption rule's plan for each outcome (`follow_up_plan`). The
+spool files are the frozen `docs/wrapper-protocol.md` shapes.
 
 A tier posts each event and handles the outcomes after the macrostep, so an intent that posts
 again (the drain's stop of every attempt) never re-enters the executor.
@@ -21,9 +24,8 @@ again (the drain's stop of every attempt) never re-enters the executor.
 
 from __future__ import annotations
 
-import asyncio
 import uuid
-from collections.abc import Callable, Coroutine, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any, Final, Literal, Protocol
 
@@ -31,20 +33,18 @@ from dsl41.engine_charts import (
     ABORT_DEADLINE,
     ALL_ATTEMPTS_SETTLED,
     ARM_ABORT_DEADLINE,
-    ARM_RECORD_TIMEOUT,
     ATTEMPT,
-    CANCEL_RECORD_TIMEOUT,
     CANCEL_WATCHERS,
     ENGINE_DIED,
     ENGINE_KEY,
     ENGINE_LIFECYCLE,
     EXIT_PROCESS,
+    KILL_REQUESTED,
     EXIT_RECORDED,
     JOURNAL_DRAINING,
     JOURNAL_SHUTDOWN_DURING_STARTUP,
     RECORD_CLEAN_SHUTDOWN,
     RECORD_OUTCOME,
-    RECORD_TIMEOUT,
     RECORD_UNCLEAN_SHUTDOWN,
     REPLAY_DONE,
     SPAWN_FAILED,
@@ -62,14 +62,15 @@ from dsl41.engine_charts import (
     Intent,
     Lifecycle,
 )
+from dsl41.engine_charts import ORACLE_KILL as _ORACLE_KILL
 from dsl41.runner_adapters import AdapterResult, Failed, outcome_from_status
 from dsl41.ir import Semantics
-from dsl41.runner_procid import verify_alive
 from dsl41.state_machine import Event, Executor, Outcome
 
 #: The `status.json` cause the wrapper writes when the lifeline was lost, with the command's end
 #: inside `observed` (DL-503).
 LIFELINE_CAUSE: Final = "parent lost"
+
 #: The start of the cause the wrapper writes when it launched the command, could not build or
 #: write `spawn.json`, and killed the command (`docs/wrapper-protocol.md`).
 SPAWN_RECORD_FAILED: Final = "spawn record write failed"
@@ -78,14 +79,15 @@ SPAWN_RECORD_FAILED: Final = "spawn record write failed"
 LIVE_STATUSES: Final = frozenset({"STARTING", "RUNNING"})
 #: The interruption allowance before a CMD job's configured retries (DL-424, DL-485).
 MAX_ATTEMPTS_PER_RUN: Final = 5
-#: The cause of a stop the oracle decided: a KILLJOB, a `term_run_time`, a run the oracle ended.
-#: Its outcome gets plan `none`: the oracle has ended the run (DL-424).
-ORACLE_KILL: Final = "oracle_kill"
+#: The cause of a stop the oracle decided (`engine_charts.ORACLE_KILL`): a KILLJOB, a
+#: `term_run_time`, a run the oracle ended. Its outcome gets plan `none`: the oracle has ended
+#: the run (DL-424).
+ORACLE_KILL: Final = _ORACLE_KILL
 #: The attempt states that are not settled.
 UNSETTLED: Final = frozenset({"SPAWNING", "RUNNING", "STOPPING"})
-#: The pgid an attempt with no recorded group is read and stopped under: the processes carrying
-#: its cookie are all that is left of it, and the ladder signals each by itself (spec-restart §4,
-#: DL-433). No command runs in process group 0.
+#: The pgid a restart reads an attempt with no recorded group under: the processes carrying its
+#: cookie are all that is left of it (spec-restart §4, DL-433). No command runs in process
+#: group 0.
 NO_GROUP: Final = 0
 _ATTEMPT_STATES: Final = frozenset({*UNSETTLED, "ENDED"})
 _ENGINE_STATES: Final = frozenset({"STARTING", "RUNNING", "DRAINING", "STOPPED"})
@@ -112,34 +114,36 @@ def exit_record_from_status(
     """Translate one `status.json` into one `ExitRecord`.
 
     | status.json | terminated_by | outcome |
-    | exited, no stop in progress | None | natural{exit_code} |
-    | exited while this attempt's stop is in progress | stop | stopped{cause} |
-    | signaled, no stop in progress | None | natural{signal} |
-    | signaled while this attempt's stop is in progress | stop | stopped{cause} |
-    | terminated, cause "parent lost" | lifeline | stopped{lifeline} |
+    | exited or signaled, no stop in progress | None | natural |
+    | any record of a command while this attempt's stop is in progress | stop | stopped{cause} |
+    | terminated, cause "kill requested" | stop | stopped |
+    | terminated, cause "parent lost", no stop in progress | lifeline | stopped{lifeline} |
     | terminated, `observed` present and null | launched false | as its cause says |
     | spawn_failed | wrapper, launched false | spawn_failed |
     | terminated, cause "spawn record write failed ..." | wrapper, launched true | spawn_failed |
 
-    The wrapper never writes `stop`: an exit or a signal is the stop's when it lands while this
-    attempt's stop is in progress, which the caller says with `stop_in_progress`; a command
-    that exited before the TERM was recorded before the stop. Any other record is natural and
-    keeps the
-    wrapper's outcome, so `oracle_input_for` maps it as `outcome_from_status` does. `spawn` is
-    the attempt's `spawn.json`, which gives the start time; `status.json` has none. A
-    `terminated` record with a null `observed` is the stop of a wrapper that started no
-    command: the stop arrived while it opened the job's files (DL-575).
+    A record that lands while this attempt's stop is in progress, which the caller says with
+    `stop_in_progress`, is the stop's whatever its cause: the outcome takes the first cause the
+    engine recorded, and the command's own end is in `observed` (DL-576). A command that exited
+    before the stop was recorded before it. A `kill` line is written only for a stop, so its
+    record is a stop's at a restart too. Any other record is natural and keeps the wrapper's
+    outcome, so `oracle_input_for` maps it as `outcome_from_status` does. `spawn` is the
+    attempt's `spawn.json`, which gives the start time; `status.json` has none. A `terminated`
+    record with a null `observed` is the stop of a wrapper that started no command: the stop
+    arrived while it opened the job's files (DL-575).
     """
     outcome = status.get("outcome")
     cause = status.get("cause")
     terminated_by: Literal["lifeline", "stop", "wrapper"] | None = None
     launched = True
-    if outcome in ("exited", "signaled") and stop_in_progress:
+    if outcome == "terminated" and str(cause).startswith(SPAWN_RECORD_FAILED):
+        terminated_by = "wrapper"
+    elif outcome in ("exited", "signaled", "terminated") and stop_in_progress:
+        terminated_by = "stop"
+    elif outcome == "terminated" and cause == KILL_REQUESTED:
         terminated_by = "stop"
     elif outcome == "terminated" and cause == LIFELINE_CAUSE:
         terminated_by = "lifeline"
-    elif outcome == "terminated" and str(cause).startswith(SPAWN_RECORD_FAILED):
-        terminated_by = "wrapper"
     elif outcome == "spawn_failed":
         terminated_by, launched = "wrapper", False
     if outcome == "terminated" and "observed" in status and status["observed"] is None:
@@ -175,34 +179,7 @@ def _status_of(record: ExitRecord) -> dict[str, Any]:
     return {name: value for name, value in fields.items() if value is not None}
 
 
-# -- the wrapper that left no record
-
-type Verdict = Literal["wait", "wrapper_gone", "wrapper_lost"]
-
-
-def missing_record_verdict(
-    spawn: Mapping[str, Any] | None,
-    *,
-    wrapper_alive: bool,
-    command_alive: Callable[[int, str], bool],
-) -> Verdict:
-    """What a missing `status.json` means.
-
-    `wait` while the wrapper lives: it will write the record. `wrapper_gone` when the wrapper
-    is gone and so is the command: `spawn` names a group that `command_alive` finds dead, or
-    there is no `spawn.json` and no command to name. `wrapper_lost` when the wrapper is gone and
-    the command lives: the tier posts `stop` with that cause, so the ladder runs on the group.
-
-    `command_alive(pgid, start_token)` is `runner_procid.verify_alive` in production. A
-    `spawn.json` without an integer pgid equal to the command pid and a string start token names
-    no command this engine may signal, so it counts as none (`docs/wrapper-protocol.md`).
-    """
-    if wrapper_alive:
-        return "wait"
-    group = command_group(spawn)
-    if group is None:
-        return "wrapper_gone"
-    return "wrapper_lost" if command_alive(*group) else "wrapper_gone"
+# -- the recorded group
 
 
 def command_group(spawn: Mapping[str, Any] | None) -> tuple[int, str] | None:
@@ -401,131 +378,46 @@ def _wire_int(value: object) -> int | None:
 
 
 class Processes(Protocol):
-    """What the attempt tier asks of the world. Each call returns at once except `ladder`."""
+    """What the attempt tier asks of the world. Each call returns at once."""
 
-    async def ladder(self, pgid: int, start_token: str, grace_term_s: float) -> float | None:
-        """Run selected KILLJOB signals, otherwise TERM, grace, KILL (DL-462).
-        Ownership uses the existing cookie or group proof (docs/wrapper-protocol.md). Answers
-        when the sequence ended, on the clock `outlives` reads, or None where none is read."""
+    def stop(self, attempt: str, cause: str) -> None:
+        """Ask the attempt's wrapper to stop its command: a `kill` line for a KILLJOB, the
+        pipe's close for every other stop, a kill of a wrapper that has not got its spec line
+        (DL-575, DL-576). An attempt with no wrapper of this engine (a restart's) gets nothing."""
 
-    def kill_wrapper(self, attempt: str) -> bool:
-        """Abort an unrecorded launch; True while a selected kill awaits its spawn (DL-462)."""
-
-    def arm_timer(self, key: str, generation: int, delay_s: float) -> None:
-        """Call `AttemptTier.record_timeout(key, generation)` after `delay_s`; replaces any
-        timer under `key`."""
-
-    def cancel_timer(self, key: str) -> None: ...
-
-    def read_spool(self, attempt: str) -> tuple[Mapping[str, Any] | None, Mapping[str, Any] | None]:
-        """The attempt's `spawn.json` and `status.json` as they are now, each None when absent
-        or unreadable."""
+    def end_lost(self, attempt: str) -> None:
+        """The attempt's wrapper exited with no record: one the engine did not kill is lost, and
+        what carries the attempt's marker is KILLed before the end is posted (DL-576)."""
 
     def record_outcome(self, attempt: str, outcome: AttemptOutcome) -> None:
         """Journal the outcome and the interruption rule's plan in one transaction. The attempt
         stays unsettled until `AttemptTier.plan_done`."""
 
-    def ladder_failed(self, attempt: str, error: BaseException) -> None:
-        """Report a ladder that raised. No timer is armed; the attempt stays STOPPING."""
-
-    def fail(self, error: Exception) -> None:
-        """An error raised outside any task, in a callback: the engine stops at its next turn
-        with it (DL-563)."""
-
-    def command_survived(self, attempt: str) -> None:
-        """Report a command still alive when its record timeout fired; the attempt stays
-        STOPPING."""
-
-    async def outlives(
-        self, pgid: int, start_token: str, grace_kill_s: float, since: float | None = None
-    ) -> bool:
-        """Whether anything of the command is still left `grace_kill_s` after `since`, the stop
-        sequence's end as `ladder` answered it, or after this call when `since` is None: an
-        ended attempt's survivor verdict (DL-431). The tier passes `since` only at the hand-off
-        of a sequence's completion (DL-524)."""
-
-    def leaked(self, attempt: str) -> bool:
-        """Report an attempt that ends with no stop while processes of its command are left:
-        a leak. True: the tier runs the ladder on them (`process-leak=terminate`); False: they
-        are left running (`leak`, the vendor's reading)."""
-
 
 @dataclass
 class _Attempt:
-    """The tier's own facts about one attempt: its spawn record and its ladder task."""
+    """The tier's own facts about one attempt: its spawn record and whether its plan is done."""
 
     spawn: Mapping[str, Any] | None = None
-    #: its ladder task, or the survivor check that took over from it
-    ladder: asyncio.Task[None] | None = None
-    #: The ladder, or the survivor check that took over from it, owns the attempt until its
-    #: done callback takes completion (DL-433, DL-524).
-    ladder_pending: bool = False
-    #: when its stop sequence ended, as `Processes.ladder` answered it
-    sequence_end: float | None = None
-    #: a survivor check was made: a finished one never starts another (DL-524)
-    checked: bool = False
     plan_done: bool = False
-    #: its group still had a live member after the ladder's KILL
-    survived: bool = False
-    #: its ladder raised: the stop was not carried out, so its group is unproven
-    failed: bool = False
-    #: a restart is posting the stop the previous engine took: no ladder starts (`restored_stop`)
-    quiet: bool = False
-    #: a selected stop is waiting for its live wrapper's spawn record (DL-462)
-    awaiting_spawn: bool = False
-
-
-@dataclass
-class _Owned:
-    """One task that took an attempt's ladder slot, and what its completion left: `taken` is
-    resolved once its done callback has taken the completion, `error` is the failure that
-    callback reported. It is kept while its attempt is known, and after a `forget` until no
-    `join` is waiting (DL-524)."""
-
-    attempt: str
-    taken: asyncio.Future[None]
-    error: BaseException | None = None
-    forgotten: bool = False
 
 
 class AttemptTier:
     """One `ATTEMPT` instance per attempt, on `machines`, keyed by this tier and the attempt's
     run id.
 
-    The methods are the adapter's observations. A ladder runs as a task of its own, so a stop
-    returns at once and the ladders of many attempts run together. `on_settled` is called after
-    an attempt ends and its intents are done.
+    The methods are the adapter's observations. A stop returns at once: the wrapper stops the
+    command, and its exit ends the attempt (DL-576). `on_settled` is called after an attempt
+    ends and its intents are done.
     """
 
-    def __init__(
-        self,
-        processes: Processes,
-        *,
-        grace_term_s: float,
-        grace_kill_s: float,
-        machines: Executor | None = None,
-        command_alive: Callable[[int, str], bool] = verify_alive,
-        unnamed_alive: Callable[[str], bool] | None = None,
-    ) -> None:
+    def __init__(self, processes: Processes, *, machines: Executor | None = None) -> None:
         self.processes = processes
-        self.grace_term_s = grace_term_s
-        self.grace_kill_s = grace_kill_s
         self.machines = machines if machines is not None else Executor()
-        self.command_alive = command_alive
-        #: whether anything is left of an attempt with no recorded group: the processes carrying
-        #: its cookie (`NO_GROUP`); None where nothing can tell
-        self.unnamed_alive = unnamed_alive
         self.on_settled: Callable[[], None] | None = None
-        #: called when an attempt's ladder ended: the wiring may forget it now
-        self.on_ladder_done: Callable[[str], None] | None = None
         #: records that came after their attempt ended: evidence, never an outcome (DL-424)
         self.late_records: dict[str, list[ExitRecord]] = {}
         self._attempts: dict[str, _Attempt] = {}
-        #: every task that took a ladder slot, by task (`_Owned`), and the `join`s waiting
-        self._owned: dict[asyncio.Task[None], _Owned] = {}
-        self._joins = 0
-        #: a `join` was cancelled: the engine is leaving, and a completion hands nothing off
-        self._leaving = False
 
     def key(self, attempt: str) -> tuple[AttemptTier, str]:
         """The executor's key of an attempt: this tier and the id."""
@@ -546,74 +438,17 @@ class AttemptTier:
         return record.outcome
 
     def unsettled(self) -> tuple[str, ...]:
-        """The attempts not yet ENDED, and the ENDED ones whose plan is not done, whose ladder
-        still runs, or whose group is held (`held`), in dispatch order."""
+        """The attempts not yet ENDED, and the ENDED ones whose plan is not done, in dispatch
+        order."""
         return tuple(a for a in self._attempts if self.is_unsettled(a))
 
     def is_unsettled(self, attempt: str) -> bool:
-        """Whether an attempt this tier instantiated is not ENDED, or its plan is not done, or
-        its ladder still runs, or its group is held."""
-        return (
-            self.state(attempt) in UNSETTLED
-            or not self._known(attempt).plan_done
-            or self.ladder_running(attempt)
-            or self.held(attempt)
-        )
+        """Whether an attempt this tier instantiated is not ENDED, or its plan is not done."""
+        return self.state(attempt) in UNSETTLED or not self._known(attempt).plan_done
 
-    def survived(self, attempt: str) -> bool:
-        """Whether the attempt's group still had a live member after its ladder's KILL."""
-        return self._known(attempt).survived
-
-    def held(self, attempt: str) -> bool:
-        """Whether the group of an attempt this tier instantiated may still live with no stop
-        left to end it: it outlived its ladder's KILL, or its ladder raised. Such an attempt
-        does not settle and is not forgotten until `group_gone` (DL-426)."""
-        known = self._attempts.get(attempt)
-        return known is not None and (known.survived or known.failed)
-
-    def group(self, attempt: str) -> tuple[int, str] | None:
-        """The command group the attempt's `spawn.json` names, or None."""
-        return command_group(self._known(attempt).spawn)
-
-    def cleanup_group(self, attempt: str) -> tuple[int, str]:
-        """What the attempt's cleanup reads and stops: its recorded group, else `NO_GROUP`
-        with its run id, where the processes carrying its cookie are all that is left."""
-        return self.group(attempt) or (NO_GROUP, attempt)
-
-    def group_gone(self, attempt: str) -> None:
-        """Nothing of the held attempt's command is left. A stopping one has its record timeout
-        read once more, which ends it now that its command is dead; an ended one may settle
-        (`on_ladder_done`). Either way `on_settled` is called, so a drain that waited for the
-        hold ends once nothing else is unsettled."""
-        known = self._known(attempt)
-        known.survived = known.failed = False
-        if self.state(attempt) == "STOPPING":
-            self.record_timeout(
-                attempt, self.machines.generation(self.key(attempt), RECORD_TIMEOUT)
-            )
-        # the hold is lifted: a drain waiting for it may end now
-        if self.on_settled is not None:
-            self.on_settled()
-
-    def ladder_running(self, attempt: str) -> bool:
-        """Whether the attempt's ladder, or the survivor check that took over from it, still
-        owes its completion hand-off (DL-433, DL-524). It can be false while a hold (`held`)
-        keeps the job's next run back."""
-        return self._known(attempt).ladder_pending
-
-    def hold_unread(self, attempt: str) -> None:
-        """A reading of the attempt's command failed and no ladder will run on it: its group
-        may live with no stop to end it, so it is held (`held`) until a reading succeeds
-        (`group_gone`)."""
-        self._known(attempt).survived = True
-
-    def ladder_task(self, attempt: str) -> asyncio.Task[None] | None:
-        """The attempt's ladder task, None when none was started."""
-        return self._known(attempt).ladder
-
-    def running_ladders(self) -> list[asyncio.Task[None]]:
-        """The ladders started and not ended yet: work the loop still waits for."""
-        return [a.ladder for a in self._attempts.values() if a.ladder and not a.ladder.done()]
+    def spawn(self, attempt: str) -> Mapping[str, Any] | None:
+        """The attempt's `spawn.json` as the tier took it, or None."""
+        return self._known(attempt).spawn
 
     def knows(self, attempt: str) -> bool:
         """Whether `attempt` was dispatched here and not forgotten."""
@@ -638,41 +473,16 @@ class AttemptTier:
         self.machines.run()
         return attempt
 
-    def restore_ended(self, attempt: str, outcome: AttemptOutcome, *, plan_done: bool) -> None:
-        """A restart's closing attempt: its instance in ENDED with the outcome the store holds,
-        never observed again; `plan_done` when its plan finished before the crash
-        (spec-restart §5, DL-433)."""
-        record = AttemptRecord(cause=outcome.cause, outcome=outcome)
-        self.machines.restore(self.key(attempt), ATTEMPT, {"attempt", "ENDED"}, record)
-        self._attempts[attempt] = _Attempt(plan_done=plan_done)
-
-    def restored_stop(self, attempt: str, cause: str) -> None:
-        """The stop the previous engine was taking, posted before any record so an exit its
-        TERM caused reads as the stop's (DL-426). Nothing is signalled: what is left of the
-        command is the cleanup's (`_what_is_left`), as for any ended attempt (spec-restart §4)."""
-        known = self._known(attempt)
-        known.quiet = True
-        try:
-            self._post(attempt, Event(STOP, cause))
-        finally:
-            known.quiet = False
-
     def engine_died(self, attempt: str, outcome: AttemptOutcome | None = None) -> None:
         """A restart found no record: the attempt ended with the engine that ran it, as
         `unobservable` with its first stop's cause or `engine_death`, or with `outcome` (a
-        quarantine). What is left of its command is cleanup (spec-restart §4, DL-433)."""
+        quarantine) (spec-restart §4, DL-433)."""
         self._post(attempt, Event(ENGINE_DIED, outcome))
-
-    def cleanup(self, attempt: str) -> None:
-        """A restart's closing attempt: the reading of what is left of its command, and the
-        ladder on it, as at the record (`_what_is_left`, spec-restart §5)."""
-        outcome = self.outcome(attempt)
-        assert outcome is not None  # a closing attempt is restored with its outcome
-        self._what_is_left(attempt, outcome)
 
     def spawn_recorded(self, attempt: str, spawn: Mapping[str, Any]) -> None:
         """`spawn.json` appeared. Post it before any record found in the same poll; a second
-        sight of it posts nothing, because the chart takes it once."""
+        sight of it posts nothing, because the chart takes it once. In STOPPING the chart keeps
+        the pid and starts nothing (DL-576)."""
         known = self._known(attempt)
         if known.spawn is not None:
             return
@@ -680,8 +490,8 @@ class AttemptTier:
         self._post(attempt, Event(SPAWN_RECORDED, spawn))
 
     def status_recorded(self, attempt: str, status: Mapping[str, Any]) -> None:
-        """`status.json` appeared: translate it and post `exit_recorded`. An exit or a signal
-        counts as the stop's while the attempt is STOPPING. A record for an ended attempt is kept in
+        """`status.json` appeared: translate it and post `exit_recorded`. Any record is the
+        stop's while the attempt is STOPPING. A record for an ended attempt is kept in
         `late_records` and changes nothing."""
         known = self._known(attempt)
         stopping = self.state(attempt) == "STOPPING"
@@ -699,112 +509,33 @@ class AttemptTier:
 
     def wrapper_exited(self, attempt: str, spawn: Mapping[str, Any] | None) -> None:
         """The wrapper exited and left no `status.json`. `spawn` is the `spawn.json` read now; one
-        not yet posted is posted first. The verdict then posts `wrapper_gone`, or `stop` with
-        cause `wrapper_lost` while the command lives."""
+        not yet posted is posted first. A lost wrapper's command is ended by its marker
+        (`Processes.end_lost`); then the attempt ends `unobservable`, with its stop's cause or
+        `wrapper_lost` (DL-576)."""
         known = self._known(attempt)
         if spawn is not None and known.spawn is None:
             self.spawn_recorded(attempt, spawn)
-        verdict = missing_record_verdict(
-            known.spawn, wrapper_alive=False, command_alive=self.command_alive
-        )
-        if verdict == "wrapper_lost":
-            self.stop(attempt, WRAPPER_LOST)
-        else:
-            self._post(attempt, Event(WRAPPER_GONE))
+        self.processes.end_lost(attempt)
+        self._post(attempt, Event(WRAPPER_GONE, WRAPPER_LOST))
 
     def stop(self, attempt: str, cause: str) -> None:
-        """Stop one attempt: `update_stop`, `engine_stop` or `wrapper_lost`."""
+        """Stop one attempt: `oracle_kill`, `update_stop` or `engine_stop`. An attempt already
+        STOPPING keeps its first cause."""
         self._known(attempt)
         self._post(attempt, Event(STOP, cause))
 
     def stop_all(self, cause: str) -> None:
-        """Stop every attempt not yet ENDED. None of their ladders is awaited."""
+        """Stop every attempt not yet ENDED."""
         for attempt in [a for a in self._attempts if self.state(a) in UNSETTLED]:
             self.stop(attempt, cause)
 
-    def record_timeout(self, attempt: str, generation: int) -> None:
-        """The timer `arm_timer` set fired. A stale generation is discarded by the chart. A timer
-        of a forgotten attempt is dropped: its cancel raced its fire.
-
-        A current timer of a stopping attempt reads the spool once more first. A `spawn.json` not
-        yet seen is posted, so the ladder runs on its group under a new generation; a
-        `status.json` is posted as the record. With neither, a command `command_alive` still finds
-        alive is reported through `Processes.command_survived` and the attempt stays STOPPING,
-        so it is never settled or replaced while it runs. Only a dead or unnamed command lets
-        the timeout reach the chart."""
-        known = self._attempts.get(attempt)
-        if known is None:
-            return
-        key = self.key(attempt)
-        if self.state(attempt) == "STOPPING" and generation == self.machines.generation(
-            key, RECORD_TIMEOUT
-        ):
-            spawn, status = self.processes.read_spool(attempt)
-            launched = spawn is not None and known.spawn is None
-            if spawn is not None and launched:
-                self.spawn_recorded(attempt, spawn)
-            if status is not None:
-                self.status_recorded(attempt, status)
-            if launched or status is not None:
-                return
-            group = command_group(known.spawn)
-            if (
-                known.awaiting_spawn
-                and known.spawn is None
-                and self.processes.kill_wrapper(attempt)
-            ):
-                self.processes.arm_timer(attempt, generation, self.grace_kill_s)
-                return
-            if group is not None and self.command_alive(*group):
-                known.survived = True
-                self.processes.command_survived(attempt)
-                return
-        self._post(attempt, Event(RECORD_TIMEOUT, generation=generation))
-
     def forget(self, attempt: str) -> None:
         """Drop an ended attempt whose wrapper has exited, so no later observation can come. An
-        attempt whose plan is not done, whose ladder still runs, or whose group is held, is
-        refused: it is still unsettled."""
-        known = self._known(attempt)
-        if not known.plan_done or self.ladder_running(attempt) or self.held(attempt):
-            raise ValueError(f"attempt {attempt!r}: its plan or its ladder is not done")
+        attempt whose plan is not done is refused: it is still unsettled."""
+        if not self._known(attempt).plan_done:
+            raise ValueError(f"attempt {attempt!r}: its plan is not done")
         self.machines.forget(self.key(attempt))
         del self._attempts[attempt]
-        for task, owned in list(self._owned.items()):
-            if owned.attempt == attempt:
-                owned.forgotten = True
-                if not self._joins:
-                    del self._owned[task]
-
-    async def join(self) -> None:
-        """Wait until the completion of every task that holds or took a ladder slot has been
-        taken (`_ladder_done`), a survivor check that takes over from one included, then raise
-        the first failure a completion reported. A task whose attempt is forgotten meanwhile is
-        still read. A cancelled task raises nothing. Cancelling the join means the engine is
-        leaving: every task the tier owns is cancelled, and a completion taken afterwards hands
-        nothing off, as a cancelled task's does (DL-426, DL-524)."""
-        self._joins += 1
-        waited: set[asyncio.Task[None]] = set()
-        failure: BaseException | None = None
-        try:
-            while pending := [(t, o) for t, o in self._owned.items() if t not in waited]:
-                for task, owned in pending:
-                    waited.add(task)
-                    await asyncio.shield(owned.taken)
-                    if failure is None and isinstance(owned.error, Exception):
-                        failure = owned.error
-        except asyncio.CancelledError:
-            self._leaving = True
-            for task in self._owned:
-                task.cancel()
-            raise
-        finally:
-            self._joins -= 1
-            if not self._joins:
-                for task in [t for t, o in self._owned.items() if o.forgotten]:
-                    del self._owned[task]
-        if failure is not None:
-            raise failure
 
     # -- inside
 
@@ -823,170 +554,12 @@ class AttemptTier:
         for intent in (i for outcome in outcomes for i in outcome.intents):
             name = intent.name
             if name == STOP_ATTEMPT:
-                self._start_stop(attempt)
-            elif name == ARM_RECORD_TIMEOUT:
-                pass  # the stop's ladder arms the timer at its KILL (_start_stop)
+                self.processes.stop(attempt, intent.detail)
             elif name == RECORD_OUTCOME:
-                # the record ends the attempt's observation, never its group's cleanup: a
-                # started ladder runs on to its closing KILL (DL-426)
-                self._what_is_left(attempt, intent.detail)
                 self.processes.record_outcome(attempt, intent.detail)
-            elif name == CANCEL_RECORD_TIMEOUT:
-                self.processes.cancel_timer(attempt)
             else:
                 # ATTEMPT emits a closed intent set, declared in engine_charts (DL-426).
                 raise AssertionError(f"attempt {attempt!r}: no effect for the intent {name!r}")
-
-    def _what_is_left(self, attempt: str, outcome: AttemptOutcome) -> None:
-        """At the record, before the outcome is journaled, a reading of what is left of the
-        command (`_left_to_stop`). Nothing left, or a ladder still running (its end takes the
-        verdict, `_ladder_done`), changes nothing. Something left after a `natural` exit is a
-        leak: under `process-leak=terminate` (`Processes.leaked`) the ladder runs on it.
-        Something left after a stop is the stop's, whatever the switch: a stop whose ladder
-        already ended takes the survivor verdict (`_survivor_verdict`), one that ran no ladder
-        (its wrapper was killed before `spawn.json`) gets the ladder now. Either way the task
-        holds the attempt's ladder slot, so the outcome is journaled `ladder: running` and the
-        job's next run waits until a reading finds nothing left (DL-431)."""
-        known = self._attempts[attempt]
-        if self.ladder_running(attempt):
-            return
-        group = self._left_to_stop(attempt, outcome)
-        if group is None:
-            return
-        if known.ladder is None:
-            generation = self.machines.generation(self.key(attempt), RECORD_TIMEOUT)
-            self._own(attempt, self._ladder(attempt, *group, generation))
-        else:
-            self._own(attempt, self._survivor_verdict(attempt, *group))
-
-    def _left_to_stop(self, attempt: str, outcome: AttemptOutcome) -> tuple[int, str] | None:
-        """The group whose remains the stop still owns after `outcome`, or None: a reading of
-        what is left of the command (`command_alive`). Where only the leader can be told apart,
-        `command_alive` is false once it exited. With no recorded group, the processes carrying
-        the attempt's cookie are what is left (`unnamed_alive`); a quarantined attempt with a
-        valid spawn keeps the group a reading proved; an unreadable spawn names no group. After
-        a `natural` exit only a leak the switch terminates is the stop's (`Processes.leaked`,
-        which may hold the attempt itself under `process-leak=leak`). A failed ladder stays held
-        and owns nothing new (DL-431, spec-restart §7)."""
-        known = self._attempts[attempt]
-        if known.failed:
-            return None  # a failed ladder stays held; a later record confirms no KILL (DL-431)
-        group = command_group(known.spawn)
-        if group is None:
-            # no recorded group: the processes carrying its cookie (spec-restart §4)
-            if self.unnamed_alive is None or not self.unnamed_alive(attempt):
-                return None
-            group = (NO_GROUP, attempt)
-        elif not self.command_alive(*group):
-            return None
-        if outcome.kind == "natural" and not self.processes.leaked(attempt):
-            return None
-        return group
-
-    def _own(self, attempt: str, operation: Coroutine[Any, Any, None]) -> None:
-        """Start `operation` as the task that owns the attempt's ladder slot until its done
-        callback takes completion (`_ladder_done`, DL-433)."""
-        known = self._attempts[attempt]
-        loop = asyncio.get_running_loop()
-        known.ladder = loop.create_task(operation)
-        known.ladder_pending = True
-        self._owned[known.ladder] = _Owned(attempt, loop.create_future())
-        known.ladder.add_done_callback(lambda done: self._ladder_done(attempt, done))
-
-    async def _survivor_verdict(
-        self, attempt: str, pgid: int, token: str, since: float | None = None
-    ) -> None:
-        """An ended attempt's survivor verdict, taken where a stopping one's record timeout
-        takes it: anything of its command still left `grace_kill_s` after `since`, the
-        sequence's end, or after this call when `since` is None (`Processes.outlives`), has
-        survived its stop (`Processes.command_survived`), and the attempt is held until a
-        reading finds nothing left (DL-431). The check is made once (DL-524)."""
-        known = self._attempts[attempt]
-        known.checked = True
-        # `since` is passed only when known: its default runs the grace from now
-        verdict = (
-            self.processes.outlives(pgid, token, self.grace_kill_s)
-            if since is None
-            else self.processes.outlives(pgid, token, self.grace_kill_s, since)
-        )
-        if await verdict:
-            known.survived = True
-            self.processes.command_survived(attempt)
-
-    def _start_stop(self, attempt: str) -> None:
-        """The ladder on the recorded group, or, with no `spawn.json` yet, the wrapper's kill
-        and the timer at once. A `spawn.json` that names no group gets no signal, only the
-        timer. The timer's generation is read now, right after the macrostep that moved it."""
-        generation = self.machines.generation(self.key(attempt), RECORD_TIMEOUT)
-        known = self._attempts[attempt]
-        if known.quiet:
-            return  # a restart's recorded stop: the cleanup runs the ladder (`restored_stop`)
-        if known.spawn is None:
-            known.awaiting_spawn = self.processes.kill_wrapper(attempt)
-        else:
-            group = command_group(known.spawn)
-            if group is not None:
-                self._own(attempt, self._ladder(attempt, *group, generation))
-                return
-        self.processes.arm_timer(attempt, generation, self.grace_kill_s)
-
-    async def _ladder(self, attempt: str, pgid: int, token: str, generation: int) -> None:
-        """Run the ladder to its end, then arm `record_timeout` at its KILL. A ladder that raises
-        arms nothing: the stop was not carried out, so the attempt stays STOPPING and unsettled,
-        and `_ladder_done` reports the failure. An attempt that ended while the ladder ran gets
-        no timer and takes the survivor verdict (`_survivor_verdict`). One that ends after this
-        body returned takes it at the hand-off (`_ladder_done`, DL-524)."""
-        known = self._attempts[attempt]
-        known.sequence_end = await self.processes.ladder(pgid, token, self.grace_term_s)
-        if self.state(attempt) != "ENDED":
-            self.processes.arm_timer(attempt, generation, self.grace_kill_s)
-        else:
-            await self._survivor_verdict(attempt, pgid, token)
-
-    def _ladder_done(self, attempt: str, task: asyncio.Task[None]) -> None:
-        """Take a finished ladder's or survivor check's completion. An attempt that ended after
-        its sequence's body returned and before this hand-off has had no survivor reading: when
-        something may be left (`_left_to_stop`), the survivor check takes over the ladder slot
-        before anything is released, with the grace running from the sequence's end, and its
-        own completion is the one hand-off (DL-524). A failure, of the task or of that reading,
-        is reported: the group is unproven, so the attempt is held (`held`) before it may be
-        settled (`on_ladder_done`, `on_settled`). A cancelled task ended nothing: the engine is
-        leaving, and the restart finishes it (DL-426). So does any task whose completion is
-        taken after a `join` was cancelled (DL-524). Either way `join` may read the result."""
-        owned = self._owned[task]
-        try:
-            if task.cancelled() or self._leaving:
-                return
-            known = self._attempts[attempt]
-            error = task.exception()
-            if error is None and not known.checked and self.state(attempt) == "ENDED":
-                known.checked = True  # this reading decides; a finished check starts no other
-                outcome = self.outcome(attempt)
-                assert outcome is not None  # an ENDED attempt carries its outcome
-                try:
-                    group = self._left_to_stop(attempt, outcome)
-                except Exception as exc:  # noqa: BLE001
-                    error = exc  # a failed reading is held as a failed sequence (DL-524)
-                else:
-                    if group is not None:
-                        since = known.sequence_end
-                        self._own(attempt, self._survivor_verdict(attempt, *group, since=since))
-                        return
-            if error is not None:
-                owned.error = error
-                known.failed = True
-                self.processes.ladder_failed(attempt, error)
-            # Failure holds precede release; this callback takes every closing effect without
-            # yielding, including replacement dispatch and forget (spec-restart, DL-433).
-            known.ladder_pending = False
-            if self.on_ladder_done is not None:
-                self.on_ladder_done(attempt)
-            if self.on_settled is not None:
-                self.on_settled()
-        except Exception as exc:  # noqa: BLE001 -- a done callback's raise would only be logged
-            self.processes.fail(exc)  # the engine stops at its next turn (DL-563)
-        finally:
-            owned.taken.set_result(None)  # this callback runs once per task (`_own`)
 
 
 # -- the engine lifecycle tier

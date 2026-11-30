@@ -869,12 +869,14 @@ Shared cores:
   SPAWNING, RUNNING, STOPPING, ENDED for one attempt, with the outcome
   derived from the wrapper's exit record.
 - `src/dsl41/runner_attempts.py`: the 2.x attempt and engine lifecycle tiers:
-  the exit record from `status.json`, the missing-record verdict, the oracle
-  mapping, the interruption rule's plans, and the tiers that post the two
-  charts' events and carry out their intents through injected protocols.
-- `src/dsl41/runner_stops.py`: the engine's side of those tiers: the stop
-  ladder on a recorded group, the tiers' timers, an attempt's spool reads,
-  and the hand-back of each outcome and lifecycle intent to the engine.
+  the exit record from `status.json`, the oracle mapping, the interruption
+  rule's plans, and the tiers that post the two charts' events and carry out
+  their intents through injected protocols.
+- `src/dsl41/runner_stops.py`: the engine's side of those tiers: a stop asked
+  of the wrapper (a `kill` line or the closed pipe), the lost wrapper's
+  marker look, the drain's deadline, the restart's cleanup of what the engine
+  that died left, and the hand-back of each outcome and lifecycle intent to
+  the engine.
 - `src/dsl41/time_watchdog.py`: the timing helper the engine wraps its synchronous reads of
   paths and services it does not own in: one stderr line when a block took over 3 s (DL-572).
   Also the loop's stall timer that `dsl41 run` starts (DL-574). It imports nothing from dsl41.

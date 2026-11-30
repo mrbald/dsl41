@@ -151,109 +151,6 @@ async def _kill_engine(child):
     assert child.returncode == -signal.SIGKILL
 
 
-def _ladder_done(root):
-    return _plans(root, "ladder_done")
-
-
-@linux_only
-def test_retry_waits_for_cleanup_then_update_releases_replacement(short_root):
-    """t1 24/26/46, t3 47: a natural retry crosses the update's dispatch filter."""
-    childfile = short_root / "child"
-    body = _stubborn(childfile)
-    body += f"while [ ! -s {childfile} ]; do sleep 0.01; done\nexit 1\n"
-    command = _script(short_root, "retry", body)
-    path = _config(short_root, _job(command, "n_retrys: 1\n"))
-    root = short_root / "run"
-
-    async def scenario():
-        async with _cli(path) as (client, _):
-            await client.event("STARTJOB")
-            child = await _written(childfile)
-            await _until(lambda: bool(_records(root, "outcome")))
-            [outcome] = _records(root, "outcome")
-            assert (outcome["outcome"], outcome["ladder"]) == ("natural", "running")
-            [plan] = _plans(root)
-            assert plan["plan"] == "rerun"
-            # DL-534: the parked replacement waits for its own attempt's ladder, named
-            explained = await client.ask("explain", job="j")
-            assert explained["dispatch"] == {
-                "run_number": 1,
-                "kind": "replacement",
-                "wait": "cleanup",
-                "attempt": outcome["attempt"],
-                "token": None,
-                "removes": False,
-            }
-            (short_root / "jobs.jil").write_text(_job("true", "n_retrys: 1\n"))
-            await client.update()
-            assert len(_records(root, "dispatch")) == 1 and _live(child)
-            assert not _ladder_done(root)
-            _release_child(childfile)
-            await _until(lambda: len(_records(root, "dispatch")) == 2)
-            [first, replacement] = _records(root, "dispatch")
-            assert replacement["attempt"] == plan["steps"][0]["attempt"]
-            assert (replacement["ordinal"], replacement["run_number"]) == (2, 1)
-            assert replacement["after"] == "exit 1" and not _live(child)
-            journal = rows(root)
-            done = next(
-                s for s, k, b in journal if k == "follow_up" and b["event"] == "ladder_done"
-            )
-            applied = next(
-                s
-                for s, k, b in journal
-                if k == "config" and b["event"] == "applied" and b["rev"] == 2
-            )
-            launched = next(s for s, k, b in journal if k == "dispatch" and b != first)
-            assert done < applied < launched
-            await _until(lambda: len(_records(root, "outcome")) == 2)
-            assert (await client.ask("status"))["jobs"]["j"]["status"] == "SUCCESS"
-
-    try:
-        asyncio.run(scenario())
-    finally:
-        _kill(childfile)
-
-
-@linux_only
-def test_restart_holds_a_pending_start_until_the_restored_ladder_ends(short_root):
-    """t1 42: recovery discharges an owed start while its old cookie still lives."""
-    childfile = short_root / "child"
-    command = _script(short_root, "waiter", _stubborn(childfile) + "wait\n")
-    path = _config(short_root, _job(command))
-    root = short_root / "run"
-
-    async def scenario():
-        async with _cli(path) as (client, engine):
-            await client.event("STARTJOB")
-            first_child = await _written(childfile)
-            await client.event("KILLJOB")
-            await _until(lambda: bool(_records(root, "outcome")))
-            assert _records(root, "outcome")[0]["ladder"] == "running"
-            await client.event("STARTJOB")
-            [pending] = [b for b in _records(root, "dispatch_pending") if b["event"] == "pending"]
-            pending_seq = next(
-                s for s, k, b in rows(root) if k == "dispatch_pending" and b == pending
-            )
-            await _kill_engine(engine)
-        async with _cli(path) as (client, _):
-            status = await client.ask("status")
-            assert status["engine"] == "RUNNING"
-            assert len(_records(root, "dispatch")) == 1 and not _ladder_done(root)
-            _release_child(childfile)
-            await _until(lambda: len(_records(root, "dispatch")) == 2)
-            assert _records(root, "dispatch")[1]["discharges"] == pending_seq
-            assert _records(root, "dispatch")[1]["run_number"] == 2
-            assert _ladder_done(root)
-            second_child = await _next_child(childfile, first_child)
-            _release_child(childfile)
-            await _until(lambda: not _live(second_child))
-
-    try:
-        asyncio.run(scenario())
-    finally:
-        _kill(childfile)
-
-
 def test_drain_prunes_every_decision_and_frees_its_request_id(tmp_path):
     """t1 51: the drain snapshot's prune leaves no decision to index."""
     root = tmp_path / "run"
@@ -303,65 +200,14 @@ def test_drain_prunes_every_decision_and_frees_its_request_id(tmp_path):
 
 
 @linux_only
-def test_an_update_of_the_leak_policy_waits_for_a_running_natural_cleanup_then_applies(short_root):
-    """t2 18, DL-525: `j` exits 0 and leaves a child that ignores TERM, so the cleanup of its
-    natural end runs under `process-leak=terminate`. An update that changes only the switch
-    names every job, `j` included, and waits for that cleanup: while the child lives the
-    update stops `j` and rev 1 stays applied. Once the child exits the cleanup ends, and the
-    update applies once, after `ladder_done`. `j` is not launched again."""
+def test_restart_reports_a_left_helper_with_no_open_attempt(short_root):
+    """t2 29/30, DL-576: nothing is looked for after an attempt ended, so the attempt whose
+    command left a helper completes at once, and the restart's scan reports the helper as a
+    cookie of no open attempt, once, and leaves it alone."""
     childfile = short_root / "child"
     body = _stubborn(childfile)
     body += f"while [ ! -s {childfile} ]; do sleep 0.01; done\nexit 0\n"
-    text = _job(_script(short_root, "leak", body))
-    path = _config(short_root, text)
-    root = short_root / "run"
-
-    async def scenario():
-        async with _cli(path) as (client, _):
-            await client.event("STARTJOB")
-            child = await _written(childfile)
-            await _until(lambda: bool(_records(root, "outcome")))
-            [outcome] = _records(root, "outcome")
-            assert (outcome["outcome"], outcome["ladder"]) == ("natural", "running")
-            _config(short_root, text, semantics='[estate.semantics]\nprocess-leak = "leak"\n')
-            admitted = await client.update()
-            assert admitted["stop"] == ["j"] and admitted["application"] is None
-            status = await client.ask("status")
-            assert status["config_rev"] == 1 and status["update"]["stopping"] == ["j"]
-            assert not _ladder_done(root) and _live(child)
-            _release_child(childfile)
-            applied = await client.update(wait=True)
-            assert applied["application"]["rev"] == 2 and not _live(child)
-            journal = rows(root)
-            done = next(
-                s for s, k, b in journal if k == "follow_up" and b["event"] == "ladder_done"
-            )
-            [rev2] = [
-                s
-                for s, k, b in journal
-                if k == "config" and b["event"] == "applied" and b.get("rev") == 2
-            ]
-            assert done < rev2
-            assert len(_records(root, "dispatch")) == 1
-            assert (await client.ask("status"))["jobs"]["j"]["status"] == "SUCCESS"
-
-    try:
-        asyncio.run(scenario())
-    finally:
-        _kill(childfile)
-
-
-@linux_only
-def test_restart_reports_a_leaked_cookie_with_no_open_attempt(short_root):
-    """t2 29/30: a completed leak-policy attempt is absent from the restart's open table."""
-    childfile = short_root / "child"
-    body = _stubborn(childfile)
-    body += f"while [ ! -s {childfile} ]; do sleep 0.01; done\nexit 0\n"
-    path = _config(
-        short_root,
-        _job(_script(short_root, "leak", body)),
-        semantics='[estate.semantics]\nprocess-leak = "leak"\n',
-    )
+    path = _config(short_root, _job(_script(short_root, "helper", body)))
     root = short_root / "run"
 
     async def scenario():

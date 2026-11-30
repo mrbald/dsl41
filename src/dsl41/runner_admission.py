@@ -514,9 +514,15 @@ def fresh_event(ev: Event) -> Event:
         if not isinstance(payload["deferred_cause"], str):
             raise off("deferred_cause", "a string")
     elif kind == "KILLJOB" and "kill_signals" in payload:
+        from dsl41.runtime_policy import MAX_KILL_SIGNALS
+
         signals = _kill_signals(payload["kill_signals"])
         if signals is None:
-            raise off("kill_signals", "an array of supported positive signals ending in KILL (9)")
+            raise off(
+                "kill_signals",
+                f"an array of at most {MAX_KILL_SIGNALS} supported positive signals ending in"
+                " KILL (9)",
+            )
         payload["kill_signals"] = signals
     # every field can be recorded: its name a Unicode scalar string, its value in the store's
     # grammar, with no float and no lone surrogate (ss3.2, DL-228, DL-554)

@@ -80,8 +80,11 @@ refuses a foreign state version. The step keeps the state version, the journal, 
 and the configuration format; the catalog hash covers `ir_version`, so every catalog hashes
 differently at 0.4.
 
-State version 28 requires dispatch environments and resolved stream paths
-(DL-447). Every other state version is foreign and refuses under the
+State version 29 drops the stop ladder's journal fields: an outcome has no
+`ladder`, an open attempt no cached closing outcome, and no `follow_up`
+`ladder_done` is written (DL-576). It keeps 28's requirement of dispatch
+environments and resolved stream paths (DL-447). A root at 28 is refused at
+start with a message naming 29. Every other state version is foreign and refuses under the
 same drain and fresh-root policy. Dispatches retain S, the logical run's
 first committed dispatch sequence, their explicit environment overlay,
 referenced inherited values, dispatch cwd and absolute stream paths.
@@ -93,7 +96,7 @@ revisions. Wrapper input is version 2 (DL-575); the adapter sends resolved
 paths in its fields. Control `status` reads these stored
 paths and returns null before dispatch, within dialect 5 (DL-498).
 An empty `job_env` is omitted from canonical profiles and hashes (DL-447).
-Version-28 dispatches and snapshots require valid invocation data and S.
+Version-29 dispatches and snapshots require valid invocation data and S.
 Missing or damaged data refuses before recovery effects; S is never inferred.
 The catalog's environment view depends on authenticated authority:
 READ receives names only and no inherited names; OPS/ADM keep the full

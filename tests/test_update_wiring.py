@@ -471,8 +471,8 @@ async def _barrier_scenario(
             assert engine.lifecycle.state == "RUNNING"
             assert await supervision.wait(engine.request_stop(), "drain-admission") == "DRAINING"
             for launch in barrier.launches.values():
-                assert launch.spec_sent
-                assert (launch.lifeline is None) is barrier.before_record
+                # every stop but a KILLJOB closes the pipe, before or after spawn.json (DL-576)
+                assert launch.spec_sent and launch.lifeline is None
             barrier.resume()
             if barrier.fault == "withheld-exit":
                 await supervision.wait(barrier.exit_withheld.wait(), "exit-withheld-entered")
@@ -499,7 +499,7 @@ async def _barrier_scenario(
 
 @pytest.mark.parametrize(
     ("pause", "cause"),
-    [("post_spawn_pre_record", "lifeline"), ("post_record", "engine_stop")],
+    [("post_spawn_pre_record", "engine_stop"), ("post_record", "engine_stop")],
     ids=["pre-record", "post-record"],
 )
 def test_draining_updated_reruns_on_each_side_of_the_spawn_record(
@@ -534,7 +534,7 @@ def test_draining_updated_reruns_on_each_side_of_the_spawn_record(
         0,
         "clean_shutdown",
     )
-    assert engine.held_groups == {}
+    assert engine.attempts.unsettled() == ()
     assert all(engine.attempt_view(j) is None for j in jobs)
     spawns = list((run_root / "runs").glob("*/*/spawn.json"))
     assert len(spawns) == 22
@@ -545,10 +545,9 @@ def test_draining_updated_reruns_on_each_side_of_the_spawn_record(
         with pytest.raises(ProcessLookupError):
             os.killpg(spawn["command_pgid"], 0)
         status = json.loads(path.with_name("status.json").read_text())
-        if path.parent.name == "2" and barrier.before_record:
-            assert (status["outcome"], status["cause"]) == ("terminated", "parent lost")
-        else:
-            assert (status["outcome"], status["signal"]) == ("signaled", signal.SIGTERM)
+        # every stop closed the pipe, and the wrapper's TERM ended the command (DL-576)
+        assert (status["outcome"], status["cause"]) == ("terminated", "parent lost")
+        assert status["observed"] == {"outcome": "signaled", "signal": signal.SIGTERM}
 
 
 @pytest.mark.parametrize(

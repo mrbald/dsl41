@@ -680,6 +680,8 @@ def test_a_retry_shows_each_dispatch_with_its_outcome(tmp_path: Path) -> None:
     assert attempts[0]["after"] is None and attempts[1]["after"] == "exit 3"
     assert all(a["outcome"]["ended_at"] and a["outcome"]["kind"] == "natural" for a in attempts)
     assert all("env" not in a and a["log_out"] is not None for a in attempts)
+    # dialect 5 keeps the `ladder` key, always null: the engine runs no ladder (DL-576)
+    assert all("ladder" in a["outcome"] and a["outcome"]["ladder"] is None for a in attempts)
 
 
 def test_a_replacement_shows_the_stopped_attempt_and_the_one_after_it(tmp_path: Path) -> None:

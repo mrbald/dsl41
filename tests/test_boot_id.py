@@ -18,7 +18,7 @@ import pytest
 from store_surgery import rows
 from test_restart import T0, _close, _cookied, _jil, _open, _restart, _set_cookie, _write
 
-from dsl41 import runner_procid, runner_stops
+from dsl41 import runner_procid
 from dsl41.ir import lower_source
 from dsl41.oracle_state import Event
 from dsl41.runner_adapters import FakeAdapter
@@ -69,7 +69,7 @@ def test_boot_identity_precedes_liveness(
             )
             assert engine.stops.boot_id == runner_procid.current_boot_id()
             assert engine.stops.boot_id == ("boot-b" if changed else "boot-a")
-            assert engine.stops.command_alive(12345, "ticks:7") is (not changed)
+            assert engine.stops.left(12345, "ticks:7").alive is (not changed)
             assert checked == ([] if changed else [12345])
         finally:
             await _close(engine)
@@ -126,7 +126,6 @@ def test_changed_boot_keeps_holds_and_run_identity(
     monkeypatch.setattr(runner_procid, "linux_group_pids", forbidden)
     monkeypatch.setattr(runner_procid, "signal_ours", forbidden)
     monkeypatch.setattr(runner_procid, "killpg_quiet", forbidden)
-    monkeypatch.setattr(runner_stops, "group_has_live_member", forbidden)
     engine = _restart(run_root, text)
     assert engine.root_id == roots[0]
     assert engine.oracle.store.job["held"].on_hold

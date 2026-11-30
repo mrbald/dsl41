@@ -2,10 +2,10 @@
 
 The engine is always up, an engine death ends every running attempt, and at restart the engine
 owns nothing alive. The restart refuses before its first write, folds the store, takes one cookie
-scan as its first reading, and then the single-writer loop catches up: one observation of each
-open attempt and one cleanup of each closing one, in seq order, before any time advance; the owed
-plans and the pending starts; then the time jump, after which the barrier lifts and `engine
-started` is recorded. No step waits on a process, a wrapper or a record.
+scan as its first reading and ends what it found with its ladder before the loop's first step,
+and then the single-writer loop catches up: one observation of each open attempt, in seq order,
+before any time advance; the owed plans and the pending starts; then the time jump, after which
+the barrier lifts and `engine started` is recorded. No step waits on a wrapper or a record.
 
 Every order is asserted on record seqs, never on elapsed time. The units drive the restart over
 hand-written spools and FakeAdapter; the process cases run against real processes on Linux, where
@@ -190,8 +190,8 @@ def test_open_attempts_end_engine_death_in_seq_order_before_the_first_time_advan
 
 
 def test_every_open_attempt_is_instantiated_before_the_loop_s_first_step(tmp_path: Path) -> None:
-    """spec-restart §2, §11: when `resume_run` returns, every open attempt has its instance,
-    a closing one in ENDED with its committed outcome, and the fold has written nothing; the
+    """spec-restart §2, §11: when `resume_run` returns, every open attempt has its instance in
+    SPAWNING, an attempt whose outcome is in has none, and the fold has written nothing; the
     catch-up's steps wait for the loop and the engine is STARTING."""
     run_root = tmp_path / "run"
     text = _jil("a", "b")
@@ -208,7 +208,7 @@ def test_every_open_attempt_is_instantiated_before_the_loop_s_first_step(tmp_pat
             "ended_at": T0.isoformat(),
         },
     }
-    body |= {"at": T0.isoformat(), "outcome": "natural", "ladder": "running"}
+    body |= {"at": T0.isoformat(), "outcome": "natural"}
     append(run_root, "outcome", body, at=T0)
     plan = plan_record(
         second["attempt"],
@@ -221,16 +221,15 @@ def test_every_open_attempt_is_instantiated_before_the_loop_s_first_step(tmp_pat
     append(run_root, plan.kind, plan.payload, at=T0)
     before = rows(run_root)
 
-    async def scenario() -> tuple[str, str, str | None, str]:
+    async def scenario() -> tuple[str, bool, str]:
         engine = await _resume(run_root, text)
         tier = engine.attempts
-        outcome = tier.outcome(second["attempt"])
-        states = (tier.state(first["attempt"]), tier.state(second["attempt"]))
+        seen = (tier.state(first["attempt"]), tier.knows(second["attempt"]))
         state = engine.lifecycle.state
         await _close(engine)
-        return *states, None if outcome is None else outcome.kind, state
+        return *seen, state
 
-    assert asyncio.run(scenario()) == ("SPAWNING", "ENDED", "natural", "STARTING")
+    assert asyncio.run(scenario()) == ("SPAWNING", False, "STARTING")
     assert rows(run_root)[: len(before)] == before
     assert [k for _, k, _ in rows(run_root)[len(before) :]] == []
 
@@ -310,34 +309,6 @@ def test_std_file_prefixes_on_restart_replacement(tmp_path, prefix):
         assert path.read_text() == ("first\n" if prefix == ">>" else "") + "replacement\n"
 
 
-def test_a_closing_attempt_is_never_observed_again(tmp_path: Path) -> None:
-    """spec-restart §5: an attempt whose outcome was committed while its ladder ran is
-    restored ENDED: its cleanup finds nothing left and closes it, its record is never read
-    again, and its plan dispatches exactly one replacement. One `outcome` and one plan."""
-    run_root = tmp_path / "run"
-    text = _jil("j")
-    [dispatch] = _open(run_root, text, ["j"])
-    run_id = dispatch["attempt"]
-    _write(dispatch, "status.json", outcome="exited", exit_code=0)  # read by nobody
-    body = {"attempt": run_id, "job": "j", "run_number": 1, "status": {}, "at": T0.isoformat()}
-    append(
-        run_root,
-        "outcome",
-        {**body, "outcome": "stopped", "cause": "engine_stop", "ladder": "running"},
-        at=T0,
-    )
-    step = {"step": "dispatch", "attempt": "9d1f2e3c-4b5a-4c6d-8e7f-0a1b2c3d4e5f", "ordinal": 2}
-    step |= {"env": {"DSL41_SCHEDULED_AT": T0.isoformat()}, "after": "engine_stop"}
-    plan = {"event": "plan", "attempt": run_id, "job": "j", "run_number": 1, "plan": "rerun"}
-    append(run_root, "follow_up", {**plan, "steps": [step]}, at=T0)
-    _restart(run_root, text)
-    assert len(_seq(run_root, "outcome")) == 1
-    assert len(_seq(run_root, "follow_up", event="plan")) == 1
-    [done] = _seq(run_root, "follow_up", event="ladder_done")
-    [rerun] = _seq(run_root, "dispatch", ordinal=2)
-    assert done < rerun
-
-
 def test_a_marked_job_interrupted_is_held_until_force_startjob(tmp_path: Path) -> None:
     """spec-restart §12: a marked job interrupted is FAILURE `interrupted` and ON_HOLD, its
     evidence under `status`; a STARTJOB starts nothing, FORCE_STARTJOB clears it and runs."""
@@ -399,8 +370,6 @@ def _quarantined(run_root: Path, engine: Engine, job: str, reason: str) -> None:
         if k == "follow_up" and b.get("job") == job and b.get("plan")
     ]
     assert plan["plan"] == "hold" and reason in plan["evidence"]["note"]
-    # the outcome record closes it as live: no `ladder_done` of its own (Opus round 1, R1)
-    assert not _seq(run_root, "follow_up", event="ladder_done", attempt=outcome["attempt"])
     assert engine.started.is_set() and engine.oracle.store.job[job].on_hold
 
 
@@ -454,13 +423,13 @@ def test_an_unreadable_spool_is_quarantined(tmp_path: Path) -> None:
     _release_runs(run_root, text, "j")
 
 
-def test_a_failed_first_reading_lets_the_record_decide_and_holds_what_is_left(
+def test_a_failed_first_reading_lets_the_record_decide_and_signals_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """spec-restart §7 (Opus round 1, R2-R4): a failed reading is never a quarantine. The scan
     fails with EIO; the SUCCESS the wrapper recorded decides the outcome, `natural`, and the
-    run completes; what may be left is held as live, `scan failed: EIO`, re-read at each look,
-    nothing released and nothing signalled while the readings fail."""
+    run completes. Nothing is looked for after an attempt that ended by its own record, so
+    nothing is held and nothing is signalled (DL-576)."""
     run_root = tmp_path / "run"
     text = _jil("j")
     [dispatch] = _open(run_root, text, ["j"])
@@ -478,21 +447,17 @@ def test_a_failed_first_reading_lets_the_record_decide_and_holds_what_is_left(
     monkeypatch.setattr(runner_stops, "sys", SimpleNamespace(platform="linux"))
     monkeypatch.setattr(runner_procid, "pidfd_supported", lambda: True)
 
-    async def scenario() -> tuple[str, list[str], str | None]:
+    async def scenario() -> tuple[str, tuple[str, ...]]:
         engine = await _resume(run_root, text)
         await engine.run_until_quiescent(engine.clock.now())
-        engine.stops._look()  # a look while the readings fail
         status = engine.oracle.store.job["j"].status
-        held = list(engine.held_groups)
-        note = engine.attempt_facts(dispatch["attempt"]).note
+        unsettled = engine.attempts.unsettled()
         await _close(engine)
-        return status, held, note
+        return status, unsettled
 
-    status, held, note = asyncio.run(scenario())
-    assert (status, held, note) == ("SUCCESS", [dispatch["attempt"]], "scan failed: EIO")
+    assert asyncio.run(scenario()) == ("SUCCESS", ())
     [outcome] = [b for _, k, b in rows(run_root) if k == "outcome"]
-    assert (outcome["outcome"], outcome["ladder"]) == ("natural", "running")
-    assert not _seq(run_root, "follow_up", event="ladder_done") and sent == []
+    assert outcome["outcome"] == "natural" and sent == []
 
 
 # ------------------------------------------------------------------ §8: live from the first step
@@ -632,7 +597,7 @@ def test_a_store_with_no_root_id_or_another_state_version_refuses_by_name(
             db.execute("DELETE FROM meta WHERE key = 'root_id'")
         else:
             db.execute("UPDATE meta SET value = '26' WHERE key = 'state_version'")
-    match = "no root_id" if damage == "no_root_id" else "state version 26, this binary runs 28"
+    match = "no root_id" if damage == "no_root_id" else "state version 26, this binary runs 29"
     with pytest.raises(EngineError, match=match):
         asyncio.run(_resume(run_root, text))
     assert rows(run_root) == before
@@ -745,10 +710,10 @@ def test_a_live_command_with_no_record_ends_engine_death_and_the_loop_stops_it(
     tmp_path: Path, spawn: bool
 ) -> None:
     """spec-restart §3, §4: the command outlived its engine and its wrapper. The first reading
-    TERMs it (it ignores TERM); the attempt ends `engine_death` with `ladder: running`; the
-    ladder KILLs it in the loop; `ladder_done` lands once a reading finds nothing left, and only
-    then is the rerun dispatched. A record written after the observation is read by nobody.
-    With no `spawn.json` the cookie alone names it."""
+    TERMs it (it ignores TERM), and the restart's ladder KILLs it after the grace, before the
+    loop's first step; the attempt then ends `engine_death`, and the rerun is dispatched. A
+    record written after the observation is read by nobody. With no `spawn.json` the cookie
+    alone names it."""
     run_root = tmp_path / "run"
     text = _jil("j")
     [dispatch] = _open(run_root, text, ["j"])
@@ -784,10 +749,9 @@ def test_a_live_command_with_no_record_ends_engine_death_and_the_loop_stops_it(
             child.kill()
             child.wait()
     [(seq, outcome)] = [(s, b) for s, k, b in rows(run_root) if k == "outcome"]
-    assert (outcome["cause"], outcome["ladder"]) == ("engine_death", "running")
-    [done] = _seq(run_root, "follow_up", event="ladder_done")
+    assert outcome["cause"] == "engine_death" and "ladder" not in outcome
     [rerun] = _seq(run_root, "dispatch", ordinal=2)
-    assert seq < done < rerun
+    assert seq < rerun
 
 
 @linux_cookie
@@ -807,13 +771,11 @@ def test_two_roots_under_one_uid_do_not_cross_read(tmp_path: Path) -> None:
         for ready in ("a", "b"):  # each has exec'd with its cookie
             asyncio.run(_ready(tmp_path / ready))
 
-        async def scenario() -> set[str]:
+        async def scenario() -> None:
             engine = await _resume(one, text)
-            termed = set(engine.stops.termed)
             await _close(engine)
-            return termed
 
-        assert asyncio.run(scenario()) == {mine["attempt"]}
+        asyncio.run(scenario())
         assert a.wait(5) == -signal.SIGTERM
         assert b.poll() is None
     finally:
@@ -860,52 +822,13 @@ def test_a_watch_log_that_does_not_read_is_a_split(monkeypatch: pytest.MonkeyPat
     assert runner_startup._watch_split(attempt) is None
 
 
-def test_a_closing_attempt_whose_spawn_record_does_not_read_is_cleaned_by_its_cookie(
-    tmp_path: Path, capfd: pytest.CaptureFixture[str]
-) -> None:
-    """spec-restart §5: a closing attempt's `spawn.json` naming another run names no group:
-    the cleanup says so, reads the cookie's processes alone, finds nothing here, and closes."""
-    run_root = tmp_path / "run"
-    text = _jil("j")
-    [dispatch] = _open(run_root, text, ["j"])
-    run_id = dispatch["attempt"]
-    _write(dispatch, "spawn.json", run_id="00000000-0000-4000-8000-00000000beef")
-    body = {
-        "attempt": run_id,
-        "job": "j",
-        "run_number": 1,
-        "status": {
-            "exit_code": 0,
-            "wrapper_outcome": "exited",
-            "launched": True,
-            "started_at": T0.isoformat(),
-            "ended_at": T0.isoformat(),
-        },
-        "at": T0.isoformat(),
-    }
-    append(run_root, "outcome", {**body, "outcome": "natural", "ladder": "running"}, at=T0)
-    plan = plan_record(
-        run_id,
-        "j",
-        1,
-        "complete",
-        [{"step": "feed", "payload": {"job": "j", "run_number": 1, "exit_code": 0}}],
-        T0,
-    )
-    append(run_root, plan.kind, plan.payload, at=T0)
-    _restart(run_root, text)
-    assert "spawn.json reports run_id" in capfd.readouterr().err
-    assert _seq(run_root, "follow_up", event="ladder_done", attempt=run_id)
-    assert len(_seq(run_root, "outcome")) == 1
-
-
 def test_the_first_reading_terms_what_is_owed_and_reports_the_rest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
     """spec-restart §3: of the processes carrying a cookie of this root, an open attempt's
-    without an outcome is TERMed (its ladder's first rung) unless it is already gone; a
-    closing `natural` attempt's under `process-leak=leak` is named and left running; one of no
-    open attempt is reported once with its job and run when the tail names them, and left."""
+    without an outcome is TERMed (its ladder's first rung) unless it is already gone; one of no
+    open attempt, an attempt whose outcome is in among them, is reported once with its job and
+    run when the tail names them, and left alone (DL-576). The ladder itself is left out."""
     run_root = tmp_path / "run"
     text = _jil("a", "b")
     first, second = _open(run_root, text, ["a", "b"])
@@ -921,7 +844,7 @@ def test_the_first_reading_terms_what_is_owed_and_reports_the_rest(
             "ended_at": T0.isoformat(),
         },
     }
-    body |= {"at": T0.isoformat(), "outcome": "natural", "ladder": "running"}
+    body |= {"at": T0.isoformat(), "outcome": "natural"}
     append(run_root, "outcome", body, at=T0)
     plan = plan_record(
         second["attempt"],
@@ -949,7 +872,7 @@ def test_the_first_reading_terms_what_is_owed_and_reports_the_rest(
         },
         at=T0,
     )
-    append(run_root, "outcome", {**body, "attempt": gone, "job": "a"} | {"ladder": None}, at=T0)
+    append(run_root, "outcome", {**body, "attempt": gone, "job": "a"}, at=T0)
     plan = plan_record(
         gone,
         "a",
@@ -977,7 +900,11 @@ def test_the_first_reading_terms_what_is_owed_and_reports_the_rest(
     monkeypatch.setattr(runner_procid, "pidfd_supported", lambda: True)
     monkeypatch.setattr(runner_procid, "ours", lambda *_: runner_procid.Ours(found))
     monkeypatch.setattr(runner_procid, "signal_ours", signal_ours)
-    monkeypatch.setattr(runner_stops.EngineStops, "leak_policy", property(lambda _s: "leak"))
+
+    async def no_ladder(*_args: Any) -> None:
+        return None
+
+    monkeypatch.setattr(runner_startup, "_restart_ladders", no_ladder)
 
     async def scenario() -> set[str]:
         engine = await _resume(run_root, text)
@@ -988,7 +915,7 @@ def test_the_first_reading_terms_what_is_owed_and_reports_the_rest(
     assert asyncio.run(scenario()) == {first["attempt"]}
     assert sent == [(11, signal.SIGTERM), (12, signal.SIGTERM)]
     err = capfd.readouterr().err
-    assert "b.1.1: leaked: 1, left running (pids 13)" in err
+    assert f"b.1: run id {second['attempt']} has no open attempt" in err
     assert f"a.1: run id {gone} has no open attempt" in err
     assert "?.?: run id 00000000-0000-4000-8000-0000000000bb has no open attempt" in err
 
@@ -1049,19 +976,17 @@ def test_spool_read_retains_the_spawn_boot_before_any_liveness_check(
     monkeypatch.setattr(runner_procid, "verify_alive", lambda *_: True)
 
     async def read() -> None:
-        engine = await _resume(run_root, text)
-        engine.stops.forget(dispatch["attempt"])
-        spawn, status = engine.stops.read_spool(dispatch["attempt"])
-        assert spawn is not None and spawn["boot_id"] == "synthetic-earlier-boot" and status is None
+        engine = await _resume(run_root, text)  # the restart's ladder skips that group
         assert engine.stops.left(7, "ticks:7").kind == "none"
         await _close(engine)
 
     asyncio.run(read())
 
 
-def test_grace_seconds_is_the_live_ladder_s_grace(tmp_path: Path) -> None:
-    """`resume_run(grace_seconds=...)` is the TERM grace of this incarnation's ladders, over the
-    settings' `grace_term_s`; there is no settle window (spec-restart §9)."""
+def test_grace_seconds_is_this_incarnation_s_grace(tmp_path: Path) -> None:
+    """`resume_run(grace_seconds=...)` is the TERM grace of this incarnation, over the settings'
+    `grace_term_s`: its restart ladder's and its wrappers' closed-pipe sequence; there is no
+    settle window (spec-restart §9)."""
     run_root = tmp_path / "run"
     text = _jil("j")
     _open(run_root, text, ["j"])
@@ -1074,7 +999,8 @@ def test_grace_seconds_is_the_live_ladder_s_grace(tmp_path: Path) -> None:
             adapters={"CMD": FakeAdapter(default=None)},
             grace_seconds=0.7,
         )
-        grace = engine.attempts.grace_term_s
+        assert engine.settings is not None
+        grace = engine.settings.grace_term_s
         await _close(engine)
         return grace
 
@@ -1086,8 +1012,8 @@ def test_grace_seconds_is_the_live_ladder_s_grace(tmp_path: Path) -> None:
 def test_the_restart_cookie_scan_stops_an_escape_with_either_primitive(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pidfd: bool
 ) -> None:
-    """A restart finds an unrecorded escape by cookie, TERMs it before the loop, then runs
-    the grace and KILL with either primitive (DL-433, DL-436)."""
+    """A restart finds an unrecorded escape by cookie, TERMs it, then runs the grace and KILL
+    with either primitive, all before the loop's first step (DL-433, DL-436, DL-576)."""
     if pidfd and not runner_procid.pidfd_supported():
         pytest.skip("this Python or kernel has no pidfd")
     run_root = tmp_path / "run"
@@ -1128,14 +1054,11 @@ def test_the_restart_cookie_scan_stops_an_escape_with_either_primitive(
             monkeypatch.setattr(os, "kill", kill)
 
         async def scenario() -> None:
-            engine = await _resume(run_root, text)
+            engine = await _resume(run_root, text)  # the TERM, the grace, then the KILL
             try:
-                assert sent == [signal.SIGTERM]
-                assert child.poll() is None
-                await engine.run_until_quiescent(engine.clock.now())
-                await engine.attempts.join()
                 assert child.wait(5) == -signal.SIGKILL
                 assert sent == [signal.SIGTERM, signal.SIGKILL]
+                await engine.run_until_quiescent(engine.clock.now())
             finally:
                 await _close(engine)
 
@@ -1150,15 +1073,14 @@ def test_the_restart_cookie_scan_stops_an_escape_with_either_primitive(
 # ------------------------------------------------------------------ §3: what ended by its record
 
 
-@pytest.mark.parametrize("policy", ["terminate", "leak"])
-def test_the_first_reading_leaves_what_ended_by_its_own_record_to_the_live_rule(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], policy: str
+def test_the_first_reading_leaves_what_ended_by_its_own_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """spec-restart §3, DL-433: the scan finishes what the engine's death ended; what ended by
-    its own record follows the live rule. `a` left a natural record: its leftover 21 is not
-    TERMed at the scan; at its observation the leak rule ladders it under `terminate` and
-    leaves it with the warning under `leak`. `b` (a stop's record), `c` (no record) and `d` (a
-    record that does not read) ended with the engine: 22, 23 and 24 are TERMed at the scan."""
+    """spec-restart §3, DL-433, DL-576: the scan finishes what the engine's death ended, and
+    nothing is looked for after an attempt that ended by its own record. `a` left a natural
+    record: its leftover 21 is never signalled. `b` (a stop's record), `c` (no record) and `d`
+    (a record that does not read) ended with the engine: 22, 23 and 24 are TERMed at the scan
+    and KILLed after the grace, before the loop's first step."""
     run_root = tmp_path / "run"
     text = _jil("a", "b", "c", "d")
     a, b, c, d = _open(run_root, text, ["a", "b", "c", "d"])
@@ -1183,38 +1105,29 @@ def test_the_first_reading_leaves_what_ended_by_its_own_record_to_the_live_rule(
     monkeypatch.setattr(runner_procid, "ours", ours)
     monkeypatch.setattr(runner_procid, "signal_ours", signal_ours)
     monkeypatch.setattr(runner_procid, "verify_alive", lambda pid, _t: pid in alive)
-    monkeypatch.setattr(runner_stops.EngineStops, "leak_policy", property(lambda _s: policy))
-    at_the_scan: list[tuple[int, int]] = []
+    monkeypatch.setattr(runner_procid, "linux_group_pids", lambda _pgid: {})
+    at_the_start: list[tuple[int, int]] = []
 
     async def scenario() -> None:
         engine = await _resume(run_root, text)
-        at_the_scan.extend(sent)
+        at_the_start.extend(sent)
         await engine.run_until_quiescent(engine.clock.now())
         await _close(engine)
 
     asyncio.run(scenario())
-    assert at_the_scan == [(22, signal.SIGTERM), (23, signal.SIGTERM), (24, signal.SIGTERM)]
-    later = sent[len(at_the_scan) :]
+    terms = [(pid, signal.SIGTERM) for pid in (22, 23, 24)]
+    assert at_the_start[:3] == terms
+    assert sorted(at_the_start[3:]) == [(pid, signal.SIGKILL) for pid in (22, 23, 24)]
+    assert sent == at_the_start and 21 in alive  # nothing after the start, nothing to 21
     [outcome] = [x for _, k, x in rows(run_root) if k == "outcome" and x["job"] == "a"]
-    assert outcome["outcome"] == "natural"
-    if policy == "terminate":
-        assert [s for p, s in later if p == 21] == [signal.SIGTERM, signal.SIGKILL]
-        assert outcome["ladder"] == "running"
-        assert _seq(run_root, "follow_up", event="ladder_done", attempt=a["attempt"])
-    else:
-        assert [s for p, s in later if p == 21] == []
-        assert "a.1.1: leaked: 1, left running (pids 21)" in capfd.readouterr().err
+    assert outcome["outcome"] == "natural" and "ladder" not in outcome
 
 
 @linux_cookie
-@pytest.mark.parametrize("policy", ["terminate", "leak"])
-def test_a_leftover_of_a_natural_record_follows_the_leak_rule_not_the_scan(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], policy: str
-) -> None:
-    """spec-restart §3, DL-433, against a real process: the command recorded a natural exit
-    and left a child carrying its cookie. The scan sends it nothing; at the observation the
-    live leak rule ladders it under `terminate` (`ladder: running`, then `ladder_done`) and
-    leaves it running with the warning under `leak`."""
+def test_a_leftover_of_a_natural_record_is_never_signalled(tmp_path: Path) -> None:
+    """spec-restart §3, DL-433, DL-576, against a real process: the command recorded a natural
+    exit and left a child carrying its cookie. Nothing is looked for after an attempt ended:
+    the scan sends it nothing, nor does anything after it, and the child runs on."""
     run_root = tmp_path / "run"
     text = _jil("j")
     [dispatch] = _open(run_root, text, ["j"])
@@ -1226,34 +1139,22 @@ def test_a_leftover_of_a_natural_record_follows_the_leak_rule_not_the_scan(
         dispatch["attempt"],
         f"trap 'touch {termed}' TERM; touch {ready}; while :; do sleep 0.1; done",
     )
-    monkeypatch.setattr(runner_stops.EngineStops, "leak_policy", property(lambda _s: policy))
     try:
         asyncio.run(_ready(ready))
 
-        async def scenario() -> bool:
+        async def scenario() -> None:
             engine = await _resume(run_root, text)
-            termed_at_the_scan = termed.exists()
             await engine.run_until_quiescent(engine.clock.now())
             await _close(engine)
-            return termed_at_the_scan
 
-        assert asyncio.run(scenario()) is False
-        if policy == "terminate":
-            assert child.wait(5) == -signal.SIGKILL and termed.exists()
-        else:
-            assert child.poll() is None and not termed.exists()
+        asyncio.run(scenario())
+        assert child.poll() is None and not termed.exists()
     finally:
         if child.poll() is None:
             child.kill()
             child.wait()
     [outcome] = [b for _, k, b in rows(run_root) if k == "outcome"]
-    assert outcome["outcome"] == "natural"
-    if policy == "terminate":
-        assert outcome["ladder"] == "running"
-        assert _seq(run_root, "follow_up", event="ladder_done")
-    else:  # the shell and its `sleep` both carry the cookie
-        err = capfd.readouterr().err
-        assert "j.1.1: leaked: " in err and "left running" in err and str(child.pid) in err
+    assert outcome["outcome"] == "natural" and "ladder" not in outcome
 
 
 # ------------------------------------------------------------------ round 1 rework
@@ -1295,7 +1196,8 @@ def test_the_first_reading_proves_the_group_before_its_term(
     """Astra round 1 B1 (spec-restart §3): the first reading reads as live, then TERMs. The
     cookie member 50 of the recorded group proves it and exits on that TERM; 51, a member
     without the cookie, ignores it. The proof holds while the group has members, so the
-    cleanup's ladder KILLs 51, and the rerun dispatches only after `ladder_done`."""
+    restart's ladder KILLs 51 before the loop's first step, and the rerun follows the
+    outcome."""
     run_root = tmp_path / "run"
     text = _jil("j")
     [dispatch] = _open(run_root, text, ["j"])
@@ -1315,17 +1217,17 @@ def test_the_first_reading_proves_the_group_before_its_term(
     _restart(run_root, text)
     assert box.sent[:2] == [(50, signal.SIGTERM), (51, signal.SIGTERM)]
     assert (51, signal.SIGKILL) in box.sent and box.procs == {}
-    [done] = _seq(run_root, "follow_up", event="ladder_done")
+    [(seq, _outcome)] = [(s, b) for s, k, b in rows(run_root) if k == "outcome"]
     [rerun] = _seq(run_root, "dispatch", ordinal=2)
-    assert done < rerun
+    assert seq < rerun
 
 
 def test_a_quarantine_s_cookie_processes_get_grace_and_kill_at_its_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """O, DL-431/433/444: without a valid spawn, quarantine reads its cookie alone.
-    The first TERM gets its grace and KILL; a valid spawn would retain its guarded group.
-    The note names the pids found by the first reading."""
+    The first TERM gets its grace and KILL before the loop's first step; a valid spawn would
+    retain its guarded group. The note names the pids found by the first reading."""
     run_root = tmp_path / "run"
     text = _jil("j")
     [dispatch] = _open(run_root, text, ["j"])
@@ -1336,8 +1238,7 @@ def test_a_quarantine_s_cookie_processes_get_grace_and_kill_at_its_cleanup(
     assert box.sent == [(61, signal.SIGTERM), (61, signal.SIGKILL)]
     [outcome] = [b for _, k, b in rows(run_root) if k == "outcome"]
     assert outcome["cause"] == "quarantined" and "(pids 61)" in outcome["status"]["note"]
-    assert outcome["ladder"] == "running"
-    assert _seq(run_root, "follow_up", event="ladder_done")
+    assert "ladder" not in outcome
 
 
 def test_a_quarantine_of_a_run_the_oracle_ended_has_no_plan_and_keeps_its_evidence(

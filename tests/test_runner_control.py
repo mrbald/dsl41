@@ -3398,7 +3398,7 @@ def test_kill_signals_wire_v5(short_root: Path) -> None:
             )
             answer = await _control_call(server.path, {**wrong_verb, "v": PROTOCOL_VERSION})
             assert answer["code"] == "invalid_argument" and answer["refused"]
-            for value in ("invalid", [True, 9], [], [2], [9]):
+            for value in ("invalid", [True, 9], [], [2], [2] * 64 + [9], [9]):
                 read = await _control_call(
                     server.path, {"cmd": "status", "v": PROTOCOL_VERSION, "job": "j"}
                 )

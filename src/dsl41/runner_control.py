@@ -84,6 +84,7 @@ from typing import Any, Final, get_args
 
 from dsl41.canon import is_scalar_json, is_wire_int, naive_utc
 from dsl41.conditions import GlobalAtom, iter_atoms
+from dsl41.display_time import format_local_at
 from dsl41.ir import FwSpec, JobIR
 from dsl41.runner_config import FW_DEFAULT_INTERVAL_S
 from dsl41.oracle_explain import atom_entries, reading, start_answer, wake
@@ -193,24 +194,28 @@ SUBSCRIBER_BACKLOG_BYTES: int = 4 * LINE_LIMIT
 
 
 #: the widest attempt note a surface shows (the TUI's column, `query --brief`'s status field);
-#: a longer note, a ladder's exception text above all, is cut to it with an ellipsis
-ATTEMPT_NOTE_WIDTH = 32
+#: a longer note is cut to it with an ellipsis. It fits "held: stop in progress since HH:MM:SS"
+#: (DL-576).
+ATTEMPT_NOTE_WIDTH = 40
 
 
 def attempt_note(row: Mapping[str, Any]) -> str:
     """What a `status` row's attempt adds to its status (DL-426), empty for a first attempt
-    running: "attempt 2, after update_stop", or the attempt's own state while it stops,
-    "STOPPING (engine_stop)", "STOPPING (ladder failed: ...)", or why an attempt keeps the
-    job's starts back, "held: command survived its KILL", "held: stop ladder running". The
-    TUI's attempt column shows it."""
+    running: "attempt 2, after update_stop", or the attempt's own state while it stops, with
+    the local time its stop began, "STOPPING 12:00:05 (engine_stop)" (DL-576), or why an
+    attempt of an earlier run keeps the job's starts back, with the time its stop began,
+    "held: stop in progress since 12:00:05". The TUI's attempt column shows it."""
     attempt = row.get("attempt")
     if not isinstance(attempt, Mapping):
         return ""
+    since = attempt.get("since")
+    began = f" {format_local_at(since)[11:]}" if since else ""
     if attempt.get("held"):  # an attempt that keeps the job's starts back
-        note = f"held: {attempt.get('note')}"
+        note = f"held: {attempt.get('note')}" + (f" since{began}" if began else "")
     elif attempt.get("state") == "STOPPING":
+        note = "STOPPING" + began
         why = attempt.get("note") or attempt.get("cause")
-        note = f"STOPPING ({why})" if why else "STOPPING"
+        note += f" ({why})" if why else ""
     else:
         parts = [f"attempt {attempt['n']}"] if attempt.get("n", 1) != 1 else []
         if attempt.get("after"):
@@ -223,7 +228,8 @@ def attempt_note(row: Mapping[str, Any]) -> str:
 
 def status_label(row: Mapping[str, Any]) -> str:
     """A `status` row's status with its attempt beside it, as `query --brief` shows it:
-    "RUNNING (attempt 2, after update_stop)", "STOPPING (ladder failed: ...)" (DL-426)."""
+    "RUNNING (attempt 2, after update_stop)", "STOPPING 12:00:05 (oracle_kill)" (DL-426,
+    DL-576)."""
     status = str(row.get("status", ""))
     note = attempt_note(row)
     label = note or status if not note or note.startswith("STOPPING") else f"{status} ({note})"
@@ -1304,8 +1310,8 @@ class ControlServer:
         return reply
 
     def _application_window(self) -> float:
-        """How long `update --wait` waits for the application: one stop ladder and the
-        decision window. `status` reports it as `update_window_s`, so a client waits on the
+        """How long `update --wait` waits for the application: one stop sequence of a closed
+        pipe, its record and the decision window. `status` reports it as `update_window_s`, so a client waits on the
         socket at least this long (control-protocol ss2)."""
         settings = self.engine.settings or EngineSettings()
         return settings.grace_term_s + settings.grace_kill_s + 30 + self.DECISION_TIMEOUT_S

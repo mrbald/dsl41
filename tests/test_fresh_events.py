@@ -121,6 +121,7 @@ _REFUSED: list[tuple[str, Event, str]] = [
     ("kill signals as text", _ev("KILLJOB", job="j", kill_signals="2,9"), "kill_signals"),
     ("kill signals not ending in KILL", _ev("KILLJOB", job="j", kill_signals=[2]), "kill_signals"),
     ("a kill signal true", _ev("KILLJOB", job="j", kill_signals=[True, 9]), "kill_signals"),
+    ("65 kill signals", _ev("KILLJOB", job="j", kill_signals=[2] * 64 + [9]), "kill_signals"),
 ]
 
 

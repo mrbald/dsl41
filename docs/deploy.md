@@ -231,7 +231,7 @@ Read the unit in these groups:
 | `[Service]`, `Type`, `User`, `Group` | Run the engine directly as `dsl41:dsl41`. |
 | `ExecStart` | Read the main config. A root containing `engine.db` resumes its stored active catalog. |
 | `ExecStop` | Ask for a drain with `engine stop --wait`. Wait for the engine process identified on that connection to exit. Without a connection or peer pid, confirmation uses `leader.lock` (DL-496). |
-| `TimeoutStopSec` | Give the stop 45 seconds with the default graces. Revisit this if you change the engine's grace settings. |
+| `TimeoutStopSec` | Give the stop 45 seconds. The drain's deadline is `max(grace_term_s, 5(n-1)) + grace_kill_s + 5` seconds, n the longest KILLJOB list in use: 20 with the defaults, 40 with a list of 7 signals. The engine exits after the drain ends and its teardown, which waits up to `grace_term_s` + 5 seconds for each wrapper still running. A wrapper that cannot run its sequence, for example one stuck opening the job's files, holds its attempt past the deadline; the engine then records an unclean shutdown. If the stop command has not returned after `TimeoutStopSec`, systemd sends SIGTERM to the control group and, after the same interval again, SIGKILL. Revisit it if you change a grace or use a longer list. |
 | `Restart`, `RestartSec` | Restart after any exit, including 0, after five seconds. A CLI stop outside systemd therefore comes back on the same root. A systemd stop keeps the service down. |
 | `RestartPreventExitStatus` | Keep exits 2, 6 and 7 down: startup refusal, a time-half fault before an engine input was logged, or a statechart assertion failure. Read the error before starting again. |
 | `KillMode` | End remaining processes in the unit's control group after `ExecStop`, including jobs that escaped their process group. |
@@ -572,7 +572,11 @@ Unreadable evidence also refuses. See the [genesis and restart contract](runner-
 Keep stop graces, snapshot interval and retention in `RUN_ROOT/engine.toml`.
 The archive's two settings live there too ([Keep the archive](#keep-the-archive)).
 With the default graces, the unit allows 45 seconds for a stop.
-Check that timeout before changing either grace.
+The drain's deadline is `max(grace_term_s, 5(n-1)) + grace_kill_s + 5` seconds,
+n the longest KILLJOB list in use: 20 with the defaults, 40 with a list of 7 signals.
+The engine's exit follows the drain's end and its teardown; systemd ends the
+control group at `TimeoutStopSec` either way.
+Check that timeout before changing either grace or using a list of more than 7 signals.
 
 The main config's `[lint]` defaults are `refuse = "none"` and `ignore = []`.
 `error` blocks unignored errors; `warn` also blocks warnings. Info never blocks.
@@ -1111,8 +1115,9 @@ For a foreground engine, request the drain directly:
 ```
 
 The command prints the engine's JSON answer. The engine refuses new
-mutations with `engine_draining`, sends TERM to running commands, allows
-the grace, then sends KILL where needed. It records how each attempt ended.
+mutations with `engine_draining` and closes each running command's pipe. Its
+wrapper sends TERM, allows the grace, then sends KILL where needed; a KILLJOB
+already running keeps its own list. It records how each attempt ended.
 Queries remain available during the drain. A second stop moves the drain
 deadline to the present; it does not grant more time.
 
@@ -1120,7 +1125,7 @@ deadline to the present; it does not grant more time.
 | --- | --- |
 | TERM to KILL (`grace_term_s`) | 10 |
 | KILL to exit-record grace (`grace_kill_s`) | 5 |
-| Engine drain deadline (both graces plus margin) | 20 |
+| Engine drain deadline (both graces plus margin; `max(grace_term_s, 5(n-1))` for a KILLJOB list of n) | 20 |
 | Unit stop timeout | 45 |
 
 With `--wait`, exit 0 means the engine exited or no engine holds the root.
@@ -1643,7 +1648,8 @@ result. Without an exit record, the outcome is `unobservable` with cause
 `engine_death`, unless the attempt already had a stop cause.
 Restart does not wait for an old wrapper or a late exit record.
 When the wrapper records termination after losing its parent, the attempt
-has `kind: stopped` and `cause: lifeline`. See the
+has `kind: stopped` with the cause of the stop the engine recorded first, or
+`cause: lifeline` when it recorded none (DL-576). See the
 [wrapper's parent-loss record](../src/dsl41/runner_wrapper.py) (step 6 of its
 module docstring) and its outcome mapping, `outcome_of` in
 [engine_charts.py](../src/dsl41/engine_charts.py).
@@ -1666,8 +1672,9 @@ interruption rule (`follow_up_plan` in
 See the [job author's interruption contract](authoring.md#62-write-every-job-to-survive-interruption) before
 deciding which jobs may rerun.
 Unreadable or mismatched attempt records hold affected jobs with evidence.
-Residual processes are cleaned up by the live engine; uncertain process
-readings keep cleanup held and are checked again.
+What the engine that died left is ended by the restart before it serves.
+A restart that cannot confirm this writes one line in the log; nothing is
+held or checked again, and the attempt follows its follow-up rule.
 
 Status remains STARTING during catch-up. The engine takes up file watches,
 owed plans, pending starts and any interrupted update before the final
@@ -1778,8 +1785,9 @@ Malformed TOML requires the independent helper's `engine_down` and no
 `engine_refused`. The rows check delivered payloads, not only journal text.
 The `refusal` row verifies that a pending source edit leaves the stored
 revision active after restart, then tests a foreign store version refusal.
-The `leak` row checks that a restart TERMs a job's leftover process through
-the cookie scan. A container reboot retains the underlying kernel boot ID;
+The `leak` row checks that a helper a job leaves behind is not signalled while
+the engine runs, and that a restart TERMs what the engine that died left through
+the cookie scan (DL-576). A container reboot retains the underlying kernel boot ID;
 the runtime may replace the container-visible ID. The drill records both
 boundaries separately and does not qualify an actual host reboot.
 

@@ -23,6 +23,8 @@ Status may carry a reread annotation and the staged read (DL-463, DL-569).
 KILLJOB accepts optional `payload.kill_signals`, an ordered array of supported
 positive integer signals ending in KILL (9). `sendevent -k 2,9` supplies it
 for that command and its causal kills (DL-462).
+A list holds at most 64 signals, so its `kill` line reaches the wrapper whole;
+a longer one is refused `invalid_argument` (DL-576).
 
 Every bundled client stamps v5. The engine and every client change together.
 A terminal UI started from an old build is refused by name and must be restarted.
@@ -327,7 +329,7 @@ changing job-definition hashes or stopping jobs, including while boxes run
 (DL-447). Running attempts keep their recorded environment. Later dispatches
 and replacements use the new map. A `kill_signals`-only update likewise
 changes no job definition and stops no job. Later KILLJOB effects take the new
-list; a ladder already started keeps its captured list (DL-462).
+list; a `kill` line already written keeps its list (DL-462, DL-576).
 
 Preparation uses the engine's startup cwd/environment and an isolated Python
 worker. The server deadline is 120 seconds. The `reread` client waits 130
@@ -471,7 +473,7 @@ a rehearsal's scenario file, or an adapter's result (DL-554).
 | `STATUS` | an injectable `status` or an integer `exit_code`, each checked when present; `run_number` absent or an integer from -2^63 to 2^63 - 1; `hold` a boolean; `ended_at` an ISO 8601 timestamp string; `cause` a string |
 | `SET_GLOBAL` | `name` a non-empty string, `value` a string |
 | `STARTJOB`, `FORCE_STARTJOB`, `TIMER` | `deferred_cause` a string when present |
-| `KILLJOB` | `kill_signals`, when present, an array of supported positive integer signals ending in KILL (9) |
+| `KILLJOB` | `kill_signals`, when present, an array of at most 64 supported positive integer signals ending in KILL (9) (DL-576) |
 | every kind | every field can be recorded: its name a Unicode scalar string, its value in the store's grammar, with no float and no lone surrogate (ss3.2, DL-228) |
 
 A boolean is never an integer. Any other integer, an `IntEnum` member
@@ -714,35 +716,25 @@ or the engine restarts; a resumed watch uses the applied default (DL-469).
 The absence of the key is itself the "not watching" signal
 (DL-68).
 
-`attempt` (`{run_id, n, state, after, cause, note}`) is present **only**
-while the job's current run has an attempt that has not settled, or
-while an attempt of the job keeps its starts back (DL-426). `run_id` is
+`attempt` (`{run_id, n, state, after, cause, note, since}`) is present
+**only** while the job's current run has an attempt that has not settled,
+or while an attempt of the job keeps its starts back (DL-426). `run_id` is
 the attempt's identity, `n` its ordinal within its run, `state` one of
 `SPAWNING`, `RUNNING`, `STOPPING`, or `ENDED` for one whose outcome is
 in, `after` the replaced attempt's stop cause or `exit N` for its retried failing
-code N (DL-485; null for a run's first attempt), `cause` the cause of the stop it is taking, and `note`
-why a stop could not be carried out (`ladder failed: …`, `command
-survived its KILL`). A job's next dispatch goes only when no attempt of
-the job is unsettled. An attempt settles once its plan is done, which
-comes after its record and its stop ladder; a held attempt, whose group
-may still live with no stop left to end it, settles only once the group
-is gone. A start decided meanwhile waits as `dispatch_pending` and is
+code N (DL-485; null for a run's first attempt), `cause` the cause of the stop it is taking, and
+`since` the ISO-8601 time that stop began, null unless the state is
+`STOPPING`. A stopping attempt ends when its wrapper has exited: a command
+that survives its KILL keeps it `STOPPING`, shown with that time (DL-576).
+A job's next dispatch waits while any attempt of the job is unsettled.
+An attempt settles once its wrapper exited, its record was read and its
+plan is done. A start decided meanwhile waits as `dispatch_pending` and is
 launched once the attempt settles. The attempt of an earlier run that
-keeps it back, or a held one, carries `held: true`, and its `note` says
-why: `stop ladder running`, or `stop in progress` when that is all. Clients show it beside the status: "RUNNING (attempt 2, after
-update_stop)", "STOPPING (ladder failed: …)", "STARTING (held: stop
-ladder running)".
-
-Under the process-cookie rule (wrapper protocol `DSL41_COOKIE`, DL-431),
-the attempt of the job's current run that is `ENDED`
-while its stop ladder still runs carries `held: true` too, since it
-keeps the job's starts back. Its `note` is one the engine writes:
-`leaked: n, stopping` while the ladder stops the n processes the
-command left when it exited, `scan failed: <reason>` while a reading of
-`/proc` fails and nothing is released, and `command survived its KILL`
-for a process still there `grace_kill_s` after the ladder's KILL. The
-keys and their types are unchanged. Example: "SUCCESS (held: leaked: 1,
-stopping)".
+keeps it back carries `held: true`, and its `note` is `stop in progress`;
+`note` is null otherwise. Clients show it beside the status: "RUNNING
+(attempt 2, after update_stop)", "STOPPING 12:00:05 (engine_stop)", the
+local time the stop began, and "STARTING (held: stop in progress since
+12:00:05)" for an earlier run's attempt that keeps the start back.
 
 `interrupted` is present **only** while a job is held for an interrupted
 attempt, until its next start (spec-crash): the attempt's display name and
@@ -1092,7 +1084,10 @@ answers `invalid_argument`.
 no spool, so its `clock_source` is `journal`, and without the
 `definition_unknown` field of `runs`. `attempts` are the run's
 dispatches in order, each with its own rev and the outcome its `outcome`
-record holds, or null for none recorded; no environment is shown. A run
+record holds, or null for none recorded; no environment is shown. A
+stop's record keeps the command's own end inside `observed`, and its
+`exit_code` is the attempt's exit code when the record has none of its
+own. `ladder` is always null: the engine runs no stop ladder (DL-576). A run
 shows at most its 50 newest attempts, and `attempts_cut` says some were left
 out.
 
@@ -1237,11 +1232,14 @@ answers (DL-534). These fields are additive in dialect 5 (DL-217).
 - `dispatch`, present only while a start the oracle decided for the
   job's current run waits for the engine: `{run_number, kind, wait,
   attempt, token, removes}`. `kind` is `start` or `replacement`. `wait`
-  is `drain`, `cleanup` (an attempt has not settled: an earlier one, or
-  the replaced attempt whose stop ladder still runs, named as
-  `attempt`) or `update` (its filter holds the job; `token` names it,
+  is `drain`, `cleanup` (an attempt of the job has not settled, its
+  wrapper not yet exited, named as `attempt`) or `update` (its filter
+  holds the job; `token` names it,
   and `removes` says whether its plan removes the job). A job's own
   running attempt is no such wait.
+  A `replacement` waits only for the `drain`: live, a replacement is
+  dispatched with its plan, and only a start waits for a `cleanup` or an
+  `update` (DL-576).
 - `recovering`, present only while a restart's recovery has not ended:
   a sentence saying so. A start can then be owed with no record of it
   yet (DL-102), so the answer makes no dispatch claim and has no
@@ -1398,8 +1396,7 @@ does not read them keeps working (§2):
   or the job left the catalog, the plan is `none` and the evidence stays
   in the outcome record. The outcome closes the attempt as any outcome
   does. A failed reading of what is left is never a quarantine: the
-  record decides the outcome, and what is left is held as live. A restart
-  neither awaits nor
+  record decides the outcome. A restart neither awaits nor
   watches a previous engine's wrapper: a record that lands after the
   attempt's observation is read by nobody.
 - An engine-made `input` that holds an interrupted attempt is a `STATUS`
@@ -1419,22 +1416,9 @@ does not read them keeps working (§2):
   unsettled. The first stop an attempt took is its cause, and a shutdown
   record's map is the engine's last word; the restart adopts the attempt
   with it (DL-426).
-- The store's `outcome` record carries `"ladder": "running"` when the
-  attempt's outcome is in but the cleanup of its group is not done: its
-  stop ladder still runs, or its group is held. The attempt stays open
-  until a `follow_up` record `{"event": "ladder_done", "attempt"}` says
-  the group is gone. A reader tells it by `event` from the other two
-  `follow_up` shapes: a plan (`"event": "plan"`) and a plan step's
-  completion (`"event": "done"`, with `step` and `seq`). A restart that
-  finds such an attempt open finishes its ladder before any replacement
-  of it is launched. Neither record is on the stream (DL-426).
-- A snapshot's open attempt that is closing (DL-431)
-  carries an optional `outcome`, the kind of its committed
-  outcome (`natural`, `stopped`, …), in the snapshot DL-428 defines. A
-  restart leaves a `natural` one's processes running under
-  `process-leak=leak` and finishes every other one's stop. A snapshot
-  without the key has its closing attempt finished
-  as a stop.
+- A `follow_up` record is a plan (`"event": "plan"`) or a plan step's
+  completion (`"event": "done"`, with `step` and `seq`). Neither record is
+  on the stream (DL-426).
 
 **A cursor below the earliest retained record gets a gap marker.** The
 server sends one line, `{"gap": true, "earliest_retained": <index>}`,

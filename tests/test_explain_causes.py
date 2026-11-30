@@ -23,9 +23,8 @@ from oracle_goldens import sample_runs
 from oracle_inputs import Side, own, seal_digest
 from test_engine_stops_branches import RUN_ID, _adopt
 from test_engine_stops_cookie import PGID
-from test_update_atomic import _Ladders
 from test_update_member_holds import _estate, _start
-from test_update_owned_processes import _observed, _started, _teardown
+from test_update_owned_processes import _observed, _stopping
 from test_update_settlement import _close, _plan, _request
 
 from dsl41.ir import lower_source
@@ -1095,60 +1094,6 @@ def test_dl534_a_start_behind_an_earlier_attempt_s_cleanup(tmp_path: Path) -> No
     asyncio.run(scenario())
 
 
-def test_dl534_a_replacement_parked_behind_its_own_attempt_s_ladder_names_that_attempt(
-    tmp_path: Path,
-) -> None:
-    """DL-426: a plan's replacement waits while the replaced attempt's stop ladder runs
-    (`perform_plan`); the wait is that attempt's cleanup, named. The plan is the one an exit 1
-    under `n_retrys` chooses, journaled as the engine journals it. The live sequence (a retry
-    whose command exits while its child is on the ladder) is
-    `test_live_engine_branches.test_retry_waits_for_cleanup_then_update_releases_replacement`,
-    which runs on Linux only."""
-    from dsl41.runner import _Plan, plan_record
-
-    async def scenario() -> None:
-        engine = start_run(
-            lower_source("insert_job: j\njob_type: c\ncommand: sleep 30\nn_retrys: 1\n"),
-            tmp_path / "run",
-            clock=VirtualClock(start=T0),
-            adapters={"CMD": FakeAdapter(default=None)},
-        )
-        engine.inject(_ev("STARTJOB", "j"))
-        await engine.run_until_quiescent(T0)
-        _adopt(engine)
-        spawn = {"command_pgid": 2**22 + 7, "command_pid": 2**22 + 7, "command_start_time": "t"}
-        engine.attempts.spawn_recorded(RUN_ID, spawn)
-        engine.attempts.stop(RUN_ID, "engine_stop")
-        assert engine.attempts.ladder_running(RUN_ID)
-        step = {
-            "step": "dispatch",
-            "attempt": "6c2b9a1e-0d3f-4e5a-9b8c-7d6e5f4a3b2c",
-            "ordinal": 2,
-            "env": {**engine.dispatches["j"]["env"], "DSL41_ATTEMPT": "2"},
-            "after": "exit 1",
-        }
-        assert engine.journal is not None
-        seq = engine.journal.append(plan_record(RUN_ID, "j", 1, "rerun", [step], T0))
-        engine._plans[RUN_ID] = _Plan(RUN_ID, "j", 1, [step], seq)
-        engine.perform_plan(RUN_ID)
-        assert RUN_ID in engine._waiting_plans
-        assert engine.blocked("j", RUN_ID) is None  # `blocked` skips the replaced attempt
-        answer = _served(engine, "j")
-        assert answer["dispatch"] == {
-            "run_number": 1,
-            "kind": "replacement",
-            "wait": "cleanup",
-            "attempt": RUN_ID,
-            "token": None,
-            "removes": False,
-        }
-        engine.stops.cancel_all()
-        await engine.shutdown()
-        _close(engine)
-
-    asyncio.run(scenario())
-
-
 #: `explain`'s statement while a restart recovers (DL-534).
 RECOVERING = (
     "the engine is recovering from a restart: the starts it owes are not all known until"
@@ -1284,17 +1229,15 @@ def test_dl534_a_start_an_update_s_filter_holds_names_its_token(
         new += f"insert_job: m\n{_cmd('v(GO) = "go"', 'sleep 32')}\n"
 
     async def scenario() -> None:
-        ladders = _Ladders(monkeypatch)
-        ladders.alive.add(PGID)
         engine = _start(tmp_path, old, ())
         try:
             engine.inject(_ev("STARTJOB", "c"))
             await engine.run_until_quiescent(T0)
-            _observed(engine, "c", PGID)
+            attempt, _wrapper = _observed(engine, "c", PGID)
             _estate(tmp_path, new, ())
             answer = await _request(engine, _plan(engine, tmp_path))
             assert isinstance(answer.decision, Admitted)
-            await _started(ladders, PGID)
+            await _stopping(engine, attempt)
             engine.inject(_set("GO", "go"))
             await engine.run_until_quiescent(T0)
             assert engine.update.stopping
@@ -1309,7 +1252,7 @@ def test_dl534_a_start_an_update_s_filter_holds_names_its_token(
                 "removes": removed,
             }
         finally:
-            _teardown(engine, ladders)
+            engine.stops.cancel_all()
             await engine.shutdown()
             _close(engine)
 

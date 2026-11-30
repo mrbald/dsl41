@@ -332,16 +332,22 @@ scan_primitive_is() { # scan_primitive_is EXPECTED -- this serving invocation on
     [ "$actual" = "$1" ]
 }
 
-step_leak() { # a job's leftover child is TERMed: live and at restart (DL-433, DL-436)
+step_leak() { # a left child runs on live; the restart TERMs it (DL-433, DL-436, DL-576)
     local main child primitive
     primitive=$(scan_primitive_expected)
     wait_for 10 "the startup cookie scan uses $primitive" scan_primitive_is "$primitive"
-    # live: the command exits 0 and leaves a child that carries its cookie
+    # live: the command exits 0 and leaves a child that carries its cookie. Nothing is looked
+    # for after an attempt ended, so the child runs on and nothing signals it (DL-576)
     sudo rm -f "$LEAK_MARK"
     request FORCE_STARTJOB DRILL_LEAK_C
     wait_for 60 "DRILL_LEAK_C succeeded" job_is DRILL_LEAK_C SUCCESS
-    wait_for 60 "the engine TERMed the child DRILL_LEAK_C left" some_termed
     wait_for 30 "DRILL_LEAK_C settled" attempt_settled DRILL_LEAK_C
+    wait_for 30 "the child DRILL_LEAK_C left runs on" alive drill-leak-child
+    if sudo grep -q TERM "$LEAK_MARK" 2>/dev/null; then
+        fail "the engine signalled the child DRILL_LEAK_C left"
+    fi
+    sudo pkill -TERM -f drill-leak-child || true
+    wait_for 30 "the drill ended the child DRILL_LEAK_C left" some_termed
     # at a restart: the shipped unit's KillMode=control-group ends every process of the unit
     # when the engine dies, so nothing would be left for the restart to find. A drill-only
     # drop-in, KillMode=process, leaves the child alive, as an engine run outside a unit
@@ -364,10 +370,12 @@ step_leak() { # a job's leftover child is TERMed: live and at restart (DL-433, D
     wait_for 10 "the restart cookie scan uses $primitive" scan_primitive_is "$primitive"
     sudo rm -f "$LEAK_DROP_IN"
     sudo systemctl daemon-reload
-    ok "the child a command left was TERMed live and at the restart"
-    # the rerun left a child of its own; KILLJOB ends the command and the leak rule the child
+    ok "the child a command left ran on live and was TERMed at the restart"
+    # the rerun left a child of its own outside its group: KILLJOB ends the command, and the
+    # drill ends the child, which no stop reaches (DL-576)
     request KILLJOB DRILL_LEAK_LIVE_C
     wait_for 60 "DRILL_LEAK_LIVE_C settled" attempt_settled DRILL_LEAK_LIVE_C
+    sudo pkill -TERM -f drill-leak-child || true
     wait_for 30 "no child is left" gone drill-leak-child
 }
 

@@ -608,7 +608,7 @@ def test_replacement_refuses_before_a_dispatch_record_or_launch(tmp_path: Path) 
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("version", [27, 999])
+@pytest.mark.parametrize("version", [28, 999])
 def test_incompatible_store_state_refuses_without_writes(tmp_path: Path, version: int) -> None:
     import sqlite3
     from dsl41.runner_startup import resume_run
@@ -624,7 +624,7 @@ def test_incompatible_store_state_refuses_without_writes(tmp_path: Path, version
             connection.execute("UPDATE meta SET value=? WHERE key='state_version'", (str(version),))
             connection.commit()
         before = (root / "engine.db").read_bytes()
-        with pytest.raises(EngineError, match=f"state version {version}.*this binary runs 28"):
+        with pytest.raises(EngineError, match=f"state version {version}.*this binary runs 29"):
             await resume_run(ir, root, clock=RealClock(), adapters={"CMD": FakeAdapter()})
         assert (root / "engine.db").read_bytes() == before
 

@@ -6,27 +6,23 @@ plan's added, changed and removed jobs (DL-559). A start the oracle decides for 
 is no longer wanted, else launched under the applied definition.
 
 The scenarios run on the virtual clock with `test_engine_stops_cookie`'s process stand-ins. The
-update waits for `c`, a running command whose stop sequence the test parks and ends
-(`test_update_atomic._Ladders`). Each `Engine._launch` is counted. `test_wanted_starts` and
+update waits for `c`, a running command whose stand-in wrapper records its end when the test
+says, which ends the stop (DL-576). Each `Engine._launch` is counted. `test_wanted_starts` and
 `test_explain_causes` reuse the helpers.
 """
 
 from __future__ import annotations
 
-import asyncio
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 from reload_fixtures import prepare_estate, write_config
-from store_surgery import drop_snapshots, rows
-from store_surgery import update as rewrite
-from test_engine_stops_cookie import PGID, T0, _Procs
-from test_update_atomic import _Ladders, _update_steps
-from test_update_owned_processes import _crash, _observed, _started, _teardown
+from store_surgery import rows
+from test_engine_stops_cookie import PGID, T0
+from test_update_owned_processes import _crash, _observed, _stopping
 from test_update_settlement import SIGNALED, _close, _plan, _request
-from test_update_watches import _launches
 
 from dsl41 import main_config as main
 from dsl41.oracle_state import Event
@@ -35,7 +31,7 @@ from dsl41.runner import Engine
 from dsl41.runner_adapters import FakeAdapter, FileWatcherAdapter
 from dsl41.runner_clock import VirtualClock
 from dsl41.runner_config import EngineSettings
-from dsl41.runner_startup import resume_run, start_run
+from dsl41.runner_startup import start_run
 
 SETTINGS = EngineSettings(grace_term_s=0.05, grace_kill_s=0.1)
 
@@ -154,8 +150,6 @@ async def _admit(
     Answers the admission, then each job of `watch`'s launches and row while the update waits.
     With `crash` the engine then dies (`snapshot`: with a snapshot taken after the admission,
     before `during`); else `c`'s stop ends, and each job's launches and row after the application."""
-    ladders = _Ladders(monkeypatch)
-    ladders.alive.add(PGID)
     engine = _start(tmp_path, old, marked)
     seen: dict[str, Any] = {}
     stopped = False
@@ -171,7 +165,7 @@ async def _admit(
         answer = await _request(engine, _plan(engine, tmp_path))
         assert isinstance(answer.decision, Admitted) and answer.decision.stop_set == ("c",)
         seen["filter"] = answer.decision.dispatch_filter
-        await _started(ladders, PGID)
+        await _stopping(engine, attempt)
         if crash == "snapshot":
             engine.take_snapshot()
         del launches[:]
@@ -196,10 +190,6 @@ async def _admit(
         engine.attempts.status_recorded(attempt, SIGNALED)
         wrapper.cancel()
         await engine.run_until_quiescent(engine.clock.now())
-        assert engine.update.stopping
-        async with asyncio.timeout(30):  # a guard against a hang only
-            await ladders.end(engine, attempt, PGID)
-        await engine.run_until_quiescent(engine.clock.now())
         assert not engine.update.stopping and engine.config_rev == 2
         seen["after"] = {
             job: ([launch[1] for launch in launches if launch[0] == job], _row(engine, job))
@@ -207,93 +197,10 @@ async def _admit(
         }
     finally:
         if not stopped:
-            _teardown(engine, ladders)
+            engine.stops.cancel_all()
             await engine.shutdown()
             _close(engine)
     return seen
 
 
 # ---------------------------------------------------------------- a restart holds the recorded names
-
-
-def test_a_root_whose_intent_records_the_narrower_filter_keeps_exactly_that_filter(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """DL-527, DL-559: an update changes the running `c` and the idle `m2`, so its recorded
-    `filter` names both. The test narrows the recorded filter by hand to `c` (DL-491). A restart
-    holds exactly the names recorded: woken after the restart, while the update still waits,
-    `m2` launches at once. Nothing widens the filter after the fact."""
-    _Procs(monkeypatch)
-    launches = _launches(monkeypatch)
-    old = _job("c", _cmd()) + _job("m2", _cmd('v(GO2) = "go"'))
-    new = _job("c", _cmd(extra="description: changed\n")) + _job(
-        "m2", _cmd('v(GO2) = "go"', "description: changed\n")
-    )
-    first = asyncio.run(
-        _admit(
-            tmp_path,
-            monkeypatch,
-            launches,
-            old,
-            new,
-            before=(_force("c"),),
-            during=(),
-            watch=("m2",),
-            crash="tail",
-        )
-    )
-    assert first["filter"] == {"c", "m2"}
-    assert first["during"] == {"m2": ([], ("INACTIVE", 0, False))}
-    [(seq, intent)] = [
-        (seq, body)
-        for seq, kind, body in _journal(tmp_path)
-        if (kind, body.get("event")) == ("config", "intent")
-    ]
-    assert intent["filter"] == ["c", "m2"]
-    rewrite(tmp_path / "run", seq, {**intent, "filter": ["c"]})
-    drop_snapshots(tmp_path / "run")
-    seen: dict[str, Any] = {}
-
-    async def restart() -> None:
-        ladders = _Ladders(monkeypatch)
-        ladders.alive.add(PGID)
-        _steps, looked = _update_steps(monkeypatch)
-        launched = asyncio.Event()
-        counted = Engine._launch
-
-        def signalled(self: Engine, job_ir: Any, run_number: int, adapter: Any, **kw: Any) -> None:
-            counted(self, job_ir, run_number, adapter, **kw)
-            if job_ir.name == "m2":
-                launched.set()
-
-        monkeypatch.setattr(Engine, "_launch", signalled)
-        at = T0 + timedelta(minutes=2)
-        engine = await resume_run(
-            prepare_estate(tmp_path / "estate").catalog,
-            tmp_path / "run",
-            clock=VirtualClock(start=at),
-            adapters=_adapters(),
-            settings=SETTINGS,
-        )
-        del launches[:]
-        loop = asyncio.ensure_future(engine.run_until_quiescent(at))
-        try:
-            async with asyncio.timeout(30):  # a guard against a hang only
-                await looked.wait()
-                assert engine.update.tier is not None
-                seen["filter"] = engine.update.tier.dispatch_filter
-                engine.inject(
-                    Event(at=at, kind="SET_GLOBAL", payload={"name": "GO2", "value": "go"})
-                )
-                await launched.wait()
-            seen["launches"] = [launch[:2] for launch in launches]
-            seen["stopping"] = (engine.update.stopping, engine.config_rev)
-        finally:
-            loop.cancel()
-            await asyncio.gather(loop, return_exceptions=True)
-            await _crash(engine)
-
-    asyncio.run(restart())
-    assert seen["filter"] == {"c"}
-    assert seen["stopping"] == (True, 1)
-    assert seen["launches"] == [("m2", 1)]

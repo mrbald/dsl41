@@ -38,8 +38,8 @@ def _rerun_planned(world: World) -> bool:
 FANOUT = Scenario(
     name="fanout",
     jil=_jil,
-    # off Linux nothing proves the group once its leader is gone, so no leak ladder holds the
-    # retry back (DL-444): the leftover is Linux's part of the scenario
+    # A.1.1 leaves a child; nothing holds the retry back for it (DL-576), so the retry may run
+    # beside it. The leftover is Linux's part of the scenario
     behaviour={"A": ["1.1"]} if LINUX else {},
     codes=lambda job, _run, ordinal: 1 if (job, ordinal) == ("A", 1) else 0,
     ends={

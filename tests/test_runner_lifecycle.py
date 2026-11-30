@@ -683,22 +683,19 @@ def test_bug56_a_wrapper_killed_while_the_engine_lives_leaves_nothing_of_its_att
     tmp_path: Path,
 ) -> None:
     """BUG-56, the live half: the wrapper is SIGKILLed and the engine lives. The command
-    ignores TERM, has a child in its group and an escapee in a session of its own, so the
-    ladder must run to KILL. Linux ends the escapee by its cookie; off Linux the engine leaves
-    it by design (runner-design.md s8a, `process-leak` row), so nothing is asserted there.
+    ignores TERM, has a child in its group and an escapee in a session of its own. A wrapper
+    the engine did not kill that exits with no record is lost: on Linux the processes carrying
+    its attempt's marker, the command, its child and the escapee, are read twice and KILLed;
+    off Linux nothing is looked for, so nothing is asserted there (DL-576).
 
     What the contract says, and this pins:
-    - wrapper-protocol.md s3 (the evidence table): "No readable record (wrapper gone, record
-      timeout, unread version, or restart)" is attempt outcome `unobservable`, consumer action
-      "Apply the interruption rule". The outcome's cause is that of the stop the attempt took
-      (state-machines.md, `end_unobservable`): `wrapper_lost`, the tier's stop for a wrapper
-      gone with its command alive (DL-426).
+    - wrapper-protocol.md s3 (the evidence table): "No readable record (wrapper gone,
+      unread version, or restart)" is attempt outcome `unobservable`, consumer action "Apply
+      the interruption rule". The outcome's cause is `wrapper_lost`: the attempt took no stop.
     - runner-design.md s7 (the interruption rule): `rerun` is "dispatch the next attempt of
       the same live run. The oracle receives no completion", so the job stays RUNNING.
-    - wrapper-protocol.md s3 (DSL41_COOKIE): "What is left of an attempt is the live
-      membership of its proven process group and the processes that carry its cookie". The
-      stop ladder takes both: TERM, `grace_term_s`, then KILL. Off Linux there is no cookie
-      read and the leader and the group decide (runner-design.md s8a, `process-leak` row).
+    - DL-576: the drain closes the second attempt's pipe, and its wrapper ends its group; the
+      escapee left the group, so no stop reaches it.
     """
     run_root = tmp_path / "run"
     script = tmp_path / "job.sh"
@@ -775,11 +772,11 @@ def test_bug56_a_wrapper_killed_while_the_engine_lives_leaves_nothing_of_its_att
             cookies = [_cookie_of(first["command_pid"])] if on_linux else []
             if on_linux:
                 assert _cookie_of(escapee) == cookies[0]  # outside the group, in the cookie
+            groups.append(first["command_pgid"])
             os.kill(first["wrapper_pid"], signal.SIGKILL)
-            # the command and its child go with the engine up
-            await until(lambda: not alive(first["command_pid"]) and not alive(child))
-            await until(lambda: group_gone(first["command_pgid"]))
-            if on_linux:
+            if on_linux:  # found by the marker and KILLed, the escapee too
+                await until(lambda: not alive(first["command_pid"]) and not alive(child))
+                await until(lambda: group_gone(first["command_pgid"]))
                 await until(lambda: not alive(escapee))
                 await until(lambda: _cookie_carriers(cookies[0]) == [])
             await until(lambda: len(outcomes()) >= 1)
@@ -796,9 +793,7 @@ def test_bug56_a_wrapper_killed_while_the_engine_lives_leaves_nothing_of_its_att
             await asyncio.wait_for(loop, settle_s)
             await until(lambda: group_gone(second["command_pgid"]))
             await until(lambda: not alive(second["command_pid"]))
-            if on_linux:
-                await until(lambda: not alive(escapee2))
-                await until(lambda: all(_cookie_carriers(c) == [] for c in cookies))
+            assert alive(escapee2)  # it left the group: no stop reaches it (DL-576)
             return first, second, status, cookies
         finally:
             if not loop.done():
@@ -810,10 +805,14 @@ def test_bug56_a_wrapper_killed_while_the_engine_lives_leaves_nothing_of_its_att
             engine.journal.close()
 
     pids: list[int] = []
+    groups: list[int] = []
     try:
         first, second, status, cookies = asyncio.run(scenario())
-        pids = [first["command_pid"], second["command_pid"]]
+        pids = [first["command_pid"], second["command_pid"]] if on_linux else []
     finally:
+        for group in groups:  # off Linux the lost wrapper's command runs on
+            with contextlib.suppress(OSError):
+                os.killpg(group, signal.SIGKILL)
         # every pid either attempt recorded, on every platform and on a failure path too
         for path in tmp_path.glob("child.*"):
             with contextlib.suppress(OSError, ValueError, ProcessLookupError):

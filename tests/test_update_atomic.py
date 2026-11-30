@@ -1,10 +1,10 @@
 """An update is atomic across the jobs it names (DL-522), and its notices take effect in the
-writer's turn order (DL-523, DL-432): the order of notices against a competing request, the
-order of an exit record and the end of its stop sequence, a restart while the update waits,
-and the processes of the named jobs against `config applied`.
+writer's turn order (DL-523, DL-432): the order of notices against a competing request, a
+member down at its record, a restart while the update waits, and the processes of the named
+jobs against `config applied`.
 
-The virtual-clock scenarios use `test_engine_stops_cookie`'s process stand-ins and park each
-stop ladder on an event of its own, so the test decides when each stop sequence ends. The
+The virtual-clock scenarios use `test_engine_stops_cookie`'s process stand-ins, and each
+attempt's stand-in wrapper records when the test says, which ends its stop (DL-576). The
 process scenarios run real wrappers on the real clock and read the recorded order.
 """
 
@@ -48,7 +48,7 @@ from test_update_wiring import (
 from test_update_wiring import _jil as wiring_jil
 from test_update_wiring import _plan as wiring_plan
 
-from dsl41 import runner_procid, runner_stops
+from dsl41 import runner_procid
 from dsl41.oracle_state import Event
 from dsl41.reload_update import EXIT_RECORDED, Admitted, UpdateTier
 from dsl41.runner import Engine, outcome_record, plan_record
@@ -61,62 +61,15 @@ from dsl41.runner_store import Record
 from dsl41.runner_update import EngineUpdate, UpdateRequest
 
 
-class _Ladders:
-    """Every stop ladder waits on its group's own event; nothing outlives a ladder. A test
-    releases one group's ladder and awaits it, so it decides the order the stop sequences
-    end in."""
-
-    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        self.gates: dict[int, asyncio.Event] = {}
-        self.entered: list[int] = []
-        self.opened = False
-        #: the groups a reading finds alive until their ladder is released (a restart's
-        #: cleanup reads them before it runs the ladder)
-        self.alive: set[int] = set()
-        self.started: dict[int, asyncio.Event] = {}
-
-        async def ladder(_self: Any, pgid: int, _token: str, _grace: float) -> None:
-            self.entered.append(pgid)
-            self.started.setdefault(pgid, asyncio.Event()).set()
-            await self.gate(pgid).wait()
-
-        async def outlives(_self: Any, _pgid: int, _token: str, _grace: float) -> bool:
-            return False
-
-        def alive(_self: Any, pgid: int, _token: str) -> bool:
-            return pgid in self.alive and not self.gate(pgid).is_set()
-
-        monkeypatch.setattr(runner_stops.EngineStops, "ladder", ladder)
-        monkeypatch.setattr(runner_stops.EngineStops, "outlives", outlives)
-        monkeypatch.setattr(runner_stops.EngineStops, "command_alive", alive)
-
-    def open_all(self) -> None:
-        """Let every ladder end, a later one too, so a failed scenario still shuts down."""
-        self.opened = True
-        for gate in self.gates.values():
-            gate.set()
-
-    async def running(self, pgid: int) -> None:
-        """Wait until the group's ladder has started."""
-        await self.started.setdefault(pgid, asyncio.Event()).wait()
-
-    def gate(self, pgid: int) -> asyncio.Event:
-        gate = self.gates.setdefault(pgid, asyncio.Event())
-        if self.opened:
-            gate.set()
-        return gate
-
-    async def end(self, engine: Engine, attempt: str, pgid: int) -> None:
-        """End one stop sequence: its done callback runs before this returns."""
-        task = engine.attempts.ladder_task(attempt)
-        assert task is not None and not task.done()
-        self.gate(pgid).set()
-        await task
+def _ended(engine: Engine, attempt: str, record: dict[str, Any] = SIGNALED) -> None:
+    """The stand-in wrapper of an attempt this engine dispatched (`_dispatched`) records the
+    end of its command and exits: the end of its stop, told once (DL-576)."""
+    engine.attempts.status_recorded(attempt, record)
 
 
 def _dispatched(engine: Engine, job: str, attempt: str, pgid: int) -> None:
     """An observed attempt of `job`'s run 1 that this engine dispatched (`_adopt`), not one a
-    restart found: the loop does not wait for its ladder at quiescence."""
+    restart found."""
     _adopt(engine, job, attempt, pgid)
     engine._restored.discard(attempt)
 
@@ -179,7 +132,6 @@ def test_a_start_queued_before_the_last_notice_runs_under_the_old_revision_and_a
     before `config applied`. With both notices ahead of the start, `config applied` comes first
     and `x` is dispatched once under revision 2."""
     _Procs(monkeypatch)
-    ladders = _Ladders(monkeypatch)
     other = PGID + 1
 
     async def scenario() -> None:
@@ -194,19 +146,17 @@ def test_a_start_queued_before_the_last_notice_runs_under_the_old_revision_and_a
             answer = await _request(engine, _plan(engine, tmp_path))
             assert isinstance(answer.decision, Admitted)
             assert answer.decision.stop_set == ("j", "k")
-            for attempt in (RUN_ID, OTHER_ID):
-                engine.attempts.status_recorded(attempt, SIGNALED)
             assert engine.update.stopping and engine.update.view() == {
                 "token": answer.decision.token,
                 "stopping": ["j", "k"],
             }
             start = Event(at=T0, kind="FORCE_STARTJOB", payload={"job": "x"})
-            await ladders.end(engine, RUN_ID, PGID)  # j's notice
+            _ended(engine, RUN_ID)  # j's notice
             if last == "k":
                 engine.inject(start)
-                await ladders.end(engine, OTHER_ID, other)  # k's notice
+                _ended(engine, OTHER_ID)  # k's notice
             else:
-                await ladders.end(engine, OTHER_ID, other)
+                _ended(engine, OTHER_ID)
                 engine.inject(start)
             assert _queued(engine) == (
                 [("update_exit", "j"), ("FORCE_STARTJOB", "x"), ("update_exit", "k")]
@@ -216,7 +166,6 @@ def test_a_start_queued_before_the_last_notice_runs_under_the_old_revision_and_a
             await engine.run_until_quiescent(T0)
             assert not engine.update.stopping and engine.config_rev == 2
         finally:
-            ladders.open_all()
             engine.stops.cancel_all()
             await engine.shutdown()
             _close(engine)
@@ -251,14 +200,12 @@ async def _stopping(engine: Engine, tmp_path: Path, jobs: tuple[str, ...] = ("j"
     return answer.decision
 
 
-def test_a_member_whose_record_comes_first_stays_open_until_its_stop_sequence_ends(
+def test_a_member_is_down_at_its_record_and_comes_down_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """DL-431, DL-522: a stop is finished when its stop sequence has ended, not at its record.
-    The exit record lands while the ladder runs: the member stays in the open set and nothing is
-    queued for it; the ladder's end queues one notice, and the member is taken down once."""
+    """DL-522, DL-576: a stop is finished when the wrapper has exited and its record was read.
+    The record queues one notice at once, and the member is taken down once."""
     _Procs(monkeypatch)
-    ladders = _Ladders(monkeypatch)
     downs = _downs(monkeypatch)
     seen: list[object] = []
 
@@ -266,16 +213,13 @@ def test_a_member_whose_record_comes_first_stays_open_until_its_stop_sequence_en
         engine = _engine(tmp_path, _jil({"j": "sleep 30"}))
         try:
             await _stopping(engine, tmp_path)
-            engine.attempts.status_recorded(RUN_ID, SIGNALED)
-            await engine.run_until_quiescent(T0)
             assert engine.update.tier is not None
             seen.append((set(engine.update.tier.open), _queued(engine), list(downs)))
-            await ladders.end(engine, RUN_ID, PGID)
+            _ended(engine, RUN_ID)
             seen.append((set(engine.update.tier.open), _queued(engine), list(downs)))
             await engine.run_until_quiescent(T0)
             seen.append((engine.update.stopping, engine.config_rev))
         finally:
-            ladders.open_all()
             engine.stops.cancel_all()
             await engine.shutdown()
             _close(engine)
@@ -290,58 +234,6 @@ def test_a_member_whose_record_comes_first_stays_open_until_its_stop_sequence_en
     assert len(_applications(tmp_path)) == 1
 
 
-def test_a_member_whose_group_is_clear_waits_for_its_record_and_a_later_timeout_changes_nothing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """DL-431, DL-523: the stop sequence ends with nothing left before the outcome is known.
-    The member stays open until the record arrives, which is before the record timeout; then it
-    is taken down once. The timeout that fires afterwards meets an ended attempt and changes
-    nothing."""
-    _Procs(monkeypatch)
-    ladders = _Ladders(monkeypatch)
-    downs = _downs(monkeypatch)
-    timers: list[tuple[str, int]] = []
-    seen: list[object] = []
-
-    async def scenario() -> None:
-        engine = _engine(tmp_path, _jil({"j": "sleep 30"}))
-        monkeypatch.setattr(
-            engine.stops,
-            "arm_timer",
-            lambda key, generation, _delay: timers.append((key, generation)),
-        )
-        try:
-            await _stopping(engine, tmp_path)
-            await ladders.end(engine, RUN_ID, PGID)
-            assert engine.update.tier is not None
-            seen.append(
-                (engine.attempts.state(RUN_ID), set(engine.update.tier.open), _queued(engine))
-            )
-            engine.attempts.status_recorded(RUN_ID, SIGNALED)
-            seen.append((engine.attempts.state(RUN_ID), _queued(engine)))
-            [(key, generation)] = timers
-            engine.attempts.record_timeout(key, generation)
-            seen.append(_queued(engine))
-            await engine.run_until_quiescent(T0)
-            seen.append((engine.update.stopping, engine.config_rev))
-        finally:
-            ladders.open_all()
-            engine.stops.cancel_all()
-            await engine.shutdown()
-            _close(engine)
-
-    asyncio.run(scenario())
-    assert seen == [
-        ("STOPPING", {"j"}, []),
-        ("ENDED", [("update_exit", "j")]),
-        [("update_exit", "j")],
-        (False, 2),
-    ]
-    assert downs == ["j"]
-    [outcome] = [o for o in _kinds(tmp_path, "outcome") if o["attempt"] == RUN_ID]
-    assert (outcome["outcome"], outcome["cause"]) == ("stopped", "update_stop")
-
-
 def test_a_second_notice_for_a_member_already_down_changes_neither_the_open_set_nor_the_journal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -349,7 +241,6 @@ def test_a_second_notice_for_a_member_already_down_changes_neither_the_open_set_
     the open set, leaves `k` open, the update stopping and the journal as it was. The second
     notice is posted directly; no validated input is known to reach it (DL-491)."""
     _Procs(monkeypatch)
-    ladders = _Ladders(monkeypatch)
     downs = _downs(monkeypatch)
     seen: list[object] = []
 
@@ -357,8 +248,7 @@ def test_a_second_notice_for_a_member_already_down_changes_neither_the_open_set_
         engine = _engine(tmp_path, _jil({"j": "sleep 30", "k": "sleep 30"}))
         try:
             await _stopping(engine, tmp_path, ("j", "k"))
-            engine.attempts.status_recorded(RUN_ID, SIGNALED)
-            await ladders.end(engine, RUN_ID, PGID)
+            _ended(engine, RUN_ID)
             await engine.run_until_quiescent(T0)
             assert engine.update.tier is not None
             before = rows(tmp_path / "run")
@@ -368,7 +258,6 @@ def test_a_second_notice_for_a_member_already_down_changes_neither_the_open_set_
             seen.append((set(engine.update.tier.open), engine.update.stopping))
             seen.append(rows(tmp_path / "run") == before)
         finally:
-            ladders.open_all()
             engine.stops.cancel_all()
             await engine.shutdown()
             _close(engine)
@@ -376,92 +265,6 @@ def test_a_second_notice_for_a_member_already_down_changes_neither_the_open_set_
     asyncio.run(scenario())
     assert seen == [{"k"}, ({"k"}, True), True]
     assert downs == ["j"]
-
-
-def test_clearance_of_another_attempt_of_the_same_job_does_not_bring_the_member_down(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """DL-432: a member is down when the attempt the update selected is finished. `j`'s first
-    dispatch (the stand-in task's attempt id) is another attempt of the same job; clearance
-    reported for it leaves `j` open and queues nothing. The selected attempt's own end takes
-    `j` down once. The clearance is reported directly; no validated input is known to reach it
-    (DL-491)."""
-    _Procs(monkeypatch)
-    ladders = _Ladders(monkeypatch)
-    downs = _downs(monkeypatch)
-    seen: list[object] = []
-
-    async def scenario() -> None:
-        engine = _engine(tmp_path, _jil({"j": "sleep 30"}))
-        try:
-            await _stopping(engine, tmp_path)
-            [first] = [d["attempt"] for d in _kinds(tmp_path, "dispatch") if d["attempt"] != RUN_ID]
-            engine.attempts.status_recorded(RUN_ID, SIGNALED)
-            engine.update.cleaned(first)
-            assert engine.update.tier is not None
-            seen.append((set(engine.update.tier.open), _queued(engine)))
-            await ladders.end(engine, RUN_ID, PGID)
-            await engine.run_until_quiescent(T0)
-            seen.append((engine.update.stopping, engine.config_rev))
-        finally:
-            ladders.open_all()
-            engine.stops.cancel_all()
-            await engine.shutdown()
-            _close(engine)
-
-    asyncio.run(scenario())
-    assert seen == [({"j"}, []), (False, 2)]
-    assert downs == ["j"]
-
-
-def test_a_member_whose_attempt_the_engine_forgot_before_its_notice_still_comes_down_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """DL-431, DL-491: `j` exits 0 and leaves a child, so its leak ladder runs after the record;
-    its plan completes, and an operator's STATUS shows it RUNNING again. An update selects that
-    attempt, which ended before the admission and still cleans. The ladder's end forgets the
-    attempt and then queues the notice: the member comes down once and the update applies
-    once."""
-    _Procs(monkeypatch)
-    ladders = _Ladders(monkeypatch)
-    ladders.alive.add(PGID)  # the child the command left
-    downs = _downs(monkeypatch)
-    seen: list[object] = []
-
-    async def scenario() -> None:
-        engine = _engine(tmp_path, _jil({"j": "sleep 30"}))
-        try:
-            engine.inject(Event(at=T0, kind="FORCE_STARTJOB", payload={"job": "j"}))
-            await engine.run_until_quiescent(T0)
-            _dispatched(engine, "j", RUN_ID, PGID)
-            engine.attempts.status_recorded(
-                RUN_ID, {"version": 1, "outcome": "exited", "exit_code": 0}
-            )
-            engine._facts[RUN_ID].exited = True  # its wrapper has exited
-            await engine.run_until_quiescent(T0)  # the plan's feed: the plan is done
-            engine.inject(Event(at=T0, kind="STATUS", payload={"job": "j", "status": "RUNNING"}))
-            await engine.run_until_quiescent(T0)
-            _estate(tmp_path, _jil({"j": "sleep 31"}))
-            answer = await _request(engine, _plan(engine, tmp_path))
-            assert isinstance(answer.decision, Admitted) and answer.decision.stop_set == ("j",)
-            seen.append((engine.update.stopping, engine.attempts.knows(RUN_ID)))
-            await ladders.end(engine, RUN_ID, PGID)
-            seen.append((engine.attempts.knows(RUN_ID), _queued(engine)))
-            await engine.run_until_quiescent(T0)
-            seen.append((engine.update.stopping, engine.config_rev))
-        finally:
-            ladders.open_all()
-            engine.stops.cancel_all()
-            await engine.shutdown()
-            _close(engine)
-
-    asyncio.run(scenario())
-    assert seen == [(True, True), (False, [("update_exit", "j")]), (False, 2)]
-    assert downs == ["j"]
-    assert len(_applications(tmp_path)) == 1
-
-
-# ---------------------------------------------------------------- a restart while the update waits
 
 
 def _crashed_pair(tmp_path: Path) -> dict[str, str]:
@@ -542,49 +345,6 @@ def _update_steps(monkeypatch: pytest.MonkeyPatch) -> tuple[list[tuple[Any, ...]
     return steps, first
 
 
-def test_a_restored_closing_member_stays_open_until_its_cleanup_and_comes_down_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """DL-433, DL-432: `j`'s outcome was committed while its cleanup ran when the engine died.
-    The restart restores it closing: before its cleanup reads anything the update is stopping
-    with `j` open. The cleanup reads the command alive and runs the ladder; the update waits for
-    it. Once the ladder ends, `j` comes down once and `config applied` is written once, after
-    `j`'s `ladder_done`."""
-    run_root, attempt = _crashed_update(tmp_path, closing=True)
-    _Procs(monkeypatch)
-    ladders = _Ladders(monkeypatch)
-    ladders.alive.add(PGID)
-    downs = _downs(monkeypatch)
-    seen: list[object] = []
-
-    async def restart() -> None:
-        engine = await _resume(tmp_path, T0 + timedelta(minutes=1))
-        try:
-            tier = engine.update.tier
-            assert tier is not None
-            seen.append((engine.update.stopping, set(tier.open), engine.attempts.state(attempt)))
-            loop = asyncio.ensure_future(engine.run_until_quiescent(engine.clock.now()))
-            async with asyncio.timeout(30):
-                await ladders.running(PGID)  # the loop took the catch-up's cleanup step
-                seen.append((engine.update.stopping, set(tier.open), list(downs)))
-                await ladders.end(engine, attempt, PGID)
-                await loop
-            await engine.run_until_quiescent(engine.clock.now())
-            seen.append((engine.update.stopping, engine.config_rev))
-        finally:
-            ladders.open_all()
-            await engine.shutdown()
-            _close(engine)
-
-    asyncio.run(restart())
-    assert seen == [(True, {"j"}, "ENDED"), (True, {"j"}, []), (False, 2)]
-    assert downs == ["j"]
-    assert len(_applications(tmp_path)) == 1
-    order = [(k, b.get("event"), b.get("attempt")) for _, k, b in rows(run_root)]
-    applied = [i for i, o in enumerate(order) if o[:2] == ("config", "applied")][-1]
-    assert order.index(("follow_up", "ladder_done", attempt)) < applied
-
-
 @pytest.mark.parametrize("all_down_before", [True, False], ids=["first-look", "last-stop"])
 def test_after_a_restart_the_first_check_follows_the_recovered_feed_and_applies(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, all_down_before: bool
@@ -621,51 +381,6 @@ def test_after_a_restart_the_first_check_follows_the_recovered_feed_and_applies(
     ]
     assert feed[0] < applied
     assert datetime.fromisoformat(feed[1]) == steps[0][0]  # the same stamp
-
-
-def test_a_member_down_at_the_first_checks_stamp_stays_open_until_its_own_notice(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """DL-432, DL-523: after a restart the catch-up observes `j` (down, taken by the first
-    check) and `k` (no record: its cleanup's ladder runs). The first check takes `j` and leaves
-    `k` open. `k`'s stop ends after that check; its notice carries the first check's stamp and
-    is queued behind it, and `k` stays open until that notice is consumed, which applies the
-    update."""
-    attempts = _crashed_pair(tmp_path)
-    _Procs(monkeypatch)
-    ladders = _Ladders(monkeypatch)
-    ladders.alive.add(PGID + 1)
-    downs = _downs(monkeypatch)
-    steps, first = _update_steps(monkeypatch)
-    seen: list[object] = []
-
-    async def restart() -> None:
-        engine = await _resume(tmp_path, T0 + timedelta(minutes=1))
-        try:
-            loop = asyncio.ensure_future(engine.run_until_quiescent(engine.clock.now()))
-            async with asyncio.timeout(30):
-                await first.wait()
-                tier = engine.update.tier
-                assert tier is not None
-                seen.append((set(tier.open), list(downs), engine.update.stopping))
-                await ladders.end(engine, attempts["k"], PGID + 1)
-                seen.append((set(tier.open), _queued(engine)))
-                await loop
-            seen.append((engine.update.stopping, engine.config_rev))
-        finally:
-            ladders.open_all()
-            await engine.shutdown()
-            _close(engine)
-
-    asyncio.run(restart())
-    assert seen == [
-        ({"k"}, ["j"], True),
-        ({"k"}, [("update_exit", "k")]),
-        (False, 2),
-    ]
-    assert downs == ["j", "k"]
-    assert [step[1:] for step in steps] == [(None, {"k"}, True), ("k", set(), False)]
-    assert steps[0][0] == steps[1][0]  # equal stamps: the arrival order decides
 
 
 def test_a_first_check_stamped_ahead_of_present_time_waits_for_the_horizon_to_reach_it(

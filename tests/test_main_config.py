@@ -90,7 +90,7 @@ def test_01_defaults_and_every_key(tmp_path: Path) -> None:
         properties=["base.properties"],
         header='format_version = 1\nrequires_dsl41 = ">=1.0"\n',
         engine='environment = "test"\nas_machine = ["executor"]\nmachine_policy = "local-eligible"\naccess_map = "access.toml"\n',
-        estate='timezone = "LOCAL"\ntimezone_map = "zones"\nnon_idempotent = "marked"\n[estate.semantics]\nprocess-leak = "terminate"\n[estate.environments.test]\nproperties = ["site.properties"]\n',
+        estate='timezone = "LOCAL"\ntimezone_map = "zones"\nnon_idempotent = "marked"\n[estate.semantics]\nfw-existence = "stable"\n[estate.environments.test]\nproperties = ["site.properties"]\n',
         lint='refuse = "error"\nignore = ["L011"]\n',
     )
     loaded = main.prepare(path)
@@ -127,7 +127,9 @@ def test_01_defaults_and_every_key(tmp_path: Path) -> None:
         ("estate", 'non_idempotent = ""'),
         ("estate", "semantics = []"),
         ("estate", 'semantics = {other = "x"}'),
-        ("estate", 'semantics = {process-leak = "other"}'),
+        ("estate", 'semantics = {fw-existence = "other"}'),
+        # no `process-leak` switch exists; a configuration that names it is refused (DL-576)
+        ("estate", 'semantics = {process-leak = "terminate"}'),
         ("estate", "[estate.environments.test]\nextra = 1"),
         ("estate", '[estate.environments.""]\nproperties = []'),
         ("estate", "[estate.environments.test]\nproperties = []"),
@@ -142,6 +144,19 @@ def test_01_config_refusals(tmp_path: Path, section: str, line: str) -> None:
     path = config_file(tmp_path, **options)
     with pytest.raises(RereadRefused, match="dsl41.toml"):
         main.load_config(path)
+
+
+@pytest.mark.parametrize("count", [64, 65])
+def test_01_kill_signals_hold_at_most_64_signals(tmp_path: Path, count: int) -> None:
+    """DL-576: `engine.kill_signals` holds at most 64 signals, so every admitted list reaches
+    the wrapper whole in one `kill` line; a longer one is refused naming the bound."""
+    signals = ", ".join(["15"] * (count - 1) + ["9"])
+    path = config_file(tmp_path, engine=f"kill_signals = [{signals}]\n")
+    if count == 64:
+        assert len(main.load_config(path).engine.kill_signals) == 64
+    else:
+        with pytest.raises(RereadRefused, match="at most 64 signals"):
+            main.load_config(path)
 
 
 @pytest.mark.parametrize(

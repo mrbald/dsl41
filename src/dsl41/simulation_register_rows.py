@@ -3221,8 +3221,9 @@ PROFILE_ROWS: tuple[Row, ...] = (
         _profile_row(
             "kill_signals",
             "[15, 9]",
-            "DL-462, runner_adapters.selected_signal_ladder",
-            "ordered KILLJOB signals, five seconds apart; later kills take policy updates",
+            "DL-462, DL-576, runner_stops.EngineStops.stop",
+            "ordered KILLJOB signals, five seconds apart, sent by the wrapper; later kills take"
+            " policy updates",
         ),
         _profile_row(
             "job_env",
@@ -3481,24 +3482,6 @@ PROFILE_ROWS: tuple[Row, ...] = (
             effect="a box that is not running re-derives its status from an iced member's own"
             " status too, so a completed box can flip through it",
             trigger='{"semantics": {"idle-box-iced-member": "vote"}}',
-        ),
-        _row(
-            surface="profile_alt",
-            member="semantics.process-leak=terminate",
-            klass=SUPPORTED,
-            cite="runner-design ss8a, wrapper-protocol DSL41_COOKIE",
-            effect="the default: the processes a command leaves running when it exits are a"
-            " leak, stopped with TERM, the grace and KILL, and the job's next run waits for them",
-            trigger='{"semantics": {"process-leak": "terminate"}}',
-        ),
-        _row(
-            surface="profile_alt",
-            member="semantics.process-leak=leak",
-            klass=SUPPORTED,
-            cite="runner-design ss8a, wrapper-protocol DSL41_COOKIE",
-            effect="the vendor reading: the processes a command leaves running when it exits run"
-            " on, with a warning naming them, and the attempt settles at once",
-            trigger='{"semantics": {"process-leak": "leak"}}',
         ),
         _row(
             surface="profile_alt",

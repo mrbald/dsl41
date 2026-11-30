@@ -1,4 +1,4 @@
-"""Synthetic O assertions for installed recovery (DL-431, DL-433, DL-436).
+"""Synthetic O assertions for installed recovery (DL-431, DL-433, DL-436, DL-576).
 
 Run by the service drill with the installed interpreter and -I. The parent controls
 wrapper pause acknowledgements and the restart's first-reading barrier. Expectations
@@ -252,48 +252,56 @@ async def engine_worker(root: Path, mode: str) -> None:
     catalog = lower_source((root / "estate.jil").read_text())
     run = root / "run"
     if (run / "engine.db").exists():
-        with probe_fault():
-            engine = await resume_run(catalog, run, **kwargs)
-        if mode in ("probe-send", "probe-emfile"):
-            assert not engine.stops.pidfd
+        # The restart's ladder runs inside `resume_run`, before the engine serves (DL-576), so
+        # its faults are put in place first: a refused KILL, a KILL reading that fails, and
+        # pidfd or stat exhaustion at that reading.
         if mode == "send-refused":
-            # Selection already succeeded. DL-436 forbids a per-target fallback now.
-            real_send = signal.pidfd_send_signal if engine.stops.pidfd else os.kill
+            # DL-436 selects once at startup and forbids a per-target fallback after it.
+            real_pidfd_send = getattr(signal, "pidfd_send_signal", None)
+            real_kill = os.kill
+
+            def refuse_pidfd_kill(target: int, sig: int, *rest: Any) -> None:
+                if sig == signal.SIGKILL:
+                    raise OSError(errno.EPERM, "synthetic KILL refusal")
+                assert real_pidfd_send is not None
+                real_pidfd_send(target, sig, *rest)
 
             def refuse_kill(target: int, sig: int) -> None:
                 if sig == signal.SIGKILL:
                     raise OSError(errno.EPERM, "synthetic KILL refusal")
-                real_send(target, sig)
+                real_kill(target, sig)
 
-            if engine.stops.pidfd:
-                signal.pidfd_send_signal = refuse_kill
-            else:
-                os.kill = refuse_kill
+            if real_pidfd_send is not None:
+                signal.pidfd_send_signal = refuse_pidfd_kill
+            os.kill = refuse_kill
         if mode in ("kill-scan-failed", "kill-emfile"):
             import builtins
+            from dsl41 import runner_stops
             from dsl41.runner_procid import Left
 
-            original_members = engine.stops._members
+            original_left = runner_stops.EngineStops.left
             original_signal = runner_procid.signal_ours
             original_open = builtins.open
             original_ours = runner_procid.ours
             original_pidfd = getattr(os, "pidfd_open", None)
-            phase = {"reads": 0, "blocked": set()}
+            phase: dict[str, Any] = {"reads": 0, "blocked": set()}
 
-            def members(*args: Any) -> Left:
-                phase["reads"] += 1
+            def left(self: Any, *args: Any) -> Left:
+                if len(args) != 3:  # the first reading's, with its shared scan
+                    return original_left(self, *args)
+                phase["reads"] += 1  # the ladder's own readings: at its start, at its KILL
                 if phase["reads"] == 2 and mode == "kill-scan-failed":
                     runner_procid.ours = lambda *_: runner_procid.Ours({}, error=errno.EIO)
                     try:
-                        return original_members(*args)
+                        return original_left(self, *args)
                     finally:
                         runner_procid.ours = original_ours
-                look = original_members(*args)
+                look = original_left(self, *args)
                 phase["blocked"] = set(look.pids)
                 return look
 
             def blocked() -> bool:
-                return phase["reads"] >= 2 and not (root / "recover").exists()
+                return phase["reads"] >= 2
 
             def proc_open(path: Any, *args: Any, **kwargs: Any) -> Any:
                 if (
@@ -319,11 +327,15 @@ async def engine_worker(root: Path, mode: str) -> None:
                         log.write(f"{pid} {sig}\n")
                 return sent
 
-            engine.stops._members = members
+            runner_stops.EngineStops.left = left  # type: ignore[method-assign]
             builtins.open = proc_open
             if original_pidfd is not None:
                 os.pidfd_open = pidfd_open
             runner_procid.signal_ours = send
+        with probe_fault():
+            engine = await resume_run(catalog, run, **kwargs)
+        if mode in ("probe-send", "probe-emfile"):
+            assert not engine.stops.pidfd
         (root / "first-reading").touch()
         while not (root / "continue").exists():
             await asyncio.sleep(0.01)
@@ -543,8 +555,8 @@ def run_case(root: Path, case: str) -> None:
         )
         second = fault.resume(mode=mode)
         if case == "quarantine":
+            # the restart's ladder ended what its first reading found before it served
             until(lambda: not live(fault.invocations()[0]["pid"]))
-            assert live(child)
         fault.release()
         if case == "status-before":
             until(lambda: call(root, "status")["jobs"]["j"]["status"] == "SUCCESS")
@@ -553,79 +565,42 @@ def run_case(root: Path, case: str) -> None:
             assert rows(root, "outcome")[0][1]["outcome"] == "natural"
         elif case == "quarantine":
             until(lambda: not live(child))
-            until(lambda: any(b.get("event") == "ladder_done" for _, b in rows(root, "follow_up")))
+            until(lambda: call(root, "status")["jobs"]["j"]["on_hold"])
             status = call(root, "status")["jobs"]["j"]
             assert (status["status"], status["on_hold"]) == ("FAILURE", True)
             assert len(fault.invocations()) == len(rows(root, "dispatch")) == 1
-            [(out_seq, outcome)] = rows(root, "outcome")
-            assert (outcome["outcome"], outcome["cause"], outcome["ladder"]) == (
-                "unobservable",
-                "quarantined",
-                "running",
-            )
-            [done] = [s for s, b in rows(root, "follow_up") if b.get("event") == "ladder_done"]
-            assert out_seq < done
-        elif case in ("kill-scan-failed", "kill-emfile"):
-            until(
-                lambda: (
-                    "KILL not confirmed"
-                    in call(root, "status")["jobs"]["j"].get("attempt", {}).get("note", "")
+            [(_out_seq, outcome)] = rows(root, "outcome")
+            assert (outcome["outcome"], outcome["cause"]) == ("unobservable", "quarantined")
+            assert "ladder" not in outcome
+        elif case in ("scan-failed", "send-refused", "kill-scan-failed", "kill-emfile"):
+            # DL-576: a restart's ladder that cannot confirm its KILL is one line in the log;
+            # nothing holds the attempt, which ended with the engine, and its rerun goes
+            until(lambda: len(rows(root, "dispatch")) == 2)
+            [(_seq, outcome)] = rows(root, "outcome")
+            assert outcome["cause"] == "engine_death" and "ladder" not in outcome
+            logs = "".join(path.read_text() for path in sorted(root.glob("engine-*.log")))
+            assert "what the engine that died left was not ended" in logs, logs
+            first_pid = fault.invocations()[0]["pid"]
+            if case == "scan-failed":
+                # the reading failed, but the proven group's members were still KILLed
+                until(lambda: not live(first_pid))
+            else:
+                assert live(first_pid)  # its KILL never reached it
+            if case in ("kill-scan-failed", "kill-emfile"):
+                trace = root / "sent-signals"
+                assert not trace.exists() or all(
+                    line.split()[1] != "9" for line in trace.read_text().splitlines()
                 )
-            )
-            state = call(root, "status")["jobs"]["j"]["attempt"]
-            assert state["held"] and "survived its KILL" not in state["note"]
-            assert live(fault.invocations()[0]["pid"])
-            trace = root / "sent-signals"
-            assert not trace.exists() or all(
-                line.split()[1] != "9" for line in trace.read_text().splitlines()
-            )
-            (root / "recover").touch()
-            until(lambda: len(fault.invocations()) == 2)
-            assert not live(fault.invocations()[0]["pid"])
-            assert any(line.split()[1] == "9" for line in trace.read_text().splitlines())
-            [done] = [
-                seq for seq, body in rows(root, "follow_up") if body.get("event") == "ladder_done"
-            ]
-            assert rows(root, "outcome")[0][0] < done < rows(root, "dispatch")[1][0]
-        elif case in ("scan-failed", "send-refused"):
-            expected = "scan failed: EIO" if case == "scan-failed" else "KILL not sent"
-            until(
-                lambda: (
-                    expected in call(root, "status")["jobs"]["j"].get("attempt", {}).get("note", "")
-                )
-            )
-            attempt = call(root, "status")["jobs"]["j"]["attempt"]
-            assert expected in attempt["note"] and "survived its KILL" not in attempt["note"]
-            assert not any(b.get("event") == "ladder_done" for _, b in rows(root, "follow_up"))
-            assert len(rows(root, "dispatch")) == 1
+            if outsider is not None:
+                assert live(outsider.pid)
+                assert_unsignalled(root / "foreign")
             refusal = call(root, "engine_stop", v=999)
             assert (refusal["ok"], refusal["refused"], refusal["code"]) == (
                 False,
                 True,
                 "unsupported_version",
             )
-            if outsider is not None:
-                assert live(outsider.pid)
-                assert_unsignalled(root / "foreign")
-            assert call(root, "engine_stop")["ok"] is True
-            header = call(root, "status")
-            refused_start = call(
-                root,
-                "sendevent",
-                verb="FORCE_STARTJOB",
-                payload={"job": "guard"},
-                request_id="synthetic-draining",
-                baseline_id=header["baseline_id"],
-                expect={"job:guard": header["jobs"]["guard"]["state_rev"]},
-            )
-            assert refused_start["ok"] is False and refused_start["code"] == "engine_draining"
-            assert len(rows(root, "dispatch")) == 1
-            if case == "send-refused":
-                assert call(root, "engine_stop")["ok"] is True
-            assert second.wait(8 if case == "scan-failed" else 5) == 0
-            endings = [b for _, b in rows(root, "engine") if b["event"] == "unclean_shutdown"]
-            assert len(endings) == 1
-            assert endings[0]["unsettled"] == [rows(root, "dispatch")[0][1]["attempt"]]
+            fault.stop(second)
             if outsider is not None:
                 assert live(outsider.pid)
                 assert_unsignalled(root / "foreign")
@@ -647,9 +622,7 @@ def run_case(root: Path, case: str) -> None:
             if case != "before-spawn":
                 assert not live(fault.invocations()[0]["pid"])
             if case in ("spawn-lost", "probe-send", "probe-emfile"):
-                outcome_seq = rows(root, "outcome")[0][0]
-                [done] = [s for s, b in rows(root, "follow_up") if b.get("event") == "ladder_done"]
-                assert outcome_seq < done < dispatches[1][0]
+                assert rows(root, "outcome")[0][0] < dispatches[1][0]
             if case == "spawn-lost":
                 fault.kill(second)
                 third = fault.resume()

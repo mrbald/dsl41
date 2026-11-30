@@ -11,20 +11,13 @@ from pathlib import Path
 
 import pytest
 from store_surgery import rows
-from test_engine_stops import _script, _until
-from test_engine_stops_cookie import _kill, _live, _written, linux_only
+from test_engine_stops import _until
 from test_live_engine_branches import (
     _Client,
-    _cli,
     _config,
     _job,
     _kill_engine,
-    _ladder_done,
-    _next_child,
-    _plans,
     _records,
-    _release_child,
-    _stubborn,
 )
 
 from dsl41.ir import lower_source
@@ -208,113 +201,3 @@ def test_overdue_timer_queues_its_dependent_once_on_restart(short_root, stop_dur
             ).read_text()
 
     asyncio.run(scenario())
-
-
-@linux_only
-def test_recovery_releases_an_owed_start_after_its_superseded_retry_plan(short_root):
-    """DL-426: completing J.1's stored plan releases held J.2 before recovery ends."""
-    childfile = short_root / "child"
-    body = 'if [ "$DSL41_RUN_NUMBER" != 1 ]; then exit 0; fi\n' + _stubborn(childfile)
-    body += f"while [ ! -s {childfile} ]; do sleep 0.01; done\nexit 1\n"
-    command = _script(short_root, "retry", body)
-    _config(
-        short_root,
-        _job(command, "condition: t(K)\nn_retrys: 1\n", "J")
-        + _job("sleep 600", "term_run_time: 1\n", "K"),
-    )
-    root = short_root / "run"
-
-    async def scenario():
-        async with _clock_process(short_root) as (client, child):
-            await client.event("FORCE_STARTJOB", "J")
-            leaked = await _written(childfile)
-            await _until(lambda: bool(_plans(root)))
-            [plan] = _plans(root)
-            assert plan["plan"] == "rerun" and not _ladder_done(root)
-            await client.event("CHANGE_STATUS", "J", status="INACTIVE")
-            await client.event("STARTJOB", "K")
-            await _until(lambda: len(_records(root, "dispatch")) == 2)
-            assert _records(root, "dispatch")[1]["started_at"] == LATER.isoformat()
-            await _kill_engine(child)
-        _kill(childfile)
-        await _until(lambda: not _live(leaked))
-        async with _clock_process(short_root) as (client, child):
-            await _until(
-                lambda: (
-                    any(b["job"] == "J" and b["run_number"] == 2 for b in _records(root, "outcome"))
-                    or child.poll() is not None
-                )
-            )
-            assert "oracle_kill" not in [
-                b.get("cause")
-                for b in _records(root, "outcome")
-                if b["job"] == "J" and b["run_number"] == 2
-            ]
-            assert child.poll() is None, (short_root / "clock-engine.log").read_text()
-            assert (root / "runs/J.2/1/spawn.json").exists()
-            assert [
-                (b["job"], b["run_number"], b["ordinal"]) for b in _records(root, "dispatch")
-            ] == [
-                ("J", 1, 1),
-                ("K", 1, 1),
-                ("J", 2, 1),
-            ]
-            [pending] = _seq(root, "dispatch_pending", event="pending", job="J", run_number=2)
-            [done] = _seq(root, "follow_up", event="done", attempt=plan["attempt"])
-            [launch] = _seq(root, "dispatch", job="J", run_number=2, discharges=pending)
-            # J.2 waits for this plan; release defers it before the barrier lifts (DL-426).
-            assert pending < done < launch < _seq(root, "engine", event="started")[-1]
-            assert not (root / "runs/J.1/2").exists()
-            await _until(lambda: len(_records(root, "outcome")) == 3)
-            status = await _wait_status(client, J="SUCCESS", K="TERMINATED")
-            assert status["engine"] == "RUNNING"
-            assert status["jobs"]["K"]["status"] == "TERMINATED"
-            assert status["jobs"]["J"]["status"] == "SUCCESS"
-
-    try:
-        asyncio.run(scenario())
-    finally:
-        _kill(childfile)
-
-
-@linux_only
-def test_start_held_at_the_barrier_launches_once_after_recovery(short_root):
-    """DL-426: queue filtering must retain an unqueued pending start until its group is gone."""
-    childfile = short_root / "child"
-    command = _script(short_root, "waiter", _stubborn(childfile) + "wait\n")
-    path = _config(short_root, _job(command))
-    root = short_root / "run"
-
-    async def scenario():
-        async with _cli(path) as (client, child):
-            await client.event("STARTJOB")
-            first_child = await _written(childfile)
-            await client.event("KILLJOB")
-            await _until(lambda: bool(_records(root, "outcome")))
-            assert _records(root, "outcome")[0]["ladder"] == "running"
-            await client.event("STARTJOB")
-            [pending] = _seq(root, "dispatch_pending", event="pending", job="j", run_number=2)
-            await _kill_engine(child)
-        async with _cli(path) as (client, _):
-            assert (await client.ask("status"))["engine"] == "RUNNING"
-            assert len(_records(root, "dispatch")) == 1 and not _ladder_done(root)
-            assert len(_seq(root, "dispatch_pending", event="pending")) == 1
-            assert not _seq(root, "dispatch_pending", event="discharged", pending=pending)
-            _release_child(childfile)
-            await _until(lambda: len(_records(root, "dispatch")) == 2)
-            [launch] = _seq(root, "dispatch", job="j", run_number=2, discharges=pending)
-            [cleaned] = _seq(root, "follow_up", event="ladder_done")
-            assert pending < _seq(root, "engine", event="started")[-1] < cleaned < launch
-            second_child = await _next_child(childfile, first_child)
-            _release_child(childfile)
-            await _until(lambda: not _live(second_child))
-            await _until(lambda: len(_records(root, "outcome")) == 2)
-            assert [(b["run_number"], b["ordinal"]) for b in _records(root, "dispatch")] == [
-                (1, 1),
-                (2, 1),
-            ]
-
-    try:
-        asyncio.run(scenario())
-    finally:
-        _kill(childfile)

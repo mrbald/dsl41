@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import json
 import os
 import signal
@@ -26,7 +27,6 @@ from dispatch_fixtures import dispatch_record
 from store_surgery import rows
 
 from dsl41 import runner_adapters, runner_procid, runner_stops
-from dsl41.engine_charts import DrainRequest
 from dsl41.ir import lower_source
 from dsl41.oracle_state import Event
 from dsl41.runner import Engine
@@ -44,12 +44,17 @@ from dsl41.runner_config import EngineSettings
 from dsl41.runner_control import attempt_note, status_label
 from dsl41.runner_journal import decode_snapshot, open_reader
 from dsl41.runner_startup import resume_run, start_run
-from dsl41.runner_stops import COMMAND_SURVIVED, AttemptFacts
+from dsl41.display_time import format_local_at
+from dsl41.runner_stops import STOP_IN_PROGRESS, AttemptFacts
+from dsl41.runtime_policy import MAX_KILL_SIGNALS, RuntimePolicySettings
 
 T0 = datetime(2026, 7, 1, 8, 0)
 RUN_ID = "5b0c3f0e-6a52-4d3e-9a0b-2f7d6c1e4a10"
 OTHER_ID = "0f6a8f4c-1c2d-4b5e-8f90-a1b2c3d4e5f6"
 _JIL = "insert_job: j\njob_type: c\ncommand: sleep 30\n"
+#: when a stop began, and its local time as a status line shows it (DL-576)
+_SINCE = "2026-07-01T08:00:05+00:00"
+_SINCE_SHOWN = format_local_at(_SINCE)[11:]
 
 
 class _Seen:
@@ -242,8 +247,9 @@ def test_a_stop_while_the_spec_is_on_its_way_closes_the_lifeline(tmp_path: Path)
 
 
 def test_launch_abort_branches(tmp_path: Path) -> None:
-    """`abort` before a wrapper exists only marks it; with the spec sent and `spawn.json` on
-    disk it leaves the ladder to the tier; with neither it closes the lifeline once."""
+    """`abort` before a wrapper exists only marks it; with the whole spec line in the kernel it
+    closes the pipe, `spawn.json` or not, and never kills; with part of the line still queued
+    it kills the wrapper once (DL-359, DL-575, DL-576)."""
     launch = Launch(_Seen(), tmp_path)
     launch.abort()
     assert launch.aborted and launch.lifeline is None
@@ -251,18 +257,18 @@ def test_launch_abort_branches(tmp_path: Path) -> None:
     launch = Launch(_Seen(), tmp_path, proc=proc, spec_written=True, lifeline=proc.stdin)  # type: ignore[arg-type]
     (tmp_path / "spawn.json").write_text("{}")
     launch.abort()
-    assert launch.lifeline is proc.stdin and not proc.stdin.closed
-    (tmp_path / "spawn.json").unlink()
-    launch.abort()
-    launch.release()
     assert launch.lifeline is None and proc.stdin.closed and not proc.killed
-    # DL-359, DL-575: part of the line still queued, so the wrapper cannot hold its newline
+    launch.release()
+    assert not proc.killed
+    # part of the line still queued, so the wrapper cannot hold its newline
     queued = _Proc(queued=4096)
     launch = Launch(_Seen(), tmp_path, proc=queued, spec_written=True, lifeline=queued.stdin)  # type: ignore[arg-type]
-    assert not launch.spec_sent and not launch.abort()
+    assert not launch.spec_sent
+    launch.abort()
     assert queued.killed and queued.stdin.transport.aborted and launch.lifeline is None
     queued.killed = False
-    assert not launch.abort() and not queued.killed  # killed once
+    launch.abort()
+    assert not queued.killed  # killed once
     gone = Launch(_Seen(), None, proc=_Proc(), spec_written=False)  # type: ignore[arg-type]
 
     class _Gone(_Proc):
@@ -275,71 +281,115 @@ def test_launch_abort_branches(tmp_path: Path) -> None:
     unspooled.abort()
 
 
-@pytest.mark.parametrize(
-    "barrier", ["before_wrapper", "line_queued", "during_the_write", "after_the_write"]
-)
-def test_selected_abort_across_spec_delivery(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, barrier: str
-) -> None:
-    """A selected stop before the whole spec line reached the kernel kills the wrapper, which
-    has launched nothing: before the wrapper exists, or with part of the line still queued in
-    the transport. Once the whole line is in the pipe the wrapper may launch, so it is never
-    killed and the lifeline stays open until spawn observation starts the ladder (DL-359,
-    DL-462, DL-575)."""
-    seen = _Seen()
-    ctx = _ctx(tmp_path)
-    launch = Launch(seen, ctx.spool, wait_for_spawn=True)
+def test_spec_sent_latches_once_the_line_reached_the_kernel(tmp_path: Path) -> None:
+    """DL-576: a line queued after the spec never makes `spec_sent` false again, so `release`
+    closes the pipe of a wrapper whose command may run and never kills it."""
     proc = _Proc()
-    proc.returncode = None
-    written = []
-    watched = []
-    killed = barrier in ("before_wrapper", "line_queued")
+    launch = Launch(_Seen(), tmp_path, proc=proc, spec_written=True, lifeline=proc.stdin)  # type: ignore[arg-type]
+    assert launch.spec_sent and launch.delivered
+    proc.stdin.transport.queued = 30  # the kill line, not yet in the pipe
+    assert launch.spec_sent
+    assert not launch.release() and not proc.killed and proc.stdin.closed
 
-    class Stdin:
-        closed = False
-        transport = _Transport(4096 if barrier == "line_queued" else 0)
 
-        def write(self, data):
-            written.append(data)
-            if barrier == "after_the_write":
-                # No task switch separates the write and spec_written in observe.
-                launch.aborted = True
+def _sent_lines(proc: Any) -> list[bytes]:
+    lines: list[bytes] = proc.stdin.lines
+    return lines
 
-        async def drain(self):
-            if barrier == "during_the_write":
-                assert launch.abort()  # the launch is still pending
-            elif barrier == "line_queued":
-                assert not launch.abort()  # killed: nothing is pending
 
-        def close(self):
-            self.closed = True
+class _Pipe(_Proc):
+    """A wrapper stand-in whose stdin records each write, closes as told, and whose transport
+    reports a closed pipe after a write when `gone_on_write` says so."""
 
-    async def spawn(*args, **kwargs):
-        if barrier == "before_wrapper":
-            launch.abort()
-        return proc
+    def __init__(self, queued: int = 0, *, gone: bool = False, gone_on_write: bool = False) -> None:
+        super().__init__(queued=queued)
+        self.returncode = None  # type: ignore[assignment]
+        stdin = self.stdin
+        stdin.lines = []  # type: ignore[attr-defined]
+        stdin.transport.closing = gone  # type: ignore[attr-defined]
+        stdin.transport.is_closing = lambda: stdin.transport.closing  # type: ignore[attr-defined]
 
-    async def watch(self, run_dir, run_id, wrapper, pending):
-        watched.append(True)
-        assert pending.aborted and pending.wait_for_spawn
-        if barrier == "line_queued":
-            assert pending.killed and not pending.spec_sent and pending.lifeline is None
-            assert wrapper.killed
-        else:
-            assert pending.spec_sent and pending.lifeline is proc.stdin and not proc.stdin.closed
-            assert not wrapper.killed
+        def write(data: bytes) -> None:
+            stdin.lines.append(data)  # type: ignore[attr-defined]
+            if gone_on_write:
+                stdin.transport.closing = True  # type: ignore[attr-defined]
 
-    proc.stdin = Stdin()
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
-    monkeypatch.setattr(LocalCommandAdapter, "_watch", watch)
-    asyncio.run(LocalCommandAdapter().observe(_job(), 1, ctx, launch))
-    assert bool(written) == (barrier != "before_wrapper")
-    assert all(data.endswith(b"\n") and data.count(b"\n") == 1 for data in written)
-    assert bool(watched) == (barrier != "before_wrapper")
-    assert proc.killed == killed
-    # `release` kills, and drops the transport, wherever no whole line reached the kernel
-    assert proc.stdin.transport.aborted is killed
-    assert launch.lifeline is None and proc.stdin.closed is not killed
+        stdin.write = write  # type: ignore[method-assign]
+
+
+def _stops_for(launch: Launch, signals: tuple[int, ...] | None) -> tuple[Any, AttemptFacts]:
+    """`EngineStops.stop` over one attempt's facts, with no engine around it."""
+    facts = AttemptFacts(RUN_ID, "j", 1, 1, Path("/nonexistent"), launch=launch)
+    facts.kill_signals = signals
+    stops = runner_stops.EngineStops.__new__(runner_stops.EngineStops)
+    stops.engine = SimpleNamespace(  # type: ignore[assignment]
+        attempt_facts=lambda _attempt: facts,
+        now_present=lambda remember=True: T0,
+    )
+    return stops, facts
+
+
+@pytest.mark.parametrize(
+    "case", ["before_wrapper", "line_queued", "delivered", "closed_pipe", "gone", "epipe", "long"]
+)
+def test_a_stop_writes_a_kill_line_only_once_the_spec_reached_the_kernel(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], case: str
+) -> None:
+    """DL-576 rule 1: before the whole spec line reached the kernel any stop kills the wrapper
+    (or, before it exists, marks the launch); after it a KILLJOB writes one `kill` line with
+    its list and leaves the pipe open, and any other stop closes the pipe. A line that cannot
+    be written (the wrapper gone, EPIPE, a line not smaller than PIPE_BUF) is one line in the
+    log, and the pipe is closed; nothing raises."""
+    proc = _Pipe(
+        4096 if case == "line_queued" else 0, gone=case == "gone", gone_on_write=case == "epipe"
+    )
+    launch = Launch(_Seen(), tmp_path, proc=proc, spec_written=True, lifeline=proc.stdin)  # type: ignore[arg-type]
+    if case == "before_wrapper":
+        launch = Launch(_Seen(), tmp_path)
+    signals: tuple[int, ...] | None = (2, 9)
+    if case == "closed_pipe":
+        signals = None
+    if case == "long":
+        signals = (2,) * 4000 + (9,)
+    stops, facts = _stops_for(launch, signals)
+    stops.stop(RUN_ID, "oracle_kill")
+    err = capsys.readouterr().err
+    assert facts.stop_began == T0.isoformat() and facts.kill_signals is None
+    if case == "before_wrapper":
+        assert launch.aborted and not launch.killed
+    elif case == "line_queued":
+        assert proc.killed and launch.lifeline is None and _sent_lines(proc) == []
+    elif case == "delivered":
+        assert _sent_lines(proc) == [b'{"kill":[2,9]}\n'] and facts.kill_line == (2, 9)
+        assert launch.lifeline is proc.stdin and not proc.stdin.closed and not proc.killed
+    elif case == "closed_pipe":
+        assert _sent_lines(proc) == [] and proc.stdin.closed and not proc.killed
+    else:
+        why = {
+            "gone": "the wrapper's pipe is closed",
+            "epipe": "the write failed: the wrapper is gone",
+            "long": "one write takes fewer than",
+        }[case]
+        assert "j.1.1: the kill line was not written: " in err and why in err
+        assert facts.kill_line == () and not proc.killed and launch.lifeline is None
+
+
+def test_the_longest_admitted_kill_list_is_written_whole_in_one_line(tmp_path: Path) -> None:
+    """DL-576: a KILLJOB list holds at most 64 signals, so its `kill` line, with the widest
+    signal number this host has, is one write under the POSIX minimum PIPE_BUF of 512 bytes and
+    reaches the wrapper as selected."""
+    widest = max(signal.valid_signals())
+    signals = RuntimePolicySettings.model_validate(
+        {"kill_signals": [widest] * (MAX_KILL_SIGNALS - 1) + [9]}
+    ).kill_signals
+    assert len(signals) == MAX_KILL_SIGNALS == 64
+    proc = _Pipe()
+    launch = Launch(_Seen(), tmp_path, proc=proc, spec_written=True, lifeline=proc.stdin)  # type: ignore[arg-type]
+    stops, facts = _stops_for(launch, signals)
+    stops.stop(RUN_ID, "oracle_kill")
+    [line] = _sent_lines(proc)
+    assert len(line) < 512 and json.loads(line) == {"kill": list(signals)}
+    assert facts.kill_line == signals and not proc.stdin.closed
 
 
 def test_a_closed_lifeline_ends_the_command_as_engine_death_does(tmp_path: Path) -> None:
@@ -471,6 +521,33 @@ def test_the_ladder_sends_nothing_to_a_group_whose_leader_is_gone(
     assert sent == [signal.SIGTERM, signal.SIGTERM, signal.SIGKILL]
 
 
+def test_the_cookie_ladder_names_each_kill_it_cannot_confirm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """spec-restart §3, DL-576: a restart's ladder over the cookie's readings raises one
+    OSError naming each process whose KILL it cannot confirm: a refused send whose identity
+    read failed, a refused send to a process still there, and a reading that could not decide.
+    A refused send to a process that is gone is confirmed. The caller makes it one log line."""
+    reading = runner_procid.Left(
+        "unknown", {41: "ticks:41", 42: "ticks:42", 43: "ticks:43"}, "scan failed: EIO"
+    )
+
+    def gone(pid: int, _start: str) -> bool:
+        if pid == 41:
+            raise OSError(errno.EIO, "Input/output error")
+        return pid == 43
+
+    monkeypatch.setattr(runner_procid, "signal_ours", lambda *_a, **_k: False)
+    monkeypatch.setattr(runner_procid, "scanned_process_gone", gone)
+    monkeypatch.setattr(runner_procid, "verify_alive", lambda *_: False)
+    with pytest.raises(OSError) as raised:
+        asyncio.run(stop_ladder(1, "t", 0.0, members=lambda: reading, term=False))
+    assert str(raised.value) == (
+        "KILL not confirmed: identity read failed: [Errno 5] Input/output error;"
+        " KILL not sent to pid 42; scan failed: EIO"
+    )
+
+
 # ------------------------------------------------------------------- the engine's side
 
 
@@ -514,86 +591,21 @@ def _adopt(engine: Engine, job: str = "j", run: int = 1, attempt: str = RUN_ID) 
     return facts
 
 
-def _held_closing(engine: Engine, attempt: str, job: str, pgid: int) -> None:
-    """A restart's closing attempt whose command outlived its KILL: restored ENDED with its
-    plan done, and held as the live survivor verdict holds one (spec-restart §5)."""
-    from dsl41.engine_charts import AttemptOutcome
-    from dsl41.runner_stops import COMMAND_SURVIVED
-
-    facts = AttemptFacts(
-        attempt,
-        job,
-        1,
-        1,
-        Path("/nonexistent"),
-        exited=True,
-        closing=True,
-        env={"DSL41_SCHEDULED_AT": T0.isoformat()},
-    )
-    engine.adopt_attempt(facts, AttemptOutcome("stopped"), plan_done=True)
-    engine.stops.hold(attempt, COMMAND_SURVIVED)
-    engine.hold_group(attempt, pgid)
-
-
 def test_a_group_recorded_under_another_boot_is_dead(tmp_path: Path) -> None:
     async def scenario() -> None:
         engine = _engine(tmp_path)
         stops = engine.stops
         child, token = _group(["sleep", "30"])
         try:
-            assert stops.command_alive(child.pid, token)
+            assert stops.left(child.pid, token).alive
             stops.note_boot(
                 {"command_pgid": child.pid, "command_start_time": token, "boot_id": "x"}
             )
-            assert not stops.command_alive(child.pid, token)
+            assert not stops.left(child.pid, token).alive
             stops.note_boot({"command_pgid": "not an int"})
         finally:
             child.kill()
             child.wait()
-        await engine.shutdown()
-        assert engine.journal is not None
-        engine.journal.close()
-
-    asyncio.run(scenario())
-
-
-def test_a_stop_that_cannot_be_carried_out_is_noted_and_shown(tmp_path: Path) -> None:
-    async def scenario() -> None:
-        engine = _engine(tmp_path)
-        facts = _adopt(engine)
-        engine.inject(Event(at=T0, kind="STARTJOB", payload={"job": "j"}))
-        await engine.run_until_quiescent(T0)
-        spawn = {"command_pgid": 2**22 + 7, "command_pid": 2**22 + 7, "command_start_time": "t"}
-        engine.attempts.spawn_recorded(RUN_ID, spawn)
-        engine.stops.ladder_failed(RUN_ID, OSError("EPERM"))
-        assert engine.held_groups == {RUN_ID: 2**22 + 7} and engine.blocked("j") == RUN_ID
-        assert facts.note == "ladder failed: EPERM"
-        engine.stops.command_survived(RUN_ID)
-        assert facts.note == COMMAND_SURVIVED
-        engine.attempts.stop(RUN_ID, "engine_stop")
-        view = engine.attempt_view("j")
-        assert view is not None and (view["state"], view["note"]) == ("STOPPING", COMMAND_SURVIVED)
-        await engine.shutdown()
-        assert engine.journal is not None
-        engine.journal.close()
-
-    asyncio.run(scenario())
-
-
-def test_a_timer_fault_stops_the_loop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    async def scenario() -> None:
-        engine = _engine(tmp_path)
-
-        def boom(_key: str, _generation: int) -> None:
-            raise EngineError("a stranger's record")
-
-        monkeypatch.setattr(engine.attempts, "record_timeout", boom)
-        engine.stops.arm_timer("k", 1, 0.0)
-        engine.stops.arm_timer("k", 2, 0.0)  # replaces the first
-        engine.stops.cancel_timer("nothing armed")
-        await asyncio.sleep(0.05)
-        with pytest.raises(EngineError, match="a stranger's record"):
-            await engine.run_until_quiescent(T0)
         await engine.shutdown()
         assert engine.journal is not None
         engine.journal.close()
@@ -623,83 +635,6 @@ def test_attempt_view_and_plan_bookkeeping_branches(tmp_path: Path) -> None:
         _adopt(engine, run=2, attempt=OTHER_ID)
         assert engine.attempt_view("j") is None  # another run than the row's
         assert engine._job_attempt["j"] == OTHER_ID
-        await engine.shutdown()
-        assert engine.journal is not None
-        engine.journal.close()
-
-    asyncio.run(scenario())
-
-
-@pytest.mark.parametrize("failed", [False, True], ids=["ended", "raised"])
-def test_a_completed_ladder_retains_its_attempt_until_its_callback(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failed: bool
-) -> None:
-    """Task completion retains the attempt until the callback takes the ladder's effects:
-    a failure holds it, and a successful close settles the drain (spec-restart, DL-433)."""
-
-    async def scenario() -> None:
-        engine = _engine(tmp_path)
-        engine.lifecycle.replay_done()
-        facts = _adopt(engine)
-        tier = engine.attempts
-        done = tier._ladder_done
-        callbacks: list[tuple[str, asyncio.Task[None]]] = []
-
-        async def ladder(_pgid: int, _token: str, _grace: float) -> None:
-            if failed:
-                raise OSError("signal denied")
-
-        async def outlives(_pgid: int, _token: str, _grace: float) -> bool:
-            return False
-
-        monkeypatch.setattr(engine.stops, "ladder", ladder)
-        monkeypatch.setattr(engine.stops, "outlives", outlives)
-        monkeypatch.setattr(engine.stops, "arm_abort_deadline", lambda _deadline: None)
-        monkeypatch.setattr(engine.stops, "watch_groups", lambda: None)
-        monkeypatch.setattr(
-            tier, "_ladder_done", lambda attempt, task: callbacks.append((attempt, task))
-        )
-        spawn = {"command_pgid": 2**22 + 7, "command_pid": 2**22 + 7, "command_start_time": "t"}
-        tier.spawn_recorded(RUN_ID, spawn)
-        tier.stop(RUN_ID, "engine_stop")
-        tier.status_recorded(RUN_ID, {"version": 1, "outcome": "signaled", "signal": 9})
-        assert facts.finished and facts.closing
-        task = tier.ladder_task(RUN_ID)
-        assert task is not None and tier.ladder_running(RUN_ID)
-        engine.lifecycle.stop_requested(DrainRequest(0.0, 0.1, 0.1))
-        assert engine.lifecycle.state == "DRAINING"
-        engine._forget_if_over(RUN_ID)
-        assert tier.knows(RUN_ID)
-        with pytest.raises(ValueError, match="ladder is not done"):
-            tier.forget(RUN_ID)
-
-        [result] = await asyncio.gather(task, return_exceptions=True)
-        assert isinstance(result, OSError) if failed else result is None
-        assert callbacks == [(RUN_ID, task)] and task.done() and tier.ladder_running(RUN_ID)
-        engine._forget_if_over(RUN_ID)
-        assert tier.knows(RUN_ID) and engine.attempt_facts(RUN_ID) is facts
-        with pytest.raises(ValueError, match="ladder is not done"):
-            tier.forget(RUN_ID)
-        assert engine.lifecycle.state == "DRAINING"
-        done(*callbacks.pop())
-        closed = [
-            b
-            for _, k, b in rows(tmp_path / "run")
-            if k == "follow_up" and b["event"] == "ladder_done"
-        ]
-        if failed:
-            assert tier.knows(RUN_ID) and tier.held(RUN_ID) and not tier.ladder_running(RUN_ID)
-            assert facts.note == "ladder failed: signal denied" and facts.closing
-            assert engine.held_groups == {RUN_ID: 2**22 + 7}
-            assert engine.blocked("j") == RUN_ID and closed == []
-            assert engine.lifecycle.state == "DRAINING" and engine.exit_code is None
-        else:
-            assert not tier.knows(RUN_ID) and RUN_ID not in engine._facts
-            assert len(closed) == 1
-            assert engine.lifecycle.state == "STOPPED"
-            assert (engine.exit_code, engine.leaving_record) == (0, "clean_shutdown")
-            await engine.run_until_quiescent(T0)
-        assert engine.fault is None
         await engine.shutdown()
         assert engine.journal is not None
         engine.journal.close()
@@ -831,64 +766,6 @@ def test_a_record_a_live_wrapper_writes_after_the_observation_is_read_by_nobody(
     assert (ended["outcome"], ended["cause"]) == ("unobservable", "engine_death")
 
 
-def test_a_closing_attempt_s_cleanup_reads_its_spawn_record_alone(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Astra round 1 M4 (spec-restart §5): a closing attempt's cleanup reads `spawn.json`, its
-    identity, and never `status.json` again. With a foreign `status.json`, a valid spawn record
-    and a live leader that ignores TERM, on the path without the cookie, the group is not
-    released: the ladder TERMs and KILLs it, and the rerun waits for `ladder_done`."""
-    from store_surgery import append
-
-    run_root, dispatch = _open(tmp_path)
-    run_id, spool = dispatch["attempt"], Path(dispatch["spool"])
-    sent: list[tuple[int, int]] = []
-    real_killpg = runner_procid.killpg_quiet
-
-    def recorded(pgid: int, sig: int) -> None:
-        sent.append((pgid, sig))
-        real_killpg(pgid, sig)
-
-    monkeypatch.setattr(runner_procid, "killpg_quiet", recorded)
-    monkeypatch.setattr(runner_stops, "sys", SimpleNamespace(platform="darwin"))
-    child, token = _group(["/bin/sh", "-c", "trap '' TERM; exec sleep 30"])
-    try:
-        _write(
-            spool,
-            "spawn.json",
-            dispatch,
-            command_pid=child.pid,
-            command_pgid=child.pid,
-            command_start_time=token,
-            boot_id=runner_procid.current_boot_id(),
-        )
-        foreign = {**dispatch, "attempt": "00000000-0000-4000-8000-00000000beef"}
-        _write(spool, "status.json", foreign, outcome="exited", exit_code=0)
-        body = {"attempt": run_id, "job": "j", "run_number": 1, "status": {}}
-        body |= {"at": T0.isoformat(), "outcome": "stopped", "cause": "engine_stop"}
-        append(run_root, "outcome", {**body, "ladder": "running"}, at=T0)
-        step = {
-            "step": "dispatch",
-            "attempt": OTHER_ID,
-            "ordinal": 2,
-            "env": {"DSL41_SCHEDULED_AT": T0.isoformat()},
-            "after": "x",
-        }
-        plan = {"event": "plan", "attempt": run_id, "job": "j", "run_number": 1, "plan": "rerun"}
-        append(run_root, "follow_up", {**plan, "steps": [step]}, at=T0)
-        _resume(run_root)
-        assert child.wait(5) == -signal.SIGKILL
-    finally:
-        if child.poll() is None:
-            child.kill()
-            child.wait()
-    assert sent == [(child.pid, signal.SIGTERM), (child.pid, signal.SIGKILL)]
-    order = rows(run_root)
-    [done] = [s for s, k, b in order if k == "follow_up" and b.get("event") == "ladder_done"]
-    [rerun] = [s for s, k, b in order if k == "dispatch" and b["ordinal"] == 2]
-    assert done < rerun
-
-
 def test_a_live_wrapper_that_never_records_gets_the_ladder(tmp_path: Path) -> None:
     """spec-restart §4: an attempt whose wrapper lives and left no record ended with the
     engine; its command gets the cleanup's ladder at once, with no window."""
@@ -978,9 +855,9 @@ def test_a_dispatch_record_carries_the_cause_it_follows() -> None:
             "RUNNING (after lifeline)",
         ),
         (
-            {"n": 1, "state": "STOPPING", "cause": "engine_stop", "note": "ladder failed: EPERM"},
-            "STOPPING (ladder failed: EPERM)",
-            "STOPPING (ladder failed: EPERM)",
+            {"n": 1, "state": "STOPPING", "cause": "oracle_kill", "since": _SINCE},
+            f"STOPPING {_SINCE_SHOWN} (oracle_kill)",
+            f"STOPPING {_SINCE_SHOWN} (oracle_kill)",
         ),
         (
             {"n": 1, "state": "STOPPING", "cause": "engine_stop", "note": None},
@@ -989,9 +866,14 @@ def test_a_dispatch_record_carries_the_cause_it_follows() -> None:
         ),
         ({"n": 1, "state": "STOPPING"}, "STOPPING", "STOPPING"),
         (
-            {"n": 1, "state": "ENDED", "note": COMMAND_SURVIVED, "held": True},
-            f"held: {COMMAND_SURVIVED}",
-            f"RUNNING (held: {COMMAND_SURVIVED})",
+            {"n": 1, "state": "STOPPING", "note": STOP_IN_PROGRESS, "held": True},
+            f"held: {STOP_IN_PROGRESS}",
+            f"RUNNING (held: {STOP_IN_PROGRESS})",
+        ),
+        (
+            {"state": "STOPPING", "note": STOP_IN_PROGRESS, "held": True, "since": _SINCE},
+            f"held: {STOP_IN_PROGRESS} since {_SINCE_SHOWN}",
+            f"RUNNING (held: {STOP_IN_PROGRESS} since {_SINCE_SHOWN})",
         ),
     ],
 )
@@ -1021,8 +903,8 @@ def test_a_wrapper_that_exits_with_neither_record_is_reported_gone(
 
 def test_engine_side_arcs(tmp_path: Path) -> None:
     """An observed attempt the oracle stops after it ended gets no second stop; a held job's
-    evidence leaves at its next start; a spawn read with no `spawn.json`; a wrapper reported
-    gone with its spawn; a failed spawn named by its cause; `status` shows the evidence."""
+    evidence leaves at its next start; a wrapper reported gone with its spawn; a failed spawn
+    named by its cause; `status` shows the evidence."""
     from dsl41.runner import _LiveRun, outcome_kind
     from dsl41.runner_control import ControlServer
     from dsl41.runner_stops import Observer
@@ -1038,19 +920,6 @@ def test_engine_side_arcs(tmp_path: Path) -> None:
         facts = _adopt(engine, attempt=OTHER_ID)
         facts.spool = tmp_path / "empty"
         facts.spool.mkdir()
-        assert engine.stops.read_spool(OTHER_ID) == (None, None)
-        _write(
-            facts.spool,
-            "spawn.json",
-            {"attempt": OTHER_ID},
-            command_pgid=2**22 + 7,
-            command_start_time="t",
-            boot_id="spool-boot",
-        )
-        recorded, status = engine.stops.read_spool(OTHER_ID)
-        assert recorded is not None and status is None
-        assert engine.stops._boots[(2**22 + 7, "t")] == "spool-boot"
-        (facts.spool / "spawn.json").unlink()
         spawn = {"command_pgid": 2**22 + 7, "command_pid": 2**22 + 7, "command_start_time": "t"}
         Observer(engine.stops, OTHER_ID).wrapper_exited(spawn)
         third = "9d1f2e3c-4b5a-4c6d-8e7f-0a1b2c3d4e5f"
@@ -1086,38 +955,28 @@ def test_engine_side_arcs(tmp_path: Path) -> None:
 
 
 def test_the_ladder_kills_members_that_outlive_their_leader() -> None:
-    """Opus 3 (DL-226): under dash `sh` leads the group, and a child that ignores TERM outlives
-    it. The ladder sends the closing SIGKILL once the leader is gone while the group still
-    exists, and the engine counts a group that still exists after its ladder as alive."""
+    """Opus 3 (DL-226), for a restart's ladder off the cookie: under dash `sh` leads the group,
+    and a child that ignores TERM outlives it. The ladder sends the closing SIGKILL once the
+    leader is gone while the group still exists."""
     script = "(trap '' TERM; exec sleep 30) & wait"
     child, token = _group(["/bin/sh", "-c", script])
-    other, other_token = _group(["/bin/sh", "-c", script])
 
-    async def scenario() -> bool:
-        engine = Engine(lower_source(_JIL), clock=VirtualClock(start=T0), adapters={})
-        stops = engine.stops
-        await asyncio.sleep(0.3)  # each member has trapped TERM
-        await stops.ladder(child.pid, token, 2.0)
+    async def scenario() -> None:
+        await asyncio.sleep(0.3)  # the member has trapped TERM
+        await stop_ladder(child.pid, token, 2.0)
         child.wait(5)
         for _ in range(100):
             if not runner_adapters.group_exists(child.pid):
                 break
             await asyncio.sleep(0.05)
-        # a laddered group whose leader is gone and whose member lives has survived its stop
-        os.kill(other.pid, signal.SIGTERM)
-        other.wait(5)
-        stops._laddered.add(other.pid)
-        return stops.command_alive(other.pid, other_token)
 
     try:
-        survived = asyncio.run(scenario())
+        asyncio.run(scenario())
     finally:
-        for group in (child.pid, other.pid):
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(group, signal.SIGKILL)
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(child.pid, signal.SIGKILL)
     assert child.returncode == -signal.SIGTERM
     assert not runner_adapters.group_exists(child.pid)  # the member died of the closing SIGKILL
-    assert survived
 
 
 def test_a_dead_unreaped_leader_is_no_live_member() -> None:
@@ -1125,13 +984,13 @@ def test_a_dead_unreaped_leader_is_no_live_member() -> None:
     so a stop it took is not reported as survived."""
     child, _token = _group(["sleep", "30"])
     try:
-        assert runner_adapters.group_has_live_member(child.pid)
+        assert runner_procid.group_may_have_live_member(child.pid)
         os.kill(child.pid, signal.SIGKILL)
         for _ in range(100):
-            if not runner_adapters.group_has_live_member(child.pid):
+            if not runner_procid.group_may_have_live_member(child.pid):
                 break
             time.sleep(0.05)
-        assert not runner_adapters.group_has_live_member(child.pid)
+        assert not runner_procid.group_may_have_live_member(child.pid)
     finally:
         child.kill()
         child.wait()
@@ -1157,45 +1016,6 @@ def test_a_stop_still_queued_at_teardown_is_answered() -> None:
         return await reply
 
     assert asyncio.run(scenario()) == "STARTING"
-
-
-def test_a_restart_arms_no_record_timer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Astra M3's window is gone (spec-restart §4): no step of the restart waits on a timer.
-    A record timeout that would raise never fires: the attempt ends `engine_death`, its
-    command gets the cleanup's ladder, and the lock is released at the close."""
-    from dsl41.runner_attempts import AttemptTier
-    from dsl41.runner_ledger import acquire_run_root
-
-    run_root, dispatch = _open(tmp_path)
-    spool = Path(dispatch["spool"])
-    me = os.getpid()
-    child, child_token = _group(["sleep", "30"])
-
-    def boom(self: AttemptTier, attempt: str, generation: int) -> None:
-        raise EngineError("a stranger's record at the timeout")
-
-    monkeypatch.setattr(AttemptTier, "record_timeout", boom)
-    try:
-        _write(
-            spool,
-            "spawn.json",
-            dispatch,
-            wrapper_pid=me,
-            wrapper_start_time=runner_procid.proc_start_token(me),
-            command_pid=child.pid,
-            command_pgid=child.pid,
-            command_start_time=child_token,
-            boot_id=runner_procid.current_boot_id(),
-        )
-        _resume(run_root)
-        assert child.wait(5) == -signal.SIGTERM
-    finally:
-        if child.poll() is None:
-            child.kill()
-            child.wait()
-    [ended] = [b for _, k, b in rows(run_root) if k == "outcome"]
-    assert ended["cause"] == "engine_death"
-    acquire_run_root(run_root).release()  # the closed engine let the lock go
 
 
 def test_a_starting_engine_waits_out_a_probe_and_refuses_a_holder(tmp_path: Path) -> None:
@@ -1362,8 +1182,8 @@ def test_a_store_of_another_state_version_refuses_by_name(tmp_path: Path) -> Non
     run_root, _dispatch = _open(tmp_path)
     with closing(sqlite3.connect(run_root / "engine.db", isolation_level=None)) as db:
         db.execute("UPDATE meta SET value = '24' WHERE key = 'state_version'")
-    assert STATE_MACHINE_VERSION == 28
-    with pytest.raises(EngineError, match="state version 24, this binary runs 28"):
+    assert STATE_MACHINE_VERSION == 29
+    with pytest.raises(EngineError, match="state version 24, this binary runs 29"):
         _resume(run_root)
 
 
@@ -1464,207 +1284,6 @@ def test_a_record_written_before_the_observation_ends_the_attempt_natural(
     assert [
         b["plan"] for _, k, b in rows(run_root) if k == "follow_up" and b["event"] == "plan"
     ] == ["complete"]
-
-
-@pytest.mark.parametrize("group", ["none", "dead", "leader", "member", "stranger", "survivor"])
-def test_a_restart_finishes_the_ladder_of_a_closing_attempt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, group: str
-) -> None:
-    """Astra R3-M1, R4-M2: an attempt whose outcome was committed while its ladder ran stays
-    open; the restart finishes that ladder before step 6 performs the plan. No group, or a
-    dead one, closes it at once; a live leader with its recorded start token gets the whole
-    ladder. Members whose leader is gone, and a process in that group with another start
-    token, may be a stranger's: they get no signal, and the attempt stays open and held, its
-    rerun not launched. So does a group that outlives the whole ladder."""
-    from store_surgery import append
-
-    from dsl41 import runner_stops
-
-    run_root, dispatch = _open(tmp_path)
-    run_id, spool = dispatch["attempt"], Path(dispatch["spool"])
-    sent: list[tuple[int, int]] = []
-    real_killpg = runner_procid.killpg_quiet
-
-    def recorded(pgid: int, sig: int) -> None:
-        sent.append((pgid, sig))
-        real_killpg(pgid, sig)
-
-    monkeypatch.setattr(runner_procid, "killpg_quiet", recorded)
-    child: subprocess.Popen[bytes] | None = None
-    if group != "none":
-        if group == "member":  # a shell leads, and its child ignores TERM
-            child, token = _group(["/bin/sh", "-c", "(trap '' TERM; exec sleep 30) & wait"])
-        else:  # the command alone in its group
-            child, token = _group(["sleep", "30"])
-        time.sleep(0.2)
-        if group in ("dead", "member"):
-            child.send_signal(signal.SIGKILL)
-            child.wait()
-        _write(
-            spool,
-            "spawn.json",
-            dispatch,
-            command_pid=child.pid,
-            command_pgid=child.pid,
-            command_start_time="another start" if group == "stranger" else token,
-            boot_id=runner_procid.current_boot_id(),
-        )
-    if group == "survivor":
-        monkeypatch.setattr(runner_stops, "group_has_live_member", lambda _pgid: True)
-    body = {"attempt": run_id, "job": "j", "run_number": 1, "status": {}, "at": T0.isoformat()}
-    append(
-        run_root,
-        "outcome",
-        {**body, "outcome": "stopped", "cause": "engine_stop", "ladder": "running"},
-        at=T0,
-    )
-    replacement = {
-        "step": "dispatch",
-        "attempt": OTHER_ID,
-        "ordinal": 2,
-        "env": {"DSL41_SCHEDULED_AT": T0.isoformat()},
-        "after": "x",
-    }
-    plan = {"event": "plan", "attempt": run_id, "job": "j", "run_number": 1, "plan": "rerun"}
-    append(run_root, "follow_up", {**plan, "steps": [replacement]}, at=T0)
-    try:
-        engine = _resume(run_root)
-        alive = child is not None and runner_adapters.group_has_live_member(child.pid)
-    finally:
-        if child is not None:
-            with contextlib.suppress(OSError):  # a group already gone
-                os.killpg(child.pid, signal.SIGKILL)
-            child.wait()
-    kinds = [(k, b.get("event")) for _, k, b in rows(run_root)]
-    closed = ("follow_up", "ladder_done") in kinds
-    dispatches = [b["ordinal"] for _, k, b in rows(run_root) if k == "dispatch"]
-    held = group in ("member", "stranger", "survivor")
-    assert (closed, dispatches) == ((False, [1]) if held else (True, [1, 2]))
-    assert (engine.blocked("j") == run_id) is held
-    assert (run_id in engine.attempts.unsettled()) is held
-    if group in ("member", "stranger"):  # not provably ours: nothing sent, still alive
-        assert sent == [] and alive
-    if group == "leader":
-        assert child is not None and sent[0] == (child.pid, signal.SIGTERM)
-
-
-def test_a_held_group_keeps_its_job_s_starts_back_until_it_is_gone(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Astra R4-M3's guard on every path: a start owed by a restart waits while its job's
-    group is held; a second held attempt of the job keeps it waiting; a stopping attempt whose
-    group is gone has its record timeout read again; a recovering engine defers what it
-    releases, a draining one leaves the starts to the restart's pending records, and a plan
-    of another attempt of the job goes once the job is free. A look that raises stops the loop; a
-    process listing that fails proves nothing gone."""
-    from dsl41.engine_charts import DrainRequest
-    from dsl41.runner import Deferred, _Plan
-    from dsl41.runner_stops import GROUP_POLL_S
-
-    spawn = {"command_pgid": 2**22 + 7, "command_pid": 2**22 + 7, "command_start_time": "t"}
-    third = "9d1f2e3c-4b5a-4c6d-8e7f-0a1b2c3d4e5f"
-
-    async def scenario() -> None:
-        engine = _engine(tmp_path)
-        engine.inject(Event(at=T0, kind="STARTJOB", payload={"job": "j"}))
-        await engine.run_until_quiescent(T0)
-        _adopt(engine)
-        engine.attempts.spawn_recorded(RUN_ID, spawn)
-        engine.attempts.stop(RUN_ID, "engine_stop")  # STOPPING; its ladder sends nothing
-        await asyncio.sleep(0.05)
-        engine.stops.command_survived(RUN_ID)
-        # a second held attempt of the job, one a restart found (any unsettled one would do)
-        _held_closing(engine, OTHER_ID, "j", 2**22 + 7)
-        assert engine.blocked("j") in (RUN_ID, OTHER_ID)
-        owed = Deferred("j", 1)
-        engine._discharge(owed)
-        assert engine._held_starts == [owed]
-        engine._plans[third] = _Plan(third, "j", 1, [], 0)
-        engine._waiting_plans.add(third)
-        engine.group_gone(RUN_ID)  # read again; OTHER_ID still holds the job
-        assert engine.attempts.state(RUN_ID) == "ENDED"
-        assert engine._held_starts == [owed] and third in engine._waiting_plans
-        engine.recovery = lambda: None
-        engine.group_gone(OTHER_ID)
-        # RUN_ID's rerun waited for OTHER_ID's group; the owed start waits for RUN_ID to settle
-        assert [d.plan for d in engine._deferred] == [RUN_ID] and engine._held_starts == [owed]
-        engine._discharge(engine._deferred.pop(0))  # the rerun goes, so RUN_ID settles
-        assert engine._deferred == [owed] and engine._held_starts == []
-        assert third not in engine._plans
-        engine.recovery = None
-        engine._held_starts.append(owed)
-        engine.hold_group(third, 2**22 + 7)
-        engine._facts[third] = AttemptFacts(
-            third, "j", 1, 1, Path("/nonexistent"), env={"DSL41_SCHEDULED_AT": T0.isoformat()}
-        )
-        engine.lifecycle.stop_requested(DrainRequest(time.monotonic(), 0.1, 0.1))
-        engine.held_groups.clear()
-        engine._release("j")
-        assert engine._held_starts == [owed]  # the restart launches it
-        engine.hold_group(third, 2**22 + 7)
-        fourth = "1e2d3c4b-5a69-4788-9a0b-c1d2e3f4a5b6"
-        _held_closing(engine, fourth, "k", 2**22 + 7)  # its hold plan done while the group lives
-        engine._forget_if_over(fourth)
-        assert engine.blocked("k") == fourth  # kept: its group is still held
-
-        def broken(_pgid: int) -> bool:
-            raise OSError("ps")
-
-        monkeypatch.setattr("dsl41.runner_stops.group_has_live_member", broken)
-        await asyncio.sleep(GROUP_POLL_S + 0.1)
-        assert isinstance(engine.fault, OSError)
-        await engine.shutdown()
-        assert engine.journal is not None
-        engine.journal.close()
-
-    asyncio.run(scenario())
-    failing = subprocess.CompletedProcess(["ps"], 1, stdout="", stderr="")
-    monkeypatch.setattr(runner_adapters.subprocess, "run", lambda *_a, **_k: failing)
-    monkeypatch.setattr(runner_adapters, "sys", SimpleNamespace(platform="darwin"))  # `ps`
-    assert runner_adapters.group_has_live_member(2**22 + 7)
-
-
-def test_a_replacement_waits_for_the_ladder_of_the_attempt_it_replaces(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Astra R3-M1 live: the attempt ends while its ladder still runs, so its outcome is
-    committed with `ladder: running` and its rerun waits. The ladder's end closes the attempt
-    (`ladder_done`), and only then is attempt 2 dispatched. Task completion alone releases
-    nothing before the done callback takes those effects (DL-433)."""
-    run_root = tmp_path / "run"
-    spawn = {"command_pgid": 2**22 + 7, "command_pid": 2**22 + 7, "command_start_time": "t"}
-
-    async def scenario() -> None:
-        engine = _engine(tmp_path)
-        engine.inject(Event(at=T0, kind="STARTJOB", payload={"job": "j"}))
-        await engine.run_until_quiescent(T0)
-        _adopt(engine)
-        tier = engine.attempts
-        done = tier._ladder_done
-        callbacks: list[tuple[str, asyncio.Task[None]]] = []
-        monkeypatch.setattr(tier, "_ladder_done", lambda one, task: callbacks.append((one, task)))
-        engine.attempts.spawn_recorded(RUN_ID, spawn)
-        engine.attempts.stop(RUN_ID, "update_stop")  # its ladder is a task not yet run
-        engine.attempts.wrapper_exited(RUN_ID, spawn)  # the end lands while the ladder runs
-        assert RUN_ID in engine._waiting_plans
-        task = tier.ladder_task(RUN_ID)
-        assert task is not None
-        await task
-        assert callbacks == [(RUN_ID, task)] and task.done() and tier.ladder_running(RUN_ID)
-        engine.perform_plan(RUN_ID)
-        assert RUN_ID in engine._waiting_plans and tier.knows(RUN_ID)
-        assert not any(k == "dispatch" and b.get("ordinal") == 2 for _, k, b in rows(run_root))
-        done(*callbacks.pop())
-        assert RUN_ID not in engine._waiting_plans
-        await engine.shutdown()
-        assert engine.journal is not None
-        engine.journal.close()
-
-    asyncio.run(scenario())
-    order = [(k, b.get("event") or b.get("ordinal")) for _, k, b in rows(run_root) if k != "input"]
-    assert order.index(("follow_up", "ladder_done")) < order.index(("dispatch", 2))
-    [outcome] = [b for _, k, b in rows(run_root) if k == "outcome"]
-    assert outcome["ladder"] == "running"
 
 
 def test_a_cancel_while_the_wrapper_is_created_reports_nothing(

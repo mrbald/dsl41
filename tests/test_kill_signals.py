@@ -7,8 +7,7 @@ import json
 import os
 import signal
 import sys
-import time
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -254,17 +253,15 @@ def test_kill_provenance_is_transient_and_first_emission_wins():
 def test_cli_kill_signals_end_to_end(
     short_root, monkeypatch, policy, override, first, owned_processes
 ):
+    """DL-462, DL-576: a KILLJOB's list, the policy's or the command's own, goes to the
+    wrapper as its `kill` line, and the wrapper sends it to the command's group five seconds
+    apart. The engine sends no signal itself; the record is `terminated / kill requested`
+    with the KILL inside `observed`, the outcome's cause is `oracle_kill`, and the job is
+    TERMINATED."""
     command, ready, log = signal_command(short_root)
-    sent = []
+    sent: list[int] = []
     for name in ("signal_ours", "killpg_quiet"):
-        original = getattr(runner_procid, name)
-
-        def observe(*args, _original=original, _name=name, **kwargs):
-            sig = args[2] if _name == "signal_ours" else args[1]
-            sent.append((int(sig), time.monotonic()))
-            return _original(*args, **kwargs)
-
-        monkeypatch.setattr(runner_procid, name, observe)
+        monkeypatch.setattr(runner_procid, name, lambda *args, **_kw: sent.append(args[-1]))
 
     async def scenario():
         root = short_root / "run"
@@ -288,6 +285,7 @@ def test_cli_kill_signals_end_to_end(
             ]
             if override is not None:
                 args += ["-k", override]
+            asked = datetime.now(UTC)
             cli = await asyncio.create_subprocess_exec(
                 *args,
                 stdout=asyncio.subprocess.PIPE,
@@ -297,17 +295,21 @@ def test_cli_kill_signals_end_to_end(
             assert cli.returncode == 0, output.decode()
             spool = root / "runs/j.1/1/status.json"
             await _until(spool.exists)
-            assert json.loads(spool.read_text())["signal"] == 9
-            if first != 9:
-                await _until(lambda: log.exists() and log.read_text().splitlines())
+            status = json.loads(spool.read_text())
+            assert (status["outcome"], status["cause"]) == ("terminated", "kill requested")
+            assert status["observed"] == {"outcome": "signaled", "signal": 9}
             received = log.read_text().splitlines() if log.exists() else []
             assert received == ([] if first == 9 else [str(first)])
-            if first != 9:
-                beginning = min(at for sig, at in sent if sig == first)
-                ending = min(at for sig, at in sent if sig == 9)
-                assert ending - beginning >= 5
+            if first != 9:  # the KILL came five seconds after the first signal at the earliest
+                ended = datetime.fromisoformat(status["ended_at"])
+                assert (ended - asked).total_seconds() >= 5
+            await _until(lambda: bool(_outcomes(root)))
+            assert [(o["outcome"], o["cause"]) for o in _outcomes(root)] == [
+                ("stopped", "oracle_kill")
+            ]
             assert engine.profile.kill_signals == policy
             assert engine.oracle.store.job["j"].status == "TERMINATED"
+            assert sent == []  # the engine signalled nothing
         finally:
             try:
                 await server.close()
@@ -317,8 +319,16 @@ def test_cli_kill_signals_end_to_end(
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("stop", ["engine_stop", "drain", "parent_loss", "leftover", "status"])
+def _outcomes(root: Path) -> list[dict]:
+    from store_surgery import rows
+
+    return [body for _, kind, body in rows(root) if kind == "outcome"]
+
+
+@pytest.mark.parametrize("stop", ["engine_stop", "drain", "parent_loss", "status"])
 def test_non_killjob_stops_keep_term(short_root, stop, owned_processes):
+    """DL-576: every stop but a KILLJOB closes the wrapper's pipe, and the wrapper sends TERM,
+    whatever `kill_signals` says."""
     command, ready, log = signal_command(short_root, exits=(15,))
 
     async def scenario():
@@ -344,7 +354,7 @@ def test_non_killjob_stops_keep_term(short_root, stop, owned_processes):
                 await engine.request_stop()
             elif stop == "parent_loss":
                 facts.launch.release()
-            elif stop == "status":
+            else:
                 engine.inject(
                     Event(
                         at=engine.clock.now(),
@@ -352,10 +362,6 @@ def test_non_killjob_stops_keep_term(short_root, stop, owned_processes):
                         payload={"job": "j", "status": "TERMINATED"},
                     )
                 )
-            else:
-                await _until(lambda: engine.attempt_view("j")["state"] == "RUNNING")
-                spawn = json.loads((facts.spool / "spawn.json").read_text())
-                await engine.stops.ladder(spawn["command_pgid"], spawn["command_start_time"], 0.5)
             await _until(lambda: log.exists() and log.read_text().splitlines() == ["15"])
             assert log.read_text().splitlines() == ["15"]
         finally:

@@ -854,16 +854,18 @@ they do not request an automatic replacement (DL-429).
 [SEM-14](autosys-semantics.md#sem-14--box_terminator--job_terminator-vc) defines terminator cascades.
 
 KILLJOB, `term_run_time` and terminator kills send INT, then KILL five seconds
-later if a verified target remains (DL-462). The operator can set the ordered
-`engine.kill_signals` list; it must end in KILL.
+later while the command's group has a live member (DL-462). The command's wrapper
+sends them to the group; the engine writes it the list (DL-576). The operator can set
+the ordered `engine.kill_signals` list; it must end in KILL and holds at most 64 signals.
 `dsl41 sendevent KILLJOB -J job -k 9 --socket PATH` overrides one command and its causal kills.
-Engine stop, drain, parent loss, leftover cleanup, CHANGE_STATUS terminal statuses,
+A list of more than 64 signals is refused, in the configuration and in the request.
+Engine stop, drain, parent loss, a restart's cleanup, CHANGE_STATUS terminal statuses,
 update stops and the stop before a replacement after an injected INACTIVE keep TERM, grace, KILL.
 Your signal cleanup must finish before the next rung.
-A kill before launch starts no command. Once the wrapper has its spec,
-KILLJOB waits for its spawn record and uses the selected ladder. A broken
-wrapper that never records its launch can hold the attempt until the drain
-deadline; see [the attempt limits](blocks/attempts.md#gaps-found).
+A kill before launch starts no command. Once the wrapper has its spec, it gets the stop
+whether or not it has written its spawn record. A wrapper stuck before it starts the
+command holds the attempt until it exits; a drain then ends at its deadline with an unclean
+shutdown, see [the attempt limits](blocks/attempts.md#gaps-found).
 A stop already recorded remains an interruption even if the command catches a signal and exits 0.
 It does not become a successful completion that releases successors.
 A command that ended naturally before the stop follows its real outcome through
@@ -888,7 +890,8 @@ A removed job, an oracle kill or a run the oracle already ended gets no replacem
 A replacement does not report a failure to the oracle, fail its box or fire a successor condition.
 Held FAILURE is a real status; dependent failure conditions can observe it.
 The engine starts no next attempt or run while the job's previous attempt remains unsettled.
-A failed process scan or surviving process keeps cleanup held and polled; it is not record quarantine.
+A restart that cannot confirm it ended what the engine that died left writes one line in the log;
+nothing is held or polled, and the attempt follows its follow-up rule. It is not record quarantine.
 The [status response](control-protocol.md#status-job) shows `attempt` and `interrupted` evidence.
 
 | Bound | Default | Where the operator sets it |
@@ -943,17 +946,16 @@ Ticks and timers wait for the wall to catch up, with no bound. `status` shows
 `clock_hold`, and `dsl41 query status` prints the hold.
 
 Keep the inherited `DSL41_COOKIE` when launching helpers.
-On Linux, the engine finds live members of the recorded process group and readable processes
+A stop reaches the command's process group: its wrapper signals the group (DL-576).
+A helper that leaves the group gets no stop signal, and nothing is looked for after the
+command ends: a helper it leaves behind runs on with no warning, and the job's next run can
+start beside it.
+On Linux, a restart and a wrapper lost while the engine runs find readable processes
 carrying the attempt's cookie, including helpers that call `setsid` (DL-431, DL-436).
-This scan works with or without pidfd support.
 A helper outside the group that drops the cookie, becomes unreadable or changes uid can escape it.
-Off Linux, the process group and validated leader identity decide.
 The job must stop its own helpers; the unit's control group is the stronger final boundary.
 The [wrapper's cookie contract](wrapper-protocol.md#dsl41_cookie-env-variable--the-process-cookie-an-addition)
 defines the limits.
-The `process-leak` [semantic switch](runner-design.md#8a-semantic-switches) decides whether
-processes left after a natural exit are stopped or left running with a warning.
-Failed scans and survivors under cleanup block another launch.
 
 The authority for DL-205, DL-390, DL-394, DL-401, DL-416 and the supervisor,
 deadman, forced-maintenance, `supervisor-protocol.md` and `site-package.md` references is [DL-424](decision-log.md).

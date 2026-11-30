@@ -8,8 +8,8 @@ from an empty log (DL-566). An application that finishes while the engine drains
 watch: the restart dispatches the replacement (DL-565).
 
 The scenarios run on the virtual clock with `test_engine_stops_cookie`'s process stand-ins. The
-update waits for `j`, a changed command whose stop sequence the test parks and ends
-(`test_update_atomic._Ladders`); `w` is a file watch on a file that appears only where a test
+update waits for `j`, a changed command whose stand-in wrapper records its end when the test
+says, which ends the stop (DL-576); `w` is a file watch on a file that appears only where a test
 writes it. Each `Engine._launch` is counted, and each line of `watch.jsonl` is one poll.
 """
 
@@ -25,8 +25,8 @@ from reload_fixtures import prepare_estate, write_config
 from store_surgery import rows
 from store_surgery import update as rewrite
 from test_engine_stops_cookie import PGID, T0, _Procs
-from test_update_atomic import _Ladders, _update_steps
-from test_update_owned_processes import _crash, _observed, _started, _teardown
+from test_update_atomic import _update_steps
+from test_update_owned_processes import _crash, _observed, _stopping
 from test_update_settlement import SIGNALED, _close, _jil, _plan, _request
 
 from dsl41 import main_config as main
@@ -207,8 +207,6 @@ async def _admitted_then_killed(
     """`j` and `w` run (and `v`, a watch the update does not name, with `unnamed`); an update
     that changes `j` and `w` is admitted, `during` is fed while it waits for `j`'s stop, and
     the engine dies. Answers each job's attempt id."""
-    ladders = _Ladders(monkeypatch)
-    ladders.alive.add(PGID)
     extra = _watch(tmp_path, "v") if unnamed else ""
     engine = _start(tmp_path, _jil({"j": "sleep 30"}) + _watch(tmp_path) + extra, existence)
     jobs = ("j", "w", "v") if unnamed else ("j", "w")
@@ -226,7 +224,7 @@ async def _admitted_then_killed(
     for event in during:
         engine.inject(event)
     await engine.run_until_quiescent(T0)
-    await _started(ladders, PGID)
+    await _stopping(engine, attempt)
     assert engine.update.stopping and engine.config_rev == 1
     await _crash(engine)
     return attempts
@@ -241,11 +239,10 @@ async def _restart(
     apply: bool,
     existence: str = "stable",
 ) -> list[object]:
-    """Restart at `at`; once the loop has taken its first look at the update, either end `j`'s
-    stop sequence and let the update apply, or kill the engine again. Answers what held after
-    the first look and, with `apply`, after the application."""
-    ladders = _Ladders(monkeypatch)
-    ladders.alive.add(PGID)
+    """Restart at `at`; the catch-up observes `j`, which ended with the engine, so the loop's
+    first look at the update applies it (DL-576). With `apply` the loop then runs on, else the
+    engine is killed again. Answers what held after the first look and, with `apply`, after the
+    application."""
     _steps, first = _update_steps(monkeypatch)
     seen: list[object] = []
     engine = await _resume(tmp_path, at, existence)
@@ -258,14 +255,12 @@ async def _restart(
                 loop.cancel()
                 await _crash(engine)
                 return seen
-            await ladders.running(PGID)
-            await ladders.end(engine, attempts["j"], PGID)
             await loop
         await engine.run_until_quiescent(at)
         seen.append((engine.update.stopping, engine.config_rev, sorted(engine.live_jobs())))
     finally:
         if apply:
-            _teardown(engine, ladders)
+            engine.stops.cancel_all()
             await engine.shutdown()
             _close(engine)
     return seen
@@ -274,25 +269,23 @@ async def _restart(
 # ---------------------------------------------------------------- a restart while the update waits
 
 
-def test_a_held_watch_is_not_launched_across_restarts_and_is_taken_up_once_after_the_application(
+def test_a_held_watch_is_not_launched_across_a_restart_and_is_taken_up_once_after_the_application(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """DL-526, DL-432, DL-566: the engine dies while an update that changes `j` and `w` waits
-    for `j`'s stop, and restarts twice while it still waits. No restart launches `w` or lets it
-    poll before the application. After it, `w` is replaced once: its attempt is closed with plan
-    `rerun`, and one new attempt of its run is launched under the applied definition;
-    `config applied` names it `rerun`."""
+    for `j`'s stop. The restart neither launches `w` nor lets it poll before the application,
+    which its first look makes: `j` ended with the engine. After it, `w` is replaced once: its
+    attempt is closed with plan `rerun`, and one new attempt of its run is launched under the
+    applied definition; `config applied` names it `rerun`."""
     _Procs(monkeypatch)
     attempts = asyncio.run(_admitted_then_killed(tmp_path, monkeypatch))
     polls = _polls(tmp_path)
     launches = _launches(monkeypatch)
     probe = _at_application(monkeypatch, tmp_path)
-    first = T0 + timedelta(minutes=2)
-    second = T0 + timedelta(minutes=4)
-    seen = asyncio.run(_restart(tmp_path, monkeypatch, attempts, first, apply=False))
-    seen.append(list(launches))
-    seen += asyncio.run(_restart(tmp_path, monkeypatch, attempts, second, apply=True))
-    assert seen == [(True, 1, []), [], (True, 1, []), (False, 2, ["j", "w"])]
+    seen = asyncio.run(
+        _restart(tmp_path, monkeypatch, attempts, T0 + timedelta(minutes=2), apply=True)
+    )
+    assert seen[-1] == (False, 2, ["j", "w"])
     assert probe["polls"] == polls
     journal = _journal(tmp_path)
     _at, applied = _applied(journal)
@@ -324,7 +317,7 @@ def test_a_watch_only_the_stop_list_names_is_held_after_a_restart_and_taken_up_o
     seen = asyncio.run(
         _restart(tmp_path, monkeypatch, attempts, T0 + timedelta(minutes=2), apply=True)
     )
-    assert seen == [(True, 1, []), (False, 2, ["j", "w"])]
+    assert seen[-1] == (False, 2, ["j", "w"])
     assert probe["polls"] == polls
     journal = _journal(tmp_path)
     _at, applied = _applied(journal)
@@ -374,8 +367,6 @@ def test_a_watch_only_the_filter_holds_is_held_after_a_restart_and_taken_up_once
         }
 
     async def first() -> None:
-        ladders = _Ladders(monkeypatch)
-        ladders.alive.add(PGID)
         text = _jil({"j": "sleep 30"}) + _watch(tmp_path)
         estate = prepare_estate(_estate(tmp_path, text, "stable"))
         engine = start_run(
@@ -413,8 +404,6 @@ def test_a_watch_only_the_filter_holds_is_held_after_a_restart_and_taken_up_once
                     await loop
         finally:
             monkeypatch.setattr(Engine, "_admit_and_apply", real)
-            for task in engine.attempts.running_ladders():
-                task.cancel()
             await engine.shutdown()
             _close(engine)
 
@@ -428,8 +417,6 @@ def test_a_watch_only_the_filter_holds_is_held_after_a_restart_and_taken_up_once
     probe = _at_application(monkeypatch, tmp_path)
 
     async def restart() -> None:
-        ladders = _Ladders(monkeypatch)
-        ladders.alive.add(PGID)
         _steps, looked = _update_steps(monkeypatch)
         engine = await resume_run(
             prepare_estate(tmp_path / "estate").catalog,
@@ -443,22 +430,17 @@ def test_a_watch_only_the_filter_holds_is_held_after_a_restart_and_taken_up_once
         try:
             async with asyncio.timeout(TIMEOUT_S):  # a guard against a hang only
                 await looked.wait()
-                seen["looked"] = (engine.update.stopping, sorted(engine.live_jobs()))
-                seen["launches"] = list(launches)
-                await ladders.running(PGID)
-                await ladders.end(engine, seen["j"], PGID)
                 await applied
             live = engine._live.get("w")
             seen["live"] = None if live is None else (live.run_number, live.attempt)
         finally:
-            _teardown(engine, ladders)
+            engine.stops.cancel_all()
             loop.cancel()
             await asyncio.gather(loop, return_exceptions=True)
             await engine.shutdown()
             _close(engine)
 
     asyncio.run(restart())
-    assert seen["looked"] == (True, []) and seen["launches"] == []
     assert probe["polls"] == seen["polls"]
     journal = _journal(tmp_path)
     _at, body = _applied(journal)
@@ -512,7 +494,7 @@ def test_a_restart_classifies_a_named_watchs_evidence_before_it_holds_the_watch(
     seen = asyncio.run(
         _restart(tmp_path, monkeypatch, attempts, at, apply=True, existence=existence)
     )
-    assert seen == [(True, 1, []), (False, 2, ["j"])]
+    assert seen[-1] == (False, 2, ["j"])  # the first look applies: j ended with the engine
     assert [launch for launch in launches if launch[0] == "w"] == []
     journal = _journal(tmp_path)
     applied, body = _applied(journal)
@@ -542,15 +524,16 @@ def test_a_restart_classifies_a_named_watchs_evidence_before_it_holds_the_watch(
 def test_a_watch_of_a_job_the_update_does_not_name_is_resumed_at_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """DL-526, DL-522: only named jobs wait. `v`, a running watch the update does not name, is taken up
-    by the restart's catch-up under its own attempt id, before the application."""
+    """DL-526, DL-522: only named jobs wait. `v`, a running watch the update does not name, is
+    taken up by the restart's catch-up under its own attempt id; the first look then applies
+    the update, `j` having ended with the engine (DL-576)."""
     _Procs(monkeypatch)
     attempts = asyncio.run(_admitted_then_killed(tmp_path, monkeypatch, unnamed=True))
     launches = _launches(monkeypatch)
     at = T0 + timedelta(minutes=2)
     seen = asyncio.run(_restart(tmp_path, monkeypatch, attempts, at, apply=False))
     [(stopping, rev, live)] = seen
-    assert stopping and rev == 1 and "v" in live
+    assert not stopping and rev == 2 and "v" in live
     assert [launch[:3] for launch in launches if launch[0] == "v"] == [("v", 1, attempts["v"])]
 
 
@@ -568,8 +551,6 @@ async def _live_update(
     with `newer-run`, `w` is killed and started again while the update waits. Answers `w`'s
     attempt id, its row and the live jobs after the application, and the launches of `w` after
     the admission."""
-    ladders = _Ladders(monkeypatch)
-    ladders.alive.add(PGID)
     limit = "term_run_time: 1\n" if case == "deadline" else ""
     engine = _start(tmp_path, _jil({"j": "sleep 30"}) + _watch(tmp_path, extra=limit), "stable")
     seen: dict[str, Any] = {}
@@ -590,13 +571,11 @@ async def _live_update(
         _estate(tmp_path, _jil({"j": "sleep 31"}) + new, "stable")
         answer = await _request(engine, _plan(engine, tmp_path))
         assert isinstance(answer.decision, Admitted) and answer.decision.stop_set == ("j", "w")
-        await _started(ladders, PGID)
+        await _stopping(engine, attempt)
         del launches[:]
         if case == "newer-run":
             for kind in ("KILLJOB", "FORCE_STARTJOB"):
                 engine.inject(Event(at=T0, kind=kind, payload={"job": "w"}))
-        engine.attempts.status_recorded(attempt, SIGNALED)
-        wrapper.cancel()
         await engine.run_until_quiescent(T0)
         assert engine.update.stopping
         if case == "deadline":
@@ -604,8 +583,8 @@ async def _live_update(
             assert due is not None and due > T0
             await engine.clock.wait_until(due)  # the stop ends at the deadline's instant
             seen["due"] = engine.oracle.store.job["w"].status
-        async with asyncio.timeout(30):  # a guard against a hang only
-            await ladders.end(engine, attempt, PGID)
+        engine.attempts.status_recorded(attempt, SIGNALED)
+        wrapper.cancel()
         await engine.run_until_quiescent(engine.clock.now())
         assert not engine.update.stopping and engine.config_rev == 2
         row = engine.oracle.store.job.get("w")
@@ -614,7 +593,7 @@ async def _live_update(
         seen["live"] = None if live is None else (live.run_number, live.attempt)
         seen["launches"] = [launch for launch in launches if launch[0] == "w"]
     finally:
-        _teardown(engine, ladders)
+        engine.stops.cancel_all()
         await engine.shutdown()
         _close(engine)
     return seen
@@ -699,8 +678,6 @@ async def _drained_update(
     begins. Answers the attempt ids, the lifecycle and `w`'s launches at each decision of
     `Engine.resume_cancelled`, what holds at each step, and the launches after the drain
     began."""
-    ladders = _Ladders(monkeypatch)
-    ladders.alive |= {PGID, OTHER_PGID}
     limit = "term_run_time: 1\n" if case == "deadline" else ""
     unnamed = _watch(tmp_path, "v")
     engine = _start(
@@ -734,10 +711,10 @@ async def _drained_update(
         _estate(tmp_path, _jil({"j": "sleep 31", "k": "sleep 30"}) + new + unnamed, "stable")
         answer = await _request(engine, _plan(engine, tmp_path))
         assert isinstance(answer.decision, Admitted) and answer.decision.stop_set == ("j", "w")
-        await _started(ladders, PGID)
+        await _stopping(engine, attempt)
         stop = engine.request_stop()
         await engine.run_until_quiescent(T0)
-        await _started(ladders, OTHER_PGID)
+        await _stopping(engine, other)
         seen["draining"] = (stop.result(), engine.update.stopping, sorted(engine.live_jobs()))
         del launches[:]
         if case == "deadline":
@@ -747,8 +724,6 @@ async def _drained_update(
             seen["due"] = engine.oracle.store.job["w"].status
         engine.attempts.status_recorded(attempt, SIGNALED)
         wrapper.cancel()
-        async with asyncio.timeout(30):  # a guard against a hang only
-            await ladders.end(engine, attempt, PGID)
         await engine.run_until_quiescent(engine.clock.now())
         row = engine.oracle.store.job.get("w")
         seen["applied"] = (
@@ -758,13 +733,9 @@ async def _drained_update(
             sorted(engine.live_jobs()),
             None if row is None else (row.status, row.run_number),
         )
-        engine.attempts.status_recorded(other, SIGNALED)
-        other_wrapper.cancel()
-        # the wrapper's task is collected while the drain still waits for `k`'s stop
+        other_wrapper.cancel()  # the wrapper's task is collected first, then its record lands
         await engine.run_until_quiescent(engine.clock.now())
-        assert engine.lifecycle.state == "DRAINING" and "k" not in engine.live_jobs()
-        async with asyncio.timeout(30):  # a guard against a hang only
-            await ladders.end(engine, other, OTHER_PGID)
+        engine.attempts.status_recorded(other, SIGNALED)
         await engine.run_until_quiescent(engine.clock.now())
         seen["stopped"] = (
             engine.lifecycle.state,
@@ -776,7 +747,7 @@ async def _drained_update(
         seen["stops"] = {job: o.stop for job in ("v", "w") if (o := opened.get(seen[job]))}
         seen["launches"] = list(launches)
     finally:
-        _teardown(engine, ladders)
+        engine.stops.cancel_all()
         await engine.shutdown()
         _close(engine)
     return seen
