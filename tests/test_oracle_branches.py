@@ -526,9 +526,10 @@ def test_pr09_an_injected_timer_without_a_check_is_a_start_attempt() -> None:
 
 
 def test_sem08_a_restore_takes_the_carried_globals_and_seeds_no_declared_one() -> None:
-    """SEM-08: declared globals seed genesis only. A global the carried rows hold keeps its
+    """SEM-08: a restore seeds no declared global. A global the carried rows hold keeps its
     value over the catalog's `insert_global`; one the carried rows lack stays absent, as the
-    live engine that deleted it, or that an update declared it to, holds it."""
+    live engine that deleted it holds it. An update's seed rides in the carried rows instead
+    (DL-579)."""
     catalog = lower_source("insert_global: G\nvalue: declared\n\ninsert_global: H\nvalue: h\n")
     carried = CarriedRows(globals_={"G": GlobalRuntime(value="carried")}, now=T0)
     o = Oracle(catalog, carried=carried)

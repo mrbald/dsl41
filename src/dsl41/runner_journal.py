@@ -56,7 +56,7 @@ from typing import TYPE_CHECKING, Any, Final
 
 from dsl41.canon import CanonError, canonical_bytes, decode, hash_over, is_wire_int, naive_utc
 from dsl41.engine_charts import UPDATE_STOP
-from dsl41.oracle import Oracle, update_wakes
+from dsl41.oracle import Oracle, update_seeds, update_wakes
 from dsl41.oracle_state import CarriedRows, Event, TraceEntry
 from dsl41.runner_admission import (
     RUN_NUMBER_END,
@@ -627,11 +627,13 @@ def wire_record(record: Record) -> dict[str, Any] | None:
         return {"rec": kind, **body}
     if kind == "config" and body.get("event") == "applied":
         # the segment's own keys: an update's application details stay in the store, but for the
-        # attempts it owes, which a replay of the segment makes (DL-564)
+        # attempts it owes and the globals it sets, which a replay of the segment makes (DL-564,
+        # DL-579)
         segment: dict[str, Any] = {"rec": "segment"}
         segment |= {key: body[key] for key in SEGMENT_KEYS if key in body}
-        if body.get("woken"):
-            segment["woken"] = list(body["woken"])
+        for key in ("woken", "seeded"):
+            if body.get(key):
+                segment[key] = list(body[key])
         return segment
     return None
 
@@ -1035,7 +1037,8 @@ def _canon_ready(value: object) -> Any:
 def oracle_rows(oracle: Oracle) -> dict[str, Any]:
     """The oracle's runtime state as the snapshot holds it: every row, the timers in `(due,
     token)` order, the three scalars no row holds, and what an update leaves behind it: the
-    tombstones of removed jobs, the queue scan owed to the next input, and the definitions of
+    tombstones of removed jobs, the queue scan, the attempts and the global seeds owed to the
+    next input, and the definitions of
     the ghost resources; and the last revision of each deleted global. `Oracle(catalog, carried=...)` installs it back (`restore_oracle`)."""
     store = oracle.store
     rows = CarriedRows(
@@ -1049,12 +1052,14 @@ def oracle_rows(oracle: Oracle) -> dict[str, Any]:
         global_tombstones=dict(store.global_tombstones),
         wake_owed=oracle._wake_owed,
         woken=dict(oracle._woken),
+        seeded=dict(oracle._seeded),
         ghosts=oracle.ghost_resources(),
         now=oracle._now,
     )
     # the owed attempts' key is written only while one is owed, so a snapshot owing none reads
-    # on a build that does not know it (DL-564); the deleted globals' key likewise (SEM-08)
-    empty = {key for key in ("woken", "global_tombstones") if not getattr(rows, key)}
+    # on a build that does not know it (DL-564); the deleted globals' key and the owed seeds'
+    # likewise (SEM-08, DL-579)
+    empty = {key for key in ("woken", "seeded", "global_tombstones") if not getattr(rows, key)}
     dumped = _canon_ready(rows.model_dump(exclude=empty or None))
     assert isinstance(dumped, dict)
     return dumped
@@ -1907,10 +1912,15 @@ def apply_configuration(
     update applied it (`Oracle.replace_catalog`): replay meets the swap where the update's
     `config applied` record stands, between the same two inputs. The attempts the swap owes are
     the segment's `woken` names, never derived from the catalogs; a segment without the key owes
-    none (DL-564). Answers the jobs it removed, a retyped one included."""
-    woken = update_wakes(segment.get("woken") or (), int(segment["rev"]))
+    none (DL-564). The globals it sets are the segment's `seeded` names, each with the value
+    `configuration` declares, and a segment without the key sets none (DL-579). Answers the jobs
+    it removed, a retyped one included."""
+    rev = int(segment["rev"])
     removed, _added = oracle.replace_catalog(
-        configuration.catalog, **oracle_reading(configuration.profile), woken=woken
+        configuration.catalog,
+        **oracle_reading(configuration.profile),
+        woken=update_wakes(segment.get("woken") or (), rev),
+        seeded=update_seeds(segment.get("seeded") or (), configuration.catalog, rev),
     )
     return removed
 

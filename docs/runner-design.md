@@ -1318,6 +1318,19 @@ attempt is made in the time half of the first input, ahead of that input's own v
 operator's ON_HOLD of the member sent as that input is overtaken, as the swap's queue scan
 already is. Other changed jobs, and jobs whose condition names a changed job, wait for the
 next event that concerns them.
+A swap writes no global. An update seeds each global its estate declares and the live
+estate did not, when no row holds it (SEM-08, DL-579). The application selects the names
+on update.07 and update.08 and records them in `config applied` as `seeded`, only when
+there are any, and the segment carries them. The oracle holds them with the owed scan.
+The first input after the swap stores each declared value as written before the queue's
+scan; a declared `DELETE` is the text. As at a `SET_GLOBAL`, the revision moves in that
+input and its decision names it; a deleted global continues from its tombstone. After the
+members' attempts, each job whose condition reads one or more seeded globals gets one plain
+attempt, in catalog order, unless the members' pass made it one; the cause names the
+configuration rev and the globals it reads. Replay takes the names from the segment and the values from that
+rev's configuration, and a snapshot carries them, so live, replay and restart agree. A
+global with a row, one both estates declare, and one whose declaration the update removes
+are untouched. The update's answer, `reread` and the plan do not show the seeded names.
 
 Without `engine.db`, genesis is allowed only without surviving runtime
 evidence (DL-443, DL-445). Attempt entries under `runs/`, material under

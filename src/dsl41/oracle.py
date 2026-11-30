@@ -419,6 +419,24 @@ def update_wakes(names: Iterable[str], rev: int) -> dict[str, str]:
     return {name: cause for name in names}
 
 
+def update_seeds(names: Iterable[str], catalog: CatalogIR, rev: int) -> dict[str, tuple[str, int]]:
+    """Each global an update's application sets (DL-579, `Oracle.replace_catalog`): its value
+    as `catalog` declares it, and the configuration rev the update applied."""
+    return {name: (catalog.globals_declared[name], rev) for name in names}
+
+
+def seed_cause(seeds: Mapping[str, int]) -> str:
+    """The cause of the one attempt a reader of the seeded globals gets (DL-579): each
+    configuration rev with the seeded names the reader reads, sorted."""
+    by_rev: dict[int, list[str]] = {}
+    for name in sorted(seeds):
+        by_rev.setdefault(seeds[name], []).append(name)
+    sets = "; ".join(
+        f"configuration rev {rev} set {', '.join(names)}" for rev, names in sorted(by_rev.items())
+    )
+    return f"{sets} (DL-579)"
+
+
 def listed(active: frozenset[str]) -> str:
     return ", ".join(sorted(active))
 
@@ -475,6 +493,9 @@ class Oracle(OracleWriters):
         #: DL-564: the members an update's application owes one attempt after that scan, each
         #: with its cause; consumed once (`_wake_after_swap`).
         self._woken: dict[str, str] = {} if carried is None else dict(carried.woken)
+        #: DL-579: the globals an update's application sets at that input, each with its value
+        #: and the configuration rev that declared it; consumed once (`_wake_after_swap`).
+        self._seeded: dict[str, tuple[str, int]] = {} if carried is None else dict(carried.seeded)
         if carried is not None and carried.ghosts:
             # the resources an update dropped while units were held or spent keep their
             # definitions in the pool, as they had before the snapshot (`replace_catalog`)
@@ -489,6 +510,7 @@ class Oracle(OracleWriters):
         twin._queue = deque(self._queue)
         twin._opening_release = list(self._opening_release)
         twin._woken = dict(self._woken)
+        twin._seeded = dict(self._seeded)
         twin._reached = set()
         return twin
 
@@ -500,6 +522,7 @@ class Oracle(OracleWriters):
         tz_aliases: Mapping[str, str] | None,
         default_tz: str | None,
         woken: Mapping[str, str] | None = None,
+        seeded: Mapping[str, tuple[str, int]] | None = None,
     ) -> tuple[tuple[str, ...], tuple[str, ...]]:
         """An update's swap (spec-reload): the oracle runs `catalog` under `semantics`, the
         `tz_aliases` table (None: no table, DL-151) and the base zone `default_tz` (DL-155)
@@ -511,6 +534,12 @@ class Oracle(OracleWriters):
         from the record. The next input gives each one attempt after the queue's scan. A name
         this swap removes or retypes loses what an earlier swap owed it.
 
+        `seeded` maps each global the application sets to its declared value and the
+        configuration rev (DL-579, `update_seeds`): a name the new estate declares, the old one
+        did not, and no row holds. The caller selects them as it selects `woken`. The next input
+        stores each value as declared, before the queue's scan, and gives each job whose
+        condition reads one of them one attempt after the scan. Every other global is untouched.
+
         A resource the new catalog drops keeps its old definition in the pool while a run
         holds its units or `consumed` has a bucket of it (a ghost), so a depletable's units
         are still spent at the end of a run that took them, and stay spent.
@@ -519,11 +548,12 @@ class Oracle(OracleWriters):
         its new definition is read from the next input on, which scans the queue first
         (`_wake_after_swap`). A job whose type changes is removed and added. Every precondition
         is checked before the first write: each removed job has a row, and each added job has
-        none, so a refused swap changes nothing. A removed job's row ends into a
-        tombstone (`RuntimeState.retire_job`), its units settled under the pool of the
-        definition it ran under. An added job gets a row in the status and with the flags its
-        `initial_status` seeds (SEM-24, DL-561), plus any flag a tombstone of the name kept. Globals,
-        `consumed`, the clock, the trace and the timers of kept jobs are untouched. The indexes,
+        none, so a refused swap changes nothing. A removed
+        job's row ends into a tombstone (`RuntimeState.retire_job`), its units settled under the
+        pool of the definition it ran under. An added job gets a row in the status and with the
+        flags its `initial_status` seeds (SEM-24, DL-561), plus any flag a tombstone of the name
+        kept. The global rows, `consumed`, the clock, the trace and the timers of kept jobs are
+        untouched between the inputs. The indexes,
         the item cap and the job instances are rebuilt from the new catalog. Between inputs only.
         """
         self.store.require_between_inputs("replace_catalog")
@@ -570,6 +600,9 @@ class Oracle(OracleWriters):
         # a removed or retyped name is another job from here on: no earlier swap owes it (DL-564)
         owed = {job: cause for job, cause in self._woken.items() if job not in removed}
         self._woken = {**owed, **(woken or {})}
+        # a global is no job: an earlier swap's seed stays owed whatever this catalog declares,
+        # since a declaration an update removes changes no global (DL-579)
+        self._seeded = {**self._seeded, **(seeded or {})}
         return removed, added
 
     def ghost_resources(self) -> dict[str, ResourceIR]:
@@ -589,19 +622,39 @@ class Oracle(OracleWriters):
         Then each member the update woke that still waits in its box's run (`_waits_in_its_box`)
         gets one plain attempt, in catalog order, the one a referenced job's move gives it, and
         the input's owed scan follows them as it follows a move's referencers (DL-564, DL-255).
-        The scan comes first, so no such attempt takes a unit from an older waiter."""
+        The scan comes first, so no such attempt takes a unit from an older waiter.
+
+        Each global the update seeds stores its declared value before the scan, in name order;
+        its revision moves in this input, as a SET_GLOBAL's does. After the members' attempts,
+        each job whose condition reads one or more seeded globals gets one plain attempt, in
+        catalog order, unless the members' pass already made it one; its cause names the revs
+        and the globals it reads (`seed_cause`, DL-579)."""
         if not self._wake_owed:
             return
         self._wake_owed = False
+        seeded, self._seeded = self._seeded, {}
+        for name in sorted(seeded):
+            self.store.set_global(name, seeded[name][0])
         waiters = self._pool.sorted_waiters(self.store.job)
         if waiters:
             self._root_scan(waiters[0], keep_stopped=False)
         woken, self._woken = self._woken, {}
-        if not woken:
+        if not woken and not seeded:
             return
-        for job in self.catalog.jobs:
+        attempted: set[str] = set()
+        for job in self.catalog.jobs if woken else ():
             if job in woken and self._waits_in_its_box(job):
+                attempted.add(job)
                 self._attempt_root(job, START, woken[job])
+        reads: dict[str, dict[str, int]] = {}
+        for name, (_value, rev) in seeded.items():
+            for referencer in self._referencers.get(f"g:{name}", ()):
+                reads.setdefault(referencer, {})[name] = rev
+        for job in self.catalog.jobs if reads else ():
+            # one look per job however many seeded globals it reads; a member DL-564 just
+            # attempted keeps that attempt and its cause (DL-579)
+            if job in reads and job not in attempted:
+                self._attempt_root(job, START, seed_cause(reads[job]))
         self._run_owed_scan()
 
     def _waits_in_its_box(self, job: str) -> bool:

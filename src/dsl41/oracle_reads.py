@@ -100,9 +100,10 @@ class OracleReads:
                 on_ice=initial == "ON_ICE",
                 on_noexec=initial == "ON_NOEXEC",
             )
-        # SEM-08: declared globals seed genesis only. Carried rows lack a declared name only when
-        # SET_GLOBAL deleted it or an update declared it, and the live engine holds no row for
-        # either, so a restore seeds none.
+        # SEM-08: the constructor seeds declared globals at genesis only. Carried rows lack a
+        # declared name when SET_GLOBAL deleted it, and the live engine holds no row for it, so a
+        # restore seeds none; or when an update's seed is still owed, which the carried rows
+        # hold for the next input (DL-579).
         if carried is None:
             for name, value in catalog.globals_declared.items():
                 self.store.set_global(name, value)

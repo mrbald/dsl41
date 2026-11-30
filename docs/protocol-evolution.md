@@ -242,6 +242,14 @@ with: at a restart until a snapshot lies past the difference, and in the offline
 `replay_store` reads a snapshot only once the oldest records are pruned. So go back to an earlier build only from a
 drained stop; its offline history of a store that holds such an attempt can still refuse.
 
+**Seeded globals (DL-579).** The `config applied` record adds an optional `seeded` list, the
+sorted names of the globals the application sets, written only when it is not empty. The
+wire's `segment` carries the same list on the same terms, an addition within dialect 5. The
+snapshot's oracle rows add an optional `seeded` map from name to its declared value and the
+integer configuration revision that declared it, written only while a seed is owed. The guarantees, the exception `runner_ledger` states and the
+unguarded case are those of the owed attempts above, with a global not set, its revision and
+its readers' attempts in place of the attempt. The state version stays 29.
+
 **Main-config captures and plans (DL-437, DL-438).** New configuration rows use version 3.
 A required `job_order` list names every catalog job exactly once. The catalog
 map is canonical and sorted; readers rebuild it in `job_order` order

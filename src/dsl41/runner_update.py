@@ -33,7 +33,8 @@ When the last selected stop is finished, the application swaps the oracle's cata
 (`reload_update.apply_application`), the scheduler's plans (`Scheduler.replace`), the marked set
 and the profile; one `config applied` record and a configuration row carry the new rev. The
 engine then feeds one time advance, so the queue scan the swap owes runs before anything else
-(DL-427), commits the outcomes it kept back, and releases what the dispatch filter held.
+(DL-427) and the globals it seeds are set in that input (DL-579). It commits the outcomes it
+kept back, and releases what the dispatch filter held.
 
 An admission with nothing to stop applies in its own step, before its answer: the swap, then its
 `config intent`, its configuration row and its `config applied` in one store transaction, with no
@@ -112,7 +113,8 @@ PLANS: Final = "plans"
 
 #: The `config applied` fields an update adds to the segment's that its answer shows: what the
 #: application did. `seed_only` is shown only; a record without it has none (DL-533). The
-#: record's `woken` is not shown: the segment carries it to a replay (DL-564).
+#: record's `woken` and `seeded` are not shown: the segment carries them to a replay (DL-564,
+#: DL-579).
 APPLICATION_KEYS: Final = (
     "token",
     "added",
@@ -236,6 +238,9 @@ def application_body(application: Application) -> dict[str, Any]:
         # the replay's source of the attempts the swap owes, never inferred from the catalogs
         # (DL-564); a record without the key owes none
         "woken": list(application.woken),
+        # the replay's source of the globals the swap sets (DL-579); written only when there are
+        # any, so a record of an update that sets none keeps its earlier shape
+        **({"seeded": list(application.seeded)} if application.seeded else {}),
     }
 
 

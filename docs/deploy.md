@@ -1369,6 +1369,14 @@ changed member with date conditions, a member whose condition did not change,
 and a job whose condition names a job the update changed each wait for the
 next event about them (DL-564). To start one now, use `sendevent`.
 
+An update sets a global that its files now declare with `insert_global` and
+the files it replaces did not, unless the global already has a value. The
+engine stores the declared value as written at its next input, moves its
+revision as `sendevent SET_GLOBAL` does, and tries once to start each job
+whose condition reads it. A global the files declared
+before keeps its value or stays deleted, and removing a declaration changes
+no value (SEM-08, DL-579).
+
 Upgrade note: an update that restarted a running box in 2.0.0 is now refused.
 A run root an older build wrote is refused at start by its IR-F version before
 anything else it holds is read: drain it on that build, then start this one on

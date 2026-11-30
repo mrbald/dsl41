@@ -105,7 +105,7 @@ nothing.
 | statement:insert_blob | refused | ir._Lowerer.run, DL-29 | - |  |  |  | generic | lowering refuses insert_blob: merging and out-of-scope object classes are semantics this compiler does not model |
 | statement:insert_connectionprofile | refused | ir._Lowerer.run, DL-29 | - |  |  |  | generic | lowering refuses insert_connectionprofile: merging and out-of-scope object classes are semantics this compiler does not model |
 | statement:insert_glob | refused | ir._Lowerer.run, DL-29 | - |  |  |  | generic | lowering refuses insert_glob: merging and out-of-scope object classes are semantics this compiler does not model |
-| statement:insert_global | supported | SEM-08 | - |  |  |  | generic | the declared value is the global's value on a run root's first start; an update that adds the statement and a restart set nothing (SEM-08) |
+| statement:insert_global | supported | SEM-08 | - |  |  |  | generic | the declared value is the global's value on a run root's first start and at an update that adds the statement while the global has no row; a restart sets nothing (SEM-08) |
 | statement:insert_job | supported | DL-29 | - |  |  |  | generic | a job definition is lowered whole: linkage, semantics, schedule and exec spec |
 | statement:insert_job_type | refused | ir._Lowerer.run, DL-29 | - |  |  |  | generic | lowering refuses insert_job_type: merging and out-of-scope object classes are semantics this compiler does not model |
 | statement:insert_machine | supported | DL-49 | - |  |  |  | generic | a machine definition is lowered to its type, node_name and pool members |

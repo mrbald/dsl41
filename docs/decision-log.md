@@ -28760,3 +28760,36 @@ relitigate an entry; append a new one.
   anyway (DL-576); the remedy is a fresh run root. Case and the empty value are dsl41's
   choices; the vendor page does not settle them. The rehearsal's assignment search may
   still pick the literal DELETE where a condition compares a global with that text.
+- DL-579 An update sets a global its estate newly declares
+  (2026-11-30; owner ruling; narrows DL-427 and DL-578; oracle.py, oracle_state.py,
+  oracle_reads.py, reload_update.py, runner_update.py, runner_journal.py; docs:
+  autosys-semantics SEM-08, operations, runner-design, control-protocol, protocol-evolution,
+  deploy, blocks/update, simulation-coverage)
+  THE RULE. A global is new to an update when its estate declares it with `insert_global`
+  and the estate it replaces did not. A new global with no row is seeded. The application
+  selects the names on update.07 and update.08, after any stops, and writes them sorted to
+  `config applied` as `seeded`, only when there are any; the segment carries them. The swap
+  writes no global. The first input after the swap stores each declared value as written,
+  before the queue's scan, so a declared DELETE is the text. As at a SET_GLOBAL, the revision
+  moves in that input, a tombstone's revision continues, and the decision's revisions name
+  it. After the members DL-564 wakes, each job whose condition reads one or more seeded
+  globals gets one attempt, in catalog order, with the cause `configuration rev N set A, B
+  (DL-579)`; a member DL-564 just attempted gets none and keeps its own cause. A new global
+  with a row keeps it. A global both estates declare is never seeded, whatever its value or
+  its row. A declaration an update removes changes no global, and an earlier swap's owed seed
+  stays owed. A replay takes the names from the segment and the values from that rev's
+  configuration. A snapshot between the swap and the next input carries the owed seeds as the
+  oracle rows' `seeded`, written only while one is owed. A restore seeds nothing.
+  THE REASON. The owner's ruling: a declared value reached the engine only on a fresh run
+  root or by SET_GLOBAL, so an update that added a global and a job gated on it left the job
+  waiting for a value its own estate states.
+  WHAT IT IS NOT. No state version step; every key is additive. A record or snapshot that
+  seeds nothing is byte-identical to before, and an earlier record replays with no seed. Not
+  guarded: an earlier build that replays this build's log past a `seeded` application ignores
+  the key and may refuse the store or go on without the global; go back only from a drained
+  stop. The update's answer, `reread` and `plan.json` name no seeded global.
+  LIMITS. Both need the engine to die between `config applied` and the update's own time
+  advance. A deleted global the update declares again then takes its tombstone's revision in
+  the restart's first input before that input's check, so a stale `--expect` of that revision
+  sent as that input passes. A second update applied before any input carries the first seed
+  into its own catalog, so a reader it adds is started with the first update's cause.

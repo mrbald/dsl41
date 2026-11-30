@@ -165,9 +165,12 @@ modeled universe.
   Variable", AutoSys 12.1). The global then has no row and reads as a name never set:
   `query global` answers it absent at revision 0, and a snapshot and a restart hold no row
   for it. The store keeps the global's last revision, so a later set gives it the next one
-  and a positive revision read before the delete never matches again. The delete wakes the jobs
-  whose conditions read the global, as any `SET_GLOBAL` does. Deleting a name with no row
-  changes no global, and its readers are still woken.
+  and a positive revision read before the delete never matches again, with one exception:
+  when an update declares the deleted global again and the engine dies between that
+  update's `config applied` record and its own advance, the restart's first input reads the
+  old revision before its check (DL-579). The delete wakes the jobs whose conditions read
+  the global, as any `SET_GLOBAL` does. Deleting a name with no row changes no global, and
+  its readers are still woken.
 - The same page says the product "ignores leading and trailing spaces" in the name and the
   value. `dsl41 sendevent` drops them around both before it sends, so `-G "G= DELETE "`
   deletes; a space inside the value is kept. The engine stores what it receives.
@@ -177,9 +180,17 @@ modeled universe.
 - A global with no row, never set or deleted, makes every `value()` comparison false, `!=`
   included. The page has a job wait for a global that "is not defined" until it is set; no
   page says how `!=` reads such a global **[?]**.
-- A declared `insert_global` seeds a new run root only. An update that adds one does not
-  seed it (DL-427 leaves globals untouched), and a restart seeds no declared global, so one
-  that was deleted stays deleted. Set such a global with `SET_GLOBAL`.
+- A declared `insert_global` seeds a new run root. An update seeds a global its estate
+  declares and the estate it replaces did not, when the global has no row (DL-579). The
+  input right after the swap stores the declared value as written, so a declared `DELETE`
+  is the text DELETE. As at a `SET_GLOBAL`, the revision moves in that input and its
+  decision names it, and the jobs whose conditions read it are woken, each once however
+  many seeded globals it reads. A global a `SET_GLOBAL` set first keeps its value and
+  revision. A deleted global is
+  set again and continues from its last revision. An update never seeds a global both
+  estates declare, whatever the value or its row, and removing a declaration changes no
+  global. A restart seeds no declared global, so one that was deleted stays deleted. Set
+  such a global with `SET_GLOBAL`.
 - `insert_global` **[?]**: dsl41 also lowers an `insert_global: NAME` statement with a `value:`
   attribute, and the value seeds the global store. No vendor page documents an
   `insert_global` or `delete_global` JIL subcommand. The statement stays a dsl41 input form,

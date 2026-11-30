@@ -34,9 +34,11 @@ questions.
   first start and on a job an update adds. It is never applied to a job an update
   keeps, so a hold an operator released stays released (SEM-24, DL-531, DL-561). To hold or release a job that exists, use `sendevent`
   ([send the intervention](incident-triage.md#send-the-intervention)).
-- **New globals.** An `insert_global` seeds its value on a root's first start only. An
-  update that adds one does not seed it, and a restart does not either. Set the value with
-  `sendevent SET_GLOBAL -G NAME=value` (SEM-08).
+- **New globals.** An `insert_global` seeds its value on a root's first start, and at an
+  update that adds it while the global has no value. A value set by hand before the update
+  stays. An update sets nothing for a global both estates declare, even when the value
+  changed or the global was deleted, and a restart sets nothing either. Set those with
+  `sendevent SET_GLOBAL -G NAME=value` (SEM-08, DL-579).
 - **State outside the files.** Holds, ice, noexec flags, globals and statuses set by
   hand live in the run root ([the fresh-root list](deploy.md#upgrade-the-engine)).
   An update keeps completed statuses and holds of retained jobs whose runs it does not

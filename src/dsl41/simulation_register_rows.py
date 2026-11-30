@@ -215,11 +215,12 @@ STATEMENT_ROWS: tuple[Row, ...] = (
     _row(
         surface="statement",
         member="insert_global",
-        revision=2,
+        revision=3,
         klass=SUPPORTED,
         cite="SEM-08",
-        effect="the declared value is the global's value on a run root's first start; an"
-        " update that adds the statement and a restart set nothing (SEM-08)",
+        effect="the declared value is the global's value on a run root's first start and at"
+        " an update that adds the statement while the global has no row; a restart sets"
+        " nothing (SEM-08)",
         trigger=_stmt("insert_global: G0\nvalue: 0"),
     ),
     _row(

@@ -30,8 +30,13 @@ A changed member with no date conditions whose lowered `condition:` changed gets
 the next input, after the queue's scan, if it still waits in its box's run (`woken_members`,
 DL-564). The application selects the names and its `config applied` record keeps them as
 `woken`; a replay reads them from there.
-Globals, consumed capacity and the clock are untouched; a resource a changed definition no
-longer names keeps its consumed bucket. The schedule plans follow in `Scheduler.replace`.
+A global the candidate declares, the live catalog does not, and no row holds stores its
+declared value, as written, at the next input; its revision moves there and each job that
+reads it is looked at once (`seeded_globals`, DL-579). The record keeps the names as
+`seeded`, only when there are any, and a replay reads them from there. Every other global,
+consumed capacity and the clock are untouched; a resource the old definition of a changed job
+names and the new one does not keeps its consumed bucket. The schedule plans follow in
+`Scheduler.replace`.
 
 A job the update stops takes the interruption rule once its attempt ends (spec-wiring 2b): an
 attempt that ended on its own completes, a removed job is not relaunched, a marked one is held,
@@ -48,7 +53,7 @@ from typing import Any, Final, Literal, Protocol
 
 from dsl41.engine_charts import UPDATE_STOP, Intent
 from dsl41.ir import CatalogIR
-from dsl41.oracle import Oracle, update_wakes
+from dsl41.oracle import Oracle, update_seeds, update_wakes
 from dsl41.oracle_state import JobRuntime
 from dsl41.reload_diff import Change, Plan, catalog_hash_v2, condition_changed, retyped_jobs
 from dsl41.reload_plan import Live, stop_runs
@@ -360,6 +365,9 @@ class Application:
     seed_only: tuple[tuple[str, str | None, str | None], ...] = ()
     #: the changed members the next input gives one attempt, sorted (`woken_members`, DL-564)
     woken: tuple[str, ...] = ()
+    #: the globals the next input sets to their declared values, sorted (`seeded_globals`,
+    #: DL-579)
+    seeded: tuple[str, ...] = ()
 
     @property
     def timezone(self) -> str | None:
@@ -456,6 +464,21 @@ def plan_application(
             for name in seeds
         ),
         woken=woken_members(live_state.catalog, candidate, changed),
+        seeded=seeded_globals(live_state, candidate),
+    )
+
+
+def seeded_globals(live_state: Oracle, candidate: CatalogIR) -> tuple[str, ...]:
+    """DL-579: the globals an application sets, sorted: each is declared by `candidate` and not
+    by the live catalog, and has no row, so a value a SET_GLOBAL gave it first stays. A tombstone
+    is no row: a deleted name is set again and continues from its revision. A name both catalogs
+    declare is never set, whatever its value or its row."""
+    declared = live_state.catalog.globals_declared
+    rows = live_state.store.globals_
+    return tuple(
+        sorted(
+            name for name in candidate.globals_declared if name not in declared and name not in rows
+        )
     )
 
 
@@ -494,6 +517,7 @@ def apply_application(live_state: Oracle, application: Application, *, revision:
         tz_aliases=alias_table(application.tz_aliases),
         default_tz=application.timezone,
         woken=update_wakes(application.woken, application.rev),
+        seeded=update_seeds(application.seeded, application.catalog, application.rev),
     )
 
 
@@ -668,5 +692,6 @@ __all__ = [
     "live_of",
     "plan_application",
     "plan_of",
+    "seeded_globals",
     "woken_members",
 ]

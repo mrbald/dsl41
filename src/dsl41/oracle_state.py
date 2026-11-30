@@ -353,6 +353,10 @@ class CarriedRows(BaseModel):
     #: DL-564: the members an update's application owes one attempt at that input, each with
     #: the attempt's cause (`Oracle._woken`); a snapshot without the key owes none
     woken: dict[str, str] = {}
+    #: DL-579: the globals an update's application sets at that input, each with its declared
+    #: value and the configuration rev that declared it (`Oracle._seeded`); a snapshot without
+    #: the key owes none
+    seeded: dict[str, tuple[str, int]] = {}
     #: the definitions of the resources an update dropped while a run holds their units or
     #: `consumed` has a bucket of them (`Oracle.ghost_resources`): the pool keeps their type
     ghosts: dict[str, ResourceIR] = {}
@@ -780,7 +784,8 @@ class RuntimeState:
         self._tombstones: dict[str, JobRuntime] = {}
         #: The last revision of each deleted global (SEM-08). Not a row: the name reads absent
         #: at revision 0; a set after the delete continues from it, so a positive revision read
-        #: before the delete never matches again (concurrency-model ss3).
+        #: before the delete never matches again (concurrency-model ss3), but in the restart
+        #: limit DL-579 states for an update that declares the deleted global again.
         self._global_tombstones: dict[str, int] = {}
         #: DL-87 input transaction: entity key -> its projection at first touch within the open
         #: input. Empty outside one.
