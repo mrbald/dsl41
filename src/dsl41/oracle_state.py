@@ -141,6 +141,7 @@ EventKind = Literal[
     "DISARM",
     "RELEASE_RESOURCE",
     "KILLJOB",
+    "SEND_SIGNAL",
     "TIMER",
     "MUST_START_ALARM",
     "MUST_COMPLETE_ALARM",

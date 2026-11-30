@@ -123,6 +123,16 @@ def _kill_override(value: str) -> list[int]:
     )
 
 
+def _signal_list(value: str) -> list[int]:
+    """SEND_SIGNAL's `-k`: the signals, comma-separated, in order (DL-586)."""
+    from dsl41.runtime_policy import send_signals
+
+    parts = value.split(",")
+    if any(not part.isascii() or not part.isdigit() for part in parts):
+        raise ValueError("-k requires a comma-separated numeric signal list")
+    return list(send_signals([int(part) for part in parts]))
+
+
 #: The vendor's event names for the events dsl41 names without the `JOB_` prefix. `sendevent`
 #: sends dsl41's name, so the engine, the journal and every reply carry it (runner-design ss10).
 VENDOR_EVENT_NAMES: Final[Mapping[str, str]] = MappingProxyType(
@@ -142,13 +152,16 @@ def sendevent(
         None,
         metavar="[EVENT]",
         help="The event, here or as -E EVENT, once."
-        " One of STARTJOB, FORCE_STARTJOB, KILLJOB, ON_ICE, OFF_ICE,"
+        " One of STARTJOB, FORCE_STARTJOB, KILLJOB, SEND_SIGNAL, ON_ICE, OFF_ICE,"
         " ON_HOLD, OFF_HOLD, ON_NOEXEC, OFF_NOEXEC, DISARM, RELEASE_RESOURCE,"
         " SET_GLOBAL, CHANGE_STATUS. The vendor's names "
         + ", ".join(VENDOR_EVENT_NAMES)
         + " send the same events as the names without JOB_. DISARM clears the"
         " job's armed latch and does nothing else. RELEASE_RESOURCE frees the"
-        " resource units a job still holds after its run ended.",
+        " resource units a job still holds after its run ended. SEND_SIGNAL sends"
+        " the -k signals to the running job's program, which the engine.job_exec"
+        " setting makes its process; it stops nothing, and what a signal does is the"
+        " program's.",
     ),
     event_option: list[str] | None = typer.Option(
         None,
@@ -171,7 +184,10 @@ def sendevent(
     ),
     exit_code: int = typer.Option(None, "--exit-code", help="CHANGE_STATUS: exit code to record."),
     kill_signals: str | None = typer.Option(
-        None, "-k", help="KILLJOB only: ordered numeric signals, comma-separated, ending in 9."
+        None,
+        "-k",
+        help="KILLJOB: ordered numeric signals, comma-separated, ending in 9."
+        " SEND_SIGNAL, required: ordered numeric signals, comma-separated.",
     ),
     expect: int = typer.Option(
         None,
@@ -232,12 +248,18 @@ def sendevent(
     verb = VENDOR_EVENT_NAMES.get(verb, verb)
     payload: dict[str, Any] = {}
     if kill_signals is not None:
-        if verb != "KILLJOB":
-            raise typer.Exit(refuse("-k is valid only for KILLJOB"))
+        if verb not in ("KILLJOB", "SEND_SIGNAL"):
+            raise typer.Exit(refuse("-k is valid only for KILLJOB and SEND_SIGNAL"))
         try:
-            payload["kill_signals"] = _kill_override(kill_signals)
+            if verb == "KILLJOB":
+                payload["kill_signals"] = _kill_override(kill_signals)
+            else:
+                payload["signals"] = _signal_list(kill_signals)
         except ValueError as exc:
             raise typer.Exit(refuse(exc)) from exc
+    elif verb == "SEND_SIGNAL":
+        # the vendor's sendevent requires -k and -J for SEND_SIGNAL (DL-586)
+        raise typer.Exit(refuse("SEND_SIGNAL requires -k with its signals"))
     if job is not None:
         payload["job"] = job
     if status is not None:

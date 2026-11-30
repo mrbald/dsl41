@@ -3,8 +3,9 @@
 `diff` compares a live `CatalogIR` with a candidate by job name. A job is changed when its
 definition hash differs. The hash covers the job's normalized effective definition: the lowered
 `JobIR` without positions, plus the normalized definition of every calendar, cycle, machine and
-resource it references, plus the estate settings except `job_env`, `kill_signals` and
-`fw_default_interval_s` (DL-447, DL-462, DL-469). These remain in the runtime revision.
+resource it references, plus the estate settings except `job_env`, `kill_signals`,
+`fw_default_interval_s` and `job_exec` (DL-447, DL-462, DL-469, DL-586). These remain in the
+runtime revision.
 A calendar edit changes every referencing job, and `Change` says so.
 A change in any other estate setting changes every job.
 
@@ -180,14 +181,14 @@ def _references(job: JobIR, catalog: CatalogIR) -> dict[str, dict[str, Any] | No
 def definition_record(
     job: JobIR, catalog: CatalogIR, estate_settings: Mapping[str, object]
 ) -> dict[str, Any]:
-    """The single normalized hash/difference record (DL-447, DL-462, DL-469, DL-482)."""
+    """The single normalized hash/difference record (DL-447, DL-462, DL-469, DL-482, DL-586)."""
     return {
         "job": _job_record(job),
         "refs": _references(job, catalog),
         "settings": {
             key: value
             for key, value in estate_settings.items()
-            if key not in {"job_env", "kill_signals", "fw_default_interval_s"}
+            if key not in {"job_env", "kill_signals", "fw_default_interval_s", "job_exec"}
         },
     }
 
@@ -330,8 +331,8 @@ def diff(
 ) -> Plan:
     """Compare by job name: added, removed, changed (hash differs), unchanged.
 
-    A settings difference, except `job_env`, `kill_signals` and `fw_default_interval_s`, changes
-    every kept job (DL-447, DL-462, DL-469). A job whose type
+    A settings difference, except `job_env`, `kill_signals`, `fw_default_interval_s` and
+    `job_exec`, changes every kept job (DL-447, DL-462, DL-469, DL-586). A job whose type
     changes (CMD, BOX, FW) is another job under the same name: it is in both removed and added,
     so the update retires the old row and admits a new one. Under `seed_rule`, a kept job whose
     records are equal once `initial_status` is blanked on both sides is unchanged and seed-only;

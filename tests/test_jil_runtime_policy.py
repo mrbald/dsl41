@@ -40,6 +40,7 @@ def test_runtime_policy_fields_preserve_declaration_order():
         "std_file_mode",
         "kill_signals",
         "set_job_attribute_environmentals",
+        "job_exec",
     )
 
 
@@ -345,6 +346,7 @@ def test_forged_reserved_path_refuses_actual_replacement_dispatch(tmp_path, monk
         ("job_profile", "/tmp/synthetic-profile"),
         ("std_file_mode", "truncate"),
         ("set_job_attribute_environmentals", False),
+        ("job_exec", True),
     ],
 )
 def test_runtime_policy_settings_profile_round_trip(field, value):
@@ -369,6 +371,7 @@ def test_default_policy_definition_hash_matches_main():
         "std_file_mode",
         "kill_signals",
         "set_job_attribute_environmentals",
+        "job_exec",
         "external_instances",
     }
     assert settings == estate_settings(None, None, {}, jobs)
@@ -415,6 +418,8 @@ def test_settings_capture_defaults_hashes_and_pass_through(tmp_path):
         ("kill_signals", [True, 9]),
         ("kill_signals", [2]),
         ("set_job_attribute_environmentals", 1),
+        ("job_exec", 1),
+        ("job_exec", "y"),
     ],
 )
 def test_setting_refusals(field, value):

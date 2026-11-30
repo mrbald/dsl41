@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import signal
+import string
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import PurePosixPath
@@ -66,6 +67,92 @@ JobEnvironment = Annotated[BaseJobEnvironment, AfterValidator(reserve_attributes
 #: The most signals a KILLJOB list holds, so its `kill` line is one write well under PIPE_BUF
 #: and every admitted list reaches the wrapper as selected (DL-576).
 MAX_KILL_SIGNALS: Final = 64
+#: The most signals a SEND_SIGNAL list holds, for the same one write of its `signal` line
+#: (DL-586).
+MAX_SEND_SIGNALS: Final = 64
+
+
+def send_signals(value: object) -> tuple[int, ...]:
+    """A SEND_SIGNAL list: one or more signals the host supports, positive, in the order given,
+    at most `MAX_SEND_SIGNALS`; no rule about the last one (DL-586). A boolean is not a signal.
+    Raises `ValueError` saying what the list must be."""
+    items = value if isinstance(value, (list, tuple)) else ()
+    if not 1 <= len(items) <= MAX_SEND_SIGNALS or any(
+        type(n) is not int or n <= 0 or n not in signal.valid_signals() for n in items
+    ):
+        raise ValueError(
+            f"SEND_SIGNAL requires a list of 1 to {MAX_SEND_SIGNALS} supported positive signals"
+        )
+    return tuple(items)
+
+
+#: The characters a command the `exec` test accepts may hold outside quotes, besides the
+#: blanks between its words and its variables (DL-586).
+_PLAIN: Final = frozenset(string.ascii_letters + string.digits + "_@%+=:,./-")
+#: `$NAME` or `${NAME}` with an ordinary variable name, the only expansion the test accepts
+_VARIABLE: Final = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})")
+
+
+def exec_command(command: str) -> bool:
+    """Whether `command` is one program by its path with plain arguments, so that `exec
+    COMMAND` makes that program the job's process (DL-586). Each call is one scan of the
+    text, aware of quotes; no shell parser and no word is rebuilt.
+
+    It does not prove that the two forms behave alike. Without `exec`, the shell may remain
+    the job's process, depending on the shell and the profiles; where it does, a profile's
+    traps and trace apply and a signal death can read as exit 128+n. With no trap involved,
+    bash gives the program the environment variable `_` only without `exec`, its
+    `$BASH_COMMAND` reads `exec` with it, and `SHLVL` can be one lower; bash before 4.4,
+    outside the supported production baseline, gives 126, not 127, for a missing program
+    under `exec`.
+
+    True only when: the text is one line of words separated by spaces or tabs, with balanced
+    quotes; the first word starts with a literal `/`, also inside quotes; outside quotes there
+    are only ASCII letters, digits, `_ @ % + = : , . / -` and `$NAME` or `${NAME}`; single
+    quotes hold literal text; double quotes hold text and the same variables, with no backtick,
+    no other `$` and no backslash. Everything else is false: a bare name, a first word that
+    starts with a variable, a relative path, a list, a pipeline, a redirection, a here-document,
+    a subshell, a substitution, a glob, a tilde, a comment, an escape, an assignment, a
+    newline, a NUL."""
+    text = command.lstrip(" \t")
+    if not text.startswith(("/", "'/", '"/')):
+        return False
+    quote = ""
+    i = 0
+    while i < len(text):
+        char = text[i]
+        if char in "\n\r\0":
+            return False
+        if quote == "'":
+            quote = "" if char == "'" else quote
+        elif char == "$":
+            variable = _VARIABLE.match(text, i)
+            if variable is None:
+                return False
+            i = variable.end()
+            continue
+        elif quote == '"':
+            if char in "`\\":
+                return False
+            quote = "" if char == '"' else quote
+        elif char in "'\"":
+            quote = char
+        elif char not in _PLAIN and char not in " \t":
+            return False
+        i += 1
+    return not quote
+
+
+#: Why an attempt's command was not composed as `exec COMMAND` (DL-586): `setting`, the
+#: setting `engine.job_exec` was off at its launch; `command`, the command fails `exec_command`.
+NotExec = Literal["setting", "command"]
+
+
+def not_exec(job_exec: bool, command: str) -> NotExec | None:
+    """None when a launch composes `command` as `exec COMMAND`, else why not (DL-586)."""
+    if not job_exec:
+        return "setting"
+    return None if exec_command(command) else "command"
 
 
 class RuntimePolicySettings(BaseModel):
@@ -82,6 +169,9 @@ class RuntimePolicySettings(BaseModel):
     set_job_attribute_environmentals: StrictBool = Field(
         default=True, exclude_if=lambda value: value is True
     )
+    #: a command the `exec` test accepts runs as `exec COMMAND`, so SEND_SIGNAL reaches the
+    #: program; off by default, as the vendor's `oscomponent.wrapper.exec.force` (DL-586)
+    job_exec: StrictBool = Field(default=False, exclude_if=lambda value: value is False)
 
     @field_validator("job_profile")
     @classmethod

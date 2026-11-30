@@ -138,8 +138,9 @@ the decoder included, is ignored with one line on stderr. An attempt has one sto
 EOF starts it, and a later `kill` line or an EOF during it changes nothing.
 So a wrapper in a `kill` line's sequence when the engine dies still records `kill requested`.
 The wrapper sends no reply. Its files and its exit are the answer.
-The engine writes a `kill` line for a KILLJOB of any origin, as one write
-smaller than PIPE_BUF; it writes no `signal` line yet (DL-576).
+The engine writes a `kill` line for a KILLJOB of any origin, and a `signal`
+line for an admitted SEND_SIGNAL, each as one write smaller than PIPE_BUF
+(DL-576, DL-586).
 
 ## 3. Spool format (frozen)
 

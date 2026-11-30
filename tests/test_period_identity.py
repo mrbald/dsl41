@@ -214,6 +214,7 @@ def test_the_profile_holds_only_what_the_engine_reads_under() -> None:
         "std_file_mode",
         "kill_signals",
         "set_job_attribute_environmentals",
+        "job_exec",
     }
 
 
@@ -227,6 +228,7 @@ _ALTERNATES: dict[str, Any] = {
     "std_file_mode": "truncate",
     "kill_signals": (15, 9),
     "set_job_attribute_environmentals": False,
+    "job_exec": True,
     "default_tz": "Europe/Zurich",
     "tz_aliases": {"CET": "Europe/Zurich"},
     "as_machine": ("alpha",),

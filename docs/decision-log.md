@@ -28993,3 +28993,42 @@ relitigate an entry; append a new one.
   WHAT IT IS NOT. No change to what is stored, the wire or any version; no reader of older formats.
   Replay's named fault and a statechart error's 7 stay; a database file SQLite cannot read keeps
   exit 1 (BUG-132).
+- DL-586 `engine.job_exec` composes a plain program as `exec`; SEND_SIGNAL signals that program
+  (2026-11-30; owner ruling; follows DL-575, DL-576; narrows DL-492; runtime_policy.py,
+  runner_adapters.py, runner.py, runner_stops.py, runner_admission.py, runner_control.py,
+  runner_codes.py, cli_control.py, oracle.py, oracle_state.py, reload_diff.py; docs:
+  control-protocol, wrapper-protocol, protocol-evolution, access-model, runner-design,
+  autosys-semantics Q19, deploy, authoring, live-instance-runbook, blocks)
+  THE RULE. `engine.job_exec` is a boolean, false by default. On, a launch composes a command
+  that is one program by its absolute path with plain arguments as `exec COMMAND`; a
+  quote-aware scan of the text decides (`runtime_policy.exec_command`). Off, or for any other
+  command, the line is DL-492's, byte for byte. The launch keeps which it was. The setting is
+  revisioned and left out of definition hashes: an update that changes it stops nothing, and
+  later launches take it; the `catalog` answer's settings gain the key. `sendevent -E
+  SEND_SIGNAL -J job -k n[,n...]` names 1 to 64 supported positive signals; `-J` and `-k` are
+  required. The engine's writer refuses it before any index: an unknown job, a box or file
+  watcher (`not_a_command`), no attempt of the current run running (`job_not_running`), an
+  attempt being stopped (`stop_in_progress`), an attempt not composed with `exec`
+  (`not_exec_composed`, naming the setting or "put the command in a script"). Admitted, the
+  oracle takes it as a no-op, and the client gets its decision. Then the engine tries one write
+  of a `signal` line to the attempt's wrapper; a closed pipe gives one diagnostic line. The
+  wrapper sends the signals to the command's process at once and stops nothing. A readable
+  spawn record latches the spec line's delivery, so a buffered line never turns a later stop
+  into the kill of a wrapper that launched nothing. A signal death outside a stop sequence is
+  `signaled`, and the job is TERMINATED (E8). Replay writes nothing; a restart resends nothing.
+  Ops tier.
+  THE REASON. The vendor supports SEND_SIGNAL on UNIX only with `oscomponent.wrapper.exec.force`,
+  default false, and sends chained commands to a script. Without `exec` the shell may remain
+  the job's process, depending on the shell and the profiles (EL8's bash 4.4 and dash stay
+  after a plain profile, Debian's bash 5.2 does not), and a signal to the leader reaches it.
+  WHAT IT COSTS. Where the shell remained, turning the setting on means a profile's traps and
+  trace do not apply to the program, and a signal death is TERMINATED where the shell reported
+  exit 128+n, which exit-code rules read, usually as FAILURE. With no trap involved, bash gives
+  the program `_` only without `exec`, `$BASH_COMMAND` reads `exec`, and SHLVL can be one
+  lower; bash before 4.4, outside the supported production baseline, gives 126 for a missing
+  program. A signal that arrives while the profiles still run reaches the shell. An earlier
+  build refuses a SEND_SIGNAL input, or a profile with the setting on, when it reads it; the
+  state version stays 29.
+  WHAT IT IS NOT. No reply from the wrapper, no additional wrapper record, no state, no timer.
+  Not the group: a negative number is refused. No three-second spacing, no SENDSIGFAIL alarm.
+  A rehearsal refuses it. The TUI console does not offer it. Q19a-c hold the open vendor facts.

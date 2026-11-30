@@ -461,7 +461,8 @@ def fresh_event(ev: Event) -> Event:
     timestamp string and `cause` a string. SET_GLOBAL names a non-empty `name` and a string
     `value`. A start or a TIMER carries `deferred_cause` as a string when present. KILLJOB's
     `kill_signals`, when present, is an array of supported positive signals ending in KILL
-    (control-protocol ss3). Every field can be recorded: its name is a Unicode scalar string
+    (control-protocol ss3). SEND_SIGNAL's `signals` is an array of 1 to 64 supported positive
+    signals (DL-586). Every field can be recorded: its name is a Unicode scalar string
     and its value is in the store's grammar, with no float and no lone surrogate (ss3.2,
     DL-228). A boolean is never an integer; any other `int`, an `IntEnum` member
     included, is taken as its plain integer. A field the schema does not name is left as it
@@ -524,6 +525,20 @@ def fresh_event(ev: Event) -> Event:
                 " KILL (9)",
             )
         payload["kill_signals"] = signals
+    elif kind == "SEND_SIGNAL":
+        from dsl41.runtime_policy import MAX_SEND_SIGNALS, send_signals
+
+        value = payload.get("signals")
+        try:
+            payload["signals"] = list(
+                send_signals(
+                    [_plain_int(n) for n in value] if isinstance(value, (list, tuple)) else value
+                )
+            )
+        except ValueError:
+            raise off(
+                "signals", f"an array of 1 to {MAX_SEND_SIGNALS} supported positive signals"
+            ) from None
     # every field can be recorded: its name a Unicode scalar string, its value in the store's
     # grammar, with no float and no lone surrogate (ss3.2, DL-228, DL-554)
     for name, value in payload.items():

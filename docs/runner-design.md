@@ -440,7 +440,12 @@ that sets a shell other than `/bin/sh` checks its own jobs under it (DL-497).
 `engine.job_profile` is one literal absolute path, with no `$` and no NUL.
 The adapter composes one line: `. <quoted site path> || exit $?; . <quoted job path> || exit $?; <command>`.
 Each profile part is present only when set, site `engine.job_profile` first,
-then job `profile`. Paths use shell quoting. The shell reads the line before
+then job `profile`. With `engine.job_exec` on, the command part is `exec <command>`
+when the command is one program by its absolute path with plain arguments
+(`runtime_policy.exec_command`): the program then replaces the shell and is the
+job's process. Every other command, and every command with the setting off, its
+default, is composed as written. The launch keeps which of the three it was, and
+SEND_SIGNAL's admission reads that fact (DL-586). Paths use shell quoting. The shell reads the line before
 sourcing either profile, so a profile's alias does not rewrite the command.
 Profile exports reach every part of the command, including `b` in `a & b`
 (DL-492). A failing profile exits the whole script with its status (E5).
@@ -459,7 +464,8 @@ overrides one command and its causal kills, never unrelated time-half kills.
 The wrapper's target is the command's group: it ends the list early once the
 group has no live member. A list holds at most 64 signals (DL-576).
 The engine sends no signal to a command (DL-576). Once the whole spec line
-reached the kernel, a KILLJOB writes one `kill` line with its list on the
+reached the kernel, an admitted SEND_SIGNAL writes one `signal` line with its
+list and nothing else follows (DL-586), and a KILLJOB writes one `kill` line with its list on the
 wrapper's pipe and leaves the pipe open; every other stop closes the pipe,
 and the wrapper sends TERM, the command grace, then KILL. A line is one write
 smaller than PIPE_BUF; a write that fails, the wrapper gone, is one line in
@@ -1923,10 +1929,13 @@ revision or record (DL-463, DL-569). The socket also serves queries and streamin
 frozen inventory; what follows is what each is for.
 
 - **sendevent parity** (maps 1:1 onto oracle EventKind): STARTJOB,
-  FORCE_STARTJOB, KILLJOB, ON_ICE/OFF_ICE, ON_HOLD/OFF_HOLD,
+  FORCE_STARTJOB, KILLJOB, SEND_SIGNAL (DL-586), ON_ICE/OFF_ICE, ON_HOLD/OFF_HOLD,
   ON_NOEXEC/OFF_NOEXEC, DISARM (DL-158), RELEASE_RESOURCE (DL-256),
   SET_GLOBAL, CHANGE_STATUS (inject STATUS). KILLJOB accepts `-k LIST` through
   control v5; an older server refuses it without a downgrade (DL-462, DL-498).
+  SEND_SIGNAL requires `-J` and `-k LIST`, as the vendor's does; it sends the
+  list to the running command's process and moves no state
+  ([control-protocol §3](control-protocol.md#3-mutating-verb-sendevent)).
   The `sendevent` command takes the event positionally or as `-E EVENT`, and it
   also takes the vendor's names JOB_ON_ICE, JOB_OFF_ICE, JOB_ON_HOLD, JOB_OFF_HOLD,
   JOB_ON_NOEXEC and JOB_OFF_NOEXEC. It sends the name without `JOB_`, so the

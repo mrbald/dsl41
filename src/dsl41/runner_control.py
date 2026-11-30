@@ -1436,6 +1436,18 @@ class ControlServer:
             ev = Event(at=at, kind=verb, payload={"job": job})
             if signals is not None:
                 ev.payload["kill_signals"] = list(signals)
+        elif verb == "SEND_SIGNAL":
+            # a job and its `signals`, written to the job's attempt; no state moves (DL-586)
+            from dsl41.runtime_policy import send_signals
+
+            job = payload.get("job")
+            if (error := self._check_job(job)) is not None:
+                return error
+            try:
+                sent = list(send_signals(payload.get("signals")))
+            except ValueError as exc:
+                return _failure("invalid_argument", f"invalid signals: {exc}")
+            ev = Event(at=at, kind="SEND_SIGNAL", payload={"job": job, "signals": sent})
         elif verb == "SET_GLOBAL":
             name, value = payload.get("name"), payload.get("value")
             if not (isinstance(name, str) and name):

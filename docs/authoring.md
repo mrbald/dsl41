@@ -1024,6 +1024,55 @@ validation. The absolute path must fit the host's Unix-socket path limit.
 path refuses startup, resume and update, even if inherited; reread reports
 the error beside a diff (DL-459, DL-463).
 
+### Write a command that takes signals
+
+An operator sends signals to a running job with
+`dsl41 sendevent -E SEND_SIGNAL -J job -k 10[,12,...]`. The engine stops nothing;
+the signals reach the program, which decides what each one does. This works
+only where the operator has turned on `engine.job_exec`
+([deploy](deploy.md#what-the-main-config-selects)), and only for a command that
+passes the five-line rule below. The engine then runs the command as
+`exec COMMAND`, so the program, not the shell, is the job's process (DL-586).
+
+1. Write one program and its arguments on one line, with spaces or tabs between words.
+2. Start the program word with a literal `/`. It may be inside quotes, as in `/opt/'My App'/load.sh`.
+3. Outside quotes, use ASCII letters, digits, `_ @ % + = : , . / -`, or `$NAME` and `${NAME}`.
+4. Single quotes hold literal text. Double quotes hold text and the same variables, with no backtick, no other `$` and no backslash. Quotes must balance.
+5. Any other command runs as written and refuses SEND_SIGNAL.
+
+So `/opt/etl/load.sh EU "$RUN_DATE"` takes signals. `load.sh EU`, `$APP_HOME/bin/load.sh`,
+`./load.sh`, `/opt/a.sh && /opt/b.sh`, `/opt/a.sh | tee x` and `/opt/a.sh > out` do not.
+Put such a command in a script and name the script by its absolute path. For a script
+under a variable directory, `/usr/bin/env "$APP_HOME/bin/load.sh" "$RUN_DATE"` passes on
+GNU/Linux: the shell expands the variables, and `env` replaces itself with the script.
+
+In JIL, a `command:` value that is wholly inside double quotes loses those quotes when it
+is read: `command: "/opt/My App/load.sh"` runs `/opt/My` with the argument `App/load.sh`.
+Quote the part that holds the space instead: `command: /opt/'My App'/load.sh EU`.
+
+The refusal says which case applies: the setting was off when the attempt started, or
+the command fails the rule. The engine decides at each launch. An update that turns the
+setting on reaches the next launch, never the attempt that runs.
+
+Know these limits before an operator turns the setting on:
+
+- A signal sent while the job's profiles still run reaches the shell, not yet the program.
+- Without `exec`, the shell may remain the job's process; it depends on the shell and on
+  the profiles. Measured examples: EL8's `/bin/sh` (bash 4.4) replaces itself for a command
+  alone and stays after a profile; Debian's dash stays after a profile; Debian's bash 5.2
+  replaces itself after a plain profile and stays after one that sets a trap. Where the
+  shell stayed, the setting changes what follows; elsewhere the program was already the
+  job's process.
+- A profile's EXIT, ERR, DEBUG and signal traps, and its `set -x` trace, do not apply to
+  the program.
+- A program killed by a signal ends TERMINATED. Where the shell stayed, it reported exit
+  128+n instead, which the job's exit-code rules read, usually as FAILURE; so `n_retrys`
+  and `f()` can see another result.
+- With no trap involved, bash gives the program the environment variable `_` only without
+  `exec`, and its `$BASH_COMMAND` reads `exec` with it. `SHLVL` can be one lower. bash
+  before 4.4, outside the supported production baseline, gives 126 instead of 127 for a
+  missing program.
+
 ## 7. Follow the other tracks for engine work
 
 This page leaves installation and engine operation to the [operator guide](deploy.md),

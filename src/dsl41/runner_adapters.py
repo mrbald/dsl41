@@ -44,7 +44,14 @@ from typing import Any, Final, Protocol, cast, get_args, runtime_checkable
 
 from dsl41 import runner_wrapper as _wrapper
 from dsl41.runner_wrapper import WrapperOutcome
-from dsl41.runtime_policy import LIMIT_RESOURCES, StreamMode, job_limits, stream_target
+from dsl41.runtime_policy import (
+    LIMIT_RESOURCES,
+    NotExec,
+    StreamMode,
+    job_limits,
+    not_exec,
+    stream_target,
+)
 from dsl41.canon import (
     ARTIFACT_FORMAT_VERSION,
     CanonError,
@@ -109,6 +116,9 @@ class AdapterContext:
     shell: str = "/bin/sh"
     site_profile: str | None = None
     std_file_mode: StreamMode = "append"
+    #: the applied `engine.job_exec`: a command the `exec` test accepts is composed as `exec
+    #: COMMAND` (DL-586)
+    job_exec: bool = False
 
 
 class AttemptObserver(Protocol):
@@ -146,8 +156,12 @@ class Launch:
     aborted: bool = False
     #: True once `abort` killed a wrapper that had launched nothing
     killed: bool = False
-    #: True from the first time the transport's buffer was seen empty after the spec line
+    #: True from the first time the transport's buffer was seen empty after the spec line, or
+    #: from the first readable `spawn.json` (DL-586)
     delivered: bool = False
+    #: why the command was not composed as `exec COMMAND`, None when it was: a fact of this
+    #: attempt, set when its spec is built, that SEND_SIGNAL's admission reads (DL-586)
+    not_exec: NotExec | None = "setting"
 
     @property
     def spec_sent(self) -> bool:
@@ -155,7 +169,9 @@ class Launch:
         the transport's buffer. Until then the wrapper cannot hold the line's newline, its last
         byte, so it has launched nothing (DL-359, DL-575). It latches: a line queued after the
         spec never makes it false, so `release` never kills a wrapper whose command runs
-        (DL-576). A lifeline this process closed was closed after the line was delivered; a
+        (DL-576). A readable `spawn.json` latches it too, since the wrapper writes the record
+        only after it read the spec line: a SEND_SIGNAL line, written only to an attempt whose
+        record was seen, then never stands in the buffer before the latch (DL-586). A lifeline this process closed was closed after the line was delivered; a
         killed wrapper got no line."""
         if not self.spec_written or self.killed:
             return False
@@ -195,8 +211,8 @@ class Launch:
         self.release()
 
     def send(self, line: Mapping[str, Any]) -> str | None:
-        """Write one line after the spec, the KILLJOB's `kill` line, as one write smaller than
-        PIPE_BUF, so the wrapper reads it whole (DL-576). The caller writes only once the spec
+        """Write one line after the spec, a KILLJOB's `kill` line or a SEND_SIGNAL's `signal`
+        line, as one write smaller than PIPE_BUF, so the wrapper reads it whole (DL-576, DL-586). The caller writes only once the spec
         line reached the kernel (`spec_sent`). Answers why it was not written, None when it
         was: a line too long for one atomic write, or a wrapper whose pipe is gone (EPIPE). A
         failed write never raises: the transport closes the pipe."""
@@ -594,7 +610,9 @@ def _build_run_spec(
     *,
     grace_seconds: float,
 ) -> tuple[Path, dict[str, Any]]:
-    """Build the live CMD wrapper input (ss6a, DL-492, DL-575)."""
+    """Build the live CMD wrapper input (ss6a, DL-492, DL-575). With `engine.job_exec` on, a
+    command the `exec` test accepts is composed as `exec COMMAND`; every other command is
+    composed as written (DL-586)."""
     # wire_from_profile gives the live CMD adapter a run root (spec-wiring 2b).
     assert ctx.run_root is not None
     spec_ir = job_ir.exec_
@@ -611,7 +629,9 @@ def _build_run_spec(
                 for profile in (ctx.site_profile, spec_ir.profile)
                 if profile is not None
             ),
-            spec_ir.command,
+            spec_ir.command
+            if not_exec(ctx.job_exec, spec_ir.command)
+            else f"exec {spec_ir.command}",
         ]
     )
     run_dir = (
@@ -696,7 +716,9 @@ class LocalCommandAdapter:
     The wrapper opens streams before the shell starts (DL-460, DL-492).
     The script joins the site profile, job profile and verbatim command with semicolons
     on one line. Each profile part exits on failure. Profiles cannot rewrite the command
-    through aliases; their exports reach every command part (DL-492). The selected shell
+    through aliases; their exports reach every command part (DL-492). With `engine.job_exec`
+    on, a command the `exec` test accepts is joined as `exec COMMAND`, so the program is the
+    job's process; the launch keeps that fact for SEND_SIGNAL (DL-586). The selected shell
     runs it with -c; the child applies job limits before exec.
     PENDING: E5 vendor parity for profile failure.
 
@@ -724,6 +746,8 @@ class LocalCommandAdapter:
         its whole spec line, which is reaped at once, or closes the lifeline, so the wrapper
         ends its command and records it as at engine death, and the wait for that is bounded."""
         run_dir, spec = _build_run_spec(job_ir, run_number, ctx, grace_seconds=self.grace_seconds)
+        assert isinstance(job_ir.exec_, ExecSpec)  # `_build_run_spec` asserts it first
+        launch.not_exec = not_exec(ctx.job_exec, job_ir.exec_.command)
         if not launch.aborted:
             try:
                 _prepare_output_files(job_ir, spec, ctx.std_file_mode)
@@ -809,6 +833,10 @@ class LocalCommandAdapter:
             seen = read(SPAWN_FILE)
             if seen.record is not None:
                 spawn = seen
+                # the wrapper writes `spawn.json` only after it read its whole spec line, so a
+                # line written to the attempt from now on can never make `release` kill the
+                # wrapper of a command that runs (DL-575, DL-586)
+                launch.delivered = True
                 launch.observer.spawn_recorded(seen)
             return seen
 

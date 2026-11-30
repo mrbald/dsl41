@@ -1115,7 +1115,7 @@ def test_bug10_restart_accepts_every_known_engine_key(short_root: Path) -> None:
     engine = (
         'environment = "applied"\njob_env = {NEW = "pending"}\nfw_default_interval_s = 30\n'
         'job_profile = "/unused/profile"\njob_shell = "/bin/sh"\nstd_file_mode = "truncate"\n'
-        "kill_signals = [15, 9]\nset_job_attribute_environmentals = false\n"
+        "kill_signals = [15, 9]\nset_job_attribute_environmentals = false\njob_exec = true\n"
         'status_hook = "/bin/true"\nstatus_hook_long_running_s = 5\n'
         'as_machine = ["executor"]\nmachine_policy = "local-eligible"\n'
         'access_map = "access.toml"\nexpired_dir = "expired"\n'

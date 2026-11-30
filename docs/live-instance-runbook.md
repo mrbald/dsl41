@@ -46,8 +46,8 @@ Ground rules (corpus hygiene per [CLAUDE.md](../CLAUDE.md) and
 - A resolution retires the item's `# PENDING:` marker, if it has one
   (DL-06). One provisional row of the coverage register claims each
   marker site (DL-209). The items with a marker are Q3c, Q3d, Q8b, Q8c,
-  Q8d, Q15, Q16 and E8. Q6, Q12, Q13, Q14, Q17, Q18, the SEM-20 box clause and rule 5
-  carry none.
+  Q8d, Q15, Q16, Q19 and E8. Q6, Q12, Q13, Q14, Q17, Q18, the SEM-20 box clause and
+  rule 5 carry none.
 - A semantic switch stays selectable after its question is settled
   (DL-252). The answer sets the switch's `autosys` value in the registry
   ([src/dsl41/semantics.py](../src/dsl41/semantics.py)). The default follows
@@ -905,6 +905,59 @@ with the insertion time, `_zr`'s end and `_gate`'s end.
 
 Capture the scheduler log lines. Cleanup: run `jil <<< "delete_job: dsl41_q18_seed"`
 and the same for `_gate`, `_bare`, `_win`, `_zero` and `_zr`.
+
+### Q19 — SEND_SIGNAL: a signal death, a job not running, a box (~3 minutes, runs two sleeps)
+
+The probe needs an agent whose `oscomponent.wrapper.exec.force` is true; ask for it, do not
+change an agent's parameters yourself. dsl41's defaults (dossier §9 Q19): a command that a
+signal from SEND_SIGNAL ends is TERMINATED (Q19a), and SEND_SIGNAL to a job that is not
+running (Q19b) or to a box (Q19c) is refused and records nothing.
+
+```
+jil <<'EOF'
+insert_job: dsl41_q19_sleep
+job_type: c
+machine: <M>
+command: /bin/sleep 120
+insert_job: dsl41_q19_box
+job_type: b
+insert_job: dsl41_q19_member
+job_type: c
+machine: <M>
+command: /bin/sleep 120
+box_name: dsl41_q19_box
+EOF
+sendevent -E SEND_SIGNAL -k 15 -J dsl41_q19_sleep    # not running: record the answer
+autorep -J dsl41_q19_sleep -d                        # record any status or event change
+sendevent -E STARTJOB -J dsl41_q19_box
+sleep 15; autorep -J dsl41_q19% -d                   # the box and its member RUNNING
+sendevent -E SEND_SIGNAL -k 15 -J dsl41_q19_box      # a running box: record the answer
+sleep 15; autorep -J dsl41_q19% -d                   # record any change to the box or member
+sendevent -E STARTJOB -J dsl41_q19_sleep
+sleep 15; autorep -J dsl41_q19_sleep                 # RUNNING
+sendevent -E SEND_SIGNAL -k 15 -J dsl41_q19_sleep
+sleep 15; autorep -J dsl41_q19_sleep -d              # record the status and the exit code
+```
+
+Each `sendevent` answer is one of three: refused (an error, nothing recorded), accepted
+with no effect (an event recorded, nothing changes), or accepted with an effect. dsl41
+refuses in Q19b and Q19c, so only the first agrees with it; record which of the three came.
+
+| Observation | What it shows |
+| --- | --- |
+| The first `sendevent` is refused | Q19b agrees with dsl41; record the message. |
+| It is accepted with no effect | Q19b diverges in the answer only: the vendor records the event. |
+| It changes the job's status or raises an alarm | Q19b diverges in effect: record what changed. |
+| The `sendevent` to the running box is refused | Q19c agrees with dsl41; record the message. |
+| It is accepted with no effect | Q19c diverges in the answer only. |
+| It changes the box, or the member ends | Q19c diverges in effect: the vendor signals a box's job; record what changed. |
+| The sleep ends TERMINATED | Q19a agrees with dsl41. |
+| The sleep ends FAILURE, with exit 143 or another code | Q19a diverges: the vendor reads the signal death as a failure. |
+
+Capture the scheduler log lines and any SENDSIGFAIL alarm. Cleanup: run
+`sendevent -E KILLJOB -J dsl41_q19_box` if it still runs, then
+`jil <<< "delete_job: dsl41_q19_member"` and the same for `dsl41_q19_box` and
+`dsl41_q19_sleep`.
 
 ### Q3c — does a member's latched tick survive into the next box run
 

@@ -37,6 +37,7 @@ from typing import TYPE_CHECKING, Any, Final
 from dsl41 import runner_procid as _procid
 from dsl41.engine_charts import AttemptOutcome
 from dsl41.runner_adapters import Launch, SpoolRecord
+from dsl41.runner_admission import AdmissionRefused
 from dsl41.runner_config import EngineSettings
 from dsl41.runner_journal import best_effort_report
 from dsl41.time_watchdog import time_watchdog
@@ -267,6 +268,70 @@ class EngineStops:
                 f" written: {problem}"
             )
             launch.abort()
+
+    def signal_refusal(self, job: str) -> AdmissionRefused | None:
+        """Why a SEND_SIGNAL of `job` is refused, or None when its line goes to the job's
+        attempt (DL-586). The engine's writer asks in the span that does not yield before the
+        line is written, so the answer holds for the write. Admitted only for a command job
+        whose current attempt is RUNNING, its spawn record seen, and whose command was composed
+        with `exec`, as its launch recorded; neither the catalog nor the setting is read for
+        that, since both can change while the attempt runs."""
+        engine = self.engine
+        job_ir = engine.oracle.catalog.jobs.get(job)
+        if job_ir is None:
+            return AdmissionRefused(f"SEND_SIGNAL: job {job!r} is unknown", code="unknown_job")
+        if job_ir.job_type != "CMD":
+            # PENDING: Q19c -- the vendor's answer for a box is not documented; refused
+            return AdmissionRefused(
+                f"SEND_SIGNAL: {job} is a {'box' if job_ir.job_type == 'BOX' else 'file watcher'};"
+                " only a command job's process takes a signal",
+                code="not_a_command",
+            )
+        view = engine.attempt_view(job)
+        if view is not None and view["state"] == "STOPPING":
+            return AdmissionRefused(
+                f"SEND_SIGNAL: a stop of {job}'s attempt is in progress", code="stop_in_progress"
+            )
+        launch = None if view is None else engine.attempt_facts(view["run_id"]).launch
+        if view is None or view["state"] != "RUNNING" or launch is None:
+            # PENDING: Q19b -- the vendor's answer for a job not running is not documented;
+            # refused
+            return AdmissionRefused(
+                f"SEND_SIGNAL: {job} is not running: no attempt of its current run is running",
+                code="job_not_running",
+            )
+        if launch.not_exec == "setting":
+            return AdmissionRefused(
+                f"SEND_SIGNAL: {job}'s attempt was launched with the setting engine.job_exec"
+                " off, so the engine cannot know that a signal reaches its program: without"
+                " exec the shell may remain the job's process; turn the setting on and the"
+                " next launch takes signals",
+                code="not_exec_composed",
+            )
+        if launch.not_exec == "command":
+            return AdmissionRefused(
+                f"SEND_SIGNAL: {job}'s command is not a program by its path with plain"
+                " arguments, so the engine cannot know that a signal reaches its program; put"
+                " the command in a script and name the script by its absolute path",
+                code="not_exec_composed",
+            )
+        return None
+
+    def send_signal(self, job: str, signals: Iterable[int]) -> None:
+        """Write a SEND_SIGNAL's `signal` line to the attempt `signal_refusal` admitted: the
+        wrapper sends each signal to the command's process, its leader, in order, and stops
+        nothing; what a signal does is the program's. Nothing is recorded and nothing waits; a line that cannot be written
+        is one line in the log (DL-586)."""
+        view = self.engine.attempt_view(job)
+        assert view is not None  # admitted by `signal_refusal` in the same span
+        facts = self.engine.attempt_facts(view["run_id"])
+        assert facts.launch is not None
+        problem = facts.launch.send({"signal": list(signals)})
+        if problem is not None:
+            best_effort_report(
+                f"dsl41: {facts.job}.{facts.run_number}.{facts.ordinal}: the signal line was not"
+                f" written: {problem}"
+            )
 
     def end_lost(self, attempt: str) -> None:
         """A wrapper that exited with no record and that the engine did not kill is lost. On

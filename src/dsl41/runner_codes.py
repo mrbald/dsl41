@@ -72,6 +72,13 @@ Code = Literal[
     "stale_plan",
     "update_in_progress",
     "tree_active",
+    # SEND_SIGNAL's refusals, decided in the engine's writer against the attempt the line would
+    # go to (DL-586): a box or a file watcher, no attempt whose spawn record was seen, a stop of
+    # that attempt under way, an attempt whose command was not composed with `exec`
+    "not_a_command",
+    "job_not_running",
+    "stop_in_progress",
+    "not_exec_composed",
 ]
 
 #: every code, for the table test and the decision writer

@@ -79,6 +79,7 @@ flowchart TD
 - The wrapper alone, or the whole tree, is killed with -9, and no `status.json` lands. Before it serves, the restart ends what carries the run root's cookie: the command and its children, never a wrapper, which carries none (DL-580). It then ends the attempt `unobservable{engine_death}`; it never waits for a wrapper, and a record a live wrapper writes after the restart's reading cannot revise the journal's outcome or the follow-up, though offline history can read its end time (DL-580) ([runner-design §7](../runner-design.md#7-journal-and-recovery-e1-prod-grade); §3, status.json; DL-424, DL-433).
 - A reboot: nothing survived it, and a restart reads no `boot_id` (§3, spawn.json; DL-42 item 5, DL-580).
 - A full disk: the record write fails and the wrapper exits 3. The missing record gives an `unobservable` attempt outcome (§3; §4 step 6; DL-426).
+- A SEND_SIGNAL: the engine writes a `signal` line, and the wrapper sends its signals to the command's process at once and records nothing; a death of the command by one of them is `signaled` (DL-575, DL-586).
 - An oracle kill: the engine writes the KILLJOB's `kill` line, and the wrapper sends its signals to the group five seconds apart and records the death; every other stop closes the pipe, and the wrapper sends TERM, waits the grace, then KILL (DL-576, [runner-design §6](../runner-design.md#6-adapters)).
 - A command that escapes its group with `setsid` or a double fork is not contained. That is a stated limit (runner-design §6a, "Containment honesty").
 

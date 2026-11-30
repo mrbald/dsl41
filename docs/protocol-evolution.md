@@ -259,6 +259,20 @@ integer configuration revision that declared it, written only while a seed is ow
 unguarded case are those of the owed attempts above, with a global not set, its revision and
 its readers' attempts in place of the attempt. The state version stays 29.
 
+**SEND_SIGNAL and `engine.job_exec` (DL-586).** The `sendevent` verb SEND_SIGNAL, its
+payload field `signals` and the refusal codes `not_a_command`, `job_not_running`,
+`stop_in_progress` and `not_exec_composed` are additions within dialect 5; an earlier engine
+answers the verb with `unknown_verb`. The event alphabet grows by one kind under the rule
+above: an admitted SEND_SIGNAL is an `input` record of that kind, and this build replays it
+as a no-op that writes nothing. An earlier build refuses a store whose replay meets one, by
+the kind's name. The record adds no field to any other record, and no state derives from it,
+so the state version stays 29. The setting `job_exec` is a runtime-policy field. A profile
+omits it while it is false, so every stored configuration, runtime hash and definition hash
+of an estate that leaves it off is unchanged; definition hashes leave it out in any case. An
+earlier build refuses a stored configuration that holds it, as it refuses any field it does
+not know, and refuses a main config that names it under `[engine]`. The wrapper protocol is
+unchanged: its `signal` line exists since DL-575.
+
 **Main-config captures and plans (DL-437, DL-438).** New configuration rows use version 3.
 A required `job_order` list names every catalog job exactly once. The catalog
 map is canonical and sorted; readers rebuild it in `job_order` order

@@ -25,6 +25,9 @@ positive integer signals ending in KILL (9). `sendevent -k 2,9` supplies it
 for that command and its causal kills (DL-462).
 A list holds at most 64 signals, so its `kill` line reaches the wrapper whole;
 a longer one is refused `invalid_argument` (DL-576).
+SEND_SIGNAL carries `payload.signals`, an ordered array of 1 to 64 supported
+positive integer signals. It sends them to a running command's process and
+changes no state (§3, DL-586).
 
 Every bundled client stamps v5. The engine and every client change together.
 A terminal UI started from an old build is refused by name and must be restarted.
@@ -330,6 +333,9 @@ changing job-definition hashes or stopping jobs, including while boxes run
 and replacements use the new map. A `kill_signals`-only update likewise
 changes no job definition and stops no job. Later KILLJOB effects take the new
 list; a `kill` line already written keeps its list (DL-462, DL-576).
+A `job_exec`-only update also changes no job definition and stops no job.
+Later launches take the new value; an attempt that runs keeps the way its
+command was composed (DL-586).
 
 Preparation uses the engine's startup cwd/environment and an isolated Python
 worker. The server deadline is 120 seconds. The `reread` client waits 130
@@ -421,6 +427,10 @@ The client action says what a client does next:
 | `stale_plan` | refused | the plan was diffed against another configuration rev or catalog than the engine runs (its revision or its catalog hash), the internal plan predates the engine (no estate directory), or the `read` a request names is not the staged read (DL-569) | run reread or update again |
 | `update_in_progress` | refused | another reread or update is preparing, or an update is stopping its jobs; `names` is empty (DL-569) | wait |
 | `tree_active` | refused | the update changes box membership while it would stop a job or a job of a touched tree is active; `names` lists the stops and the active jobs of those trees (DL-559) | operator: stop or wait for the named jobs, then update again |
+| `not_a_command` | refused | `SEND_SIGNAL` names a box or a file watcher (DL-586) | fix the request |
+| `job_not_running` | refused | `SEND_SIGNAL` names a job with no attempt whose spawn record the engine has seen (DL-586) | wait |
+| `stop_in_progress` | refused | `SEND_SIGNAL` names a job whose attempt is being stopped (DL-586) | operator |
+| `not_exec_composed` | refused | `SEND_SIGNAL` names an attempt whose command was not composed with `exec`; `error` says why: `engine.job_exec` was off at its launch, or the command is not a program by its path with plain arguments (DL-586) | operator: turn the setting on, or put the command in a script; the next launch takes signals |
 
 The update refusal rows are `update`'s refusals (DL-432): each writes nothing, and the
 answer's `names` lists the jobs or boxes it concerns. An `update` while the
@@ -454,6 +464,7 @@ tier or higher writes a receipt there, best effort (DL-146).
 |---|---|---|
 | job verbs | `job` | `STARTJOB`, `FORCE_STARTJOB`, `KILLJOB`, `ON_ICE`, `OFF_ICE`, `ON_HOLD`, `OFF_HOLD`, `ON_NOEXEC`, `OFF_NOEXEC`, `DISARM` *(DL-158)*, `RELEASE_RESOURCE` *(DL-256)* |
 | `KILLJOB` | `job`, optional `kill_signals` array | Without an override the current engine policy applies (DL-462, DL-498). |
+| `SEND_SIGNAL` | `job`, `signals` array | Sends the signals to the running command's process; no state moves (DL-586). |
 | `SET_GLOBAL` | `name` (a non-empty string), `value` (a string) | the empty string is a legal value: `v(G) = ""` is a legal condition, so an operator must be able to satisfy it |
 | `CHANGE_STATUS` | `job`, `status`, optional int `exit_code` | injected as `STATUS`, keeping overwrite parity |
 
@@ -474,6 +485,7 @@ a rehearsal's scenario file, or an adapter's result (DL-554).
 | `SET_GLOBAL` | `name` a non-empty string, `value` a string |
 | `STARTJOB`, `FORCE_STARTJOB`, `TIMER` | `deferred_cause` a string when present |
 | `KILLJOB` | `kill_signals`, when present, an array of at most 64 supported positive integer signals ending in KILL (9) (DL-576) |
+| `SEND_SIGNAL` | `signals`, an array of 1 to 64 supported positive integer signals, in order (DL-586) |
 | every kind | every field can be recorded: its name a Unicode scalar string, its value in the store's grammar, with no float and no lone surrogate (ss3.2, DL-228) |
 
 A boolean is never an integer. Any other integer, an `IntEnum` member
@@ -517,6 +529,32 @@ is `RELEASE_RESOURCE`, and its reason names the outcome:
 `sendevent RELEASE_RESOURCE (frees …)`, `(nothing held)`, or
 `(no effect: <status>; …)` naming the live status, such as
 `(no effect: RUNNING; …)`.
+
+`SEND_SIGNAL` (DL-586) is the vendor's `sendevent -E SEND_SIGNAL -J job -k
+n[,n...]`. It takes the job verbs' contract: the mandatory `expect` on
+`job:<name>`, recording in the store at admission, and replay. It adds one kind
+to the event alphabet under protocol-evolution §1's rule, one payload field
+and the four refusal codes of §2; no frame and no record kind. The engine
+decides it in its single writer against the job's current attempt, before
+the input takes an index. It is refused when the job is unknown
+(`unknown_job`), is a box or a file watcher (`not_a_command`), has no attempt
+whose spawn record the engine has seen (`job_not_running`), has an attempt
+being stopped (`stop_in_progress`), or has an attempt whose command was not
+composed with `exec` (`not_exec_composed`). That last fact is the attempt's
+own, kept by its launch: an update that changes `engine.job_exec` reaches the
+next launch only. An admitted SEND_SIGNAL moves no state, wakes nothing and has
+no follow-up; the oracle takes it as a no-op. Once its decision is durable,
+the engine writes one `signal` line with the list to the attempt's wrapper
+([wrapper-protocol §2a](wrapper-protocol.md#2a-the-inputs-after-the-spec-line)),
+which sends each signal to the command's process, its leader, not its group.
+No reply follows. A line that cannot be written is one line in the engine's
+log. A command that dies of a signal ends as any death by signal does: the
+wrapper records `signaled`, and the job is TERMINATED (E8). The admission
+proves that the spawn record was seen and the command was composed with
+`exec`, not that the program has replaced the shell: a signal that arrives
+while the profiles still run reaches the shell. A replay applies the input
+as the same no-op and writes nothing; a restart resends nothing, since the
+attempt ended with the engine that admitted it.
 
 **`expect` is mandatory** (DL-84, DL-90). It names the
 addressed entity, `job:<name>` for a job verb and `global:<name>` for
@@ -863,7 +901,7 @@ ignore this additive key.
 `settings` holds `timezone`, `timezone_aliases`, `semantics`,
 `external_instances` and, for OPS and ADM, `job_env` (DL-447). It holds the runtime-policy
 settings with their defaults, such as `job_shell`, `job_profile` and
-`std_file_mode` (DL-492) and `kill_signals` (DL-462). It holds
+`std_file_mode` (DL-492), `kill_signals` (DL-462) and `job_exec` (DL-586). It holds
 `fw_default_interval_s` only when that is not the default (DL-469).
 
 For OPS/ADM, `environment_view: "ops"` accompanies the applied

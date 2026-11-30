@@ -134,6 +134,7 @@ These are vendor features dsl41 does not have. They are listed without an order.
 - **FEAT-72**: `chk_auto_up` tells whether the scheduler and its servers are up. Nothing in `src/` names it; any `query` answers or fails.
 - **FEAT-73**: `cron2jil` converts a crontab to JIL. Nothing in `src/` names it.
 - **FEAT-74**: `REPLY_RESPONSE` answers a job waiting in WAIT_REPLY. It follows job types dsl41 does not have: no job type waits for a reply.
+- **FEAT-75**: SEND_SIGNAL differs from the vendor's in three documented points (DL-586, Q19): the vendor waits three seconds between the signals of a list, takes a negative number as the process group, and raises a `SENDSIGFAIL` alarm when a signal cannot be sent. dsl41 sends the list at once to the job's program, refuses a negative number and raises no alarm. The terminal UI's event console does not offer the event (`src/dsl41/runner_stops.py`, `signal_refusal`; `src/dsl41/runner_wrapper.py`, the `signal` line).
 
 ### After shipping
 

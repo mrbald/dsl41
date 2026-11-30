@@ -832,7 +832,10 @@ def _run_scenario(text: str) -> tuple[Oracle, list[str], list[str]]:
         payload: dict[str, object] = {}
         for token in parts[2:]:
             key, _, value = token.partition("=")
-            payload[key] = int(value) if value.lstrip("-").isdigit() else value
+            if key == "signals":  # SEND_SIGNAL's list, written as JSON: `signals=[10]`
+                payload[key] = json.loads(value)
+            else:
+                payload[key] = int(value) if value.lstrip("-").isdigit() else value
         scripted.append(parts[1])
         event = Event(
             at=T0 + timedelta(minutes=float(parts[0])),
@@ -841,6 +844,18 @@ def _run_scenario(text: str) -> tuple[Oracle, list[str], list[str]]:
         )
         emitted.extend(e.kind for e in o.feed(event))
     return o, emitted, scripted
+
+
+def test_the_scenario_reader_decodes_json_for_signals_only() -> None:
+    """`signals=[10]` is SEND_SIGNAL's list; every other value keeps the scalar reading, so a
+    global's value that looks like a list stays the text it was written as."""
+    jil = "insert_job: J0\njob_type: c\ncommand: true\n"
+    o, _, _ = _run_scenario(
+        jil
+        + "--\n0 SET_GLOBAL name=A value=[ready]\n0 SET_GLOBAL name=B value=[1,2]\n"
+        + "0 SEND_SIGNAL job=J0 signals=[10]\n"
+    )
+    assert (o.store.globals_["A"].value, o.store.globals_["B"].value) == ("[ready]", "[1,2]")
 
 
 def _cond_tree_rules(text: str) -> set[str]:
@@ -1475,6 +1490,7 @@ CITED_MODULES = (
     "runner_preflight",
     "runner_scheduler",
     "runner_startup",
+    "runner_stops",
     "runtime_policy",
 )
 CODE_CITE_RE = re.compile(r"\b(" + "|".join(CITED_MODULES) + r")((?:\.\w+)+)")

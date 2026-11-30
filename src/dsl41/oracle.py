@@ -197,7 +197,9 @@ payloads are in `oracle_facts` and `oracle_intents`.
 Every input that moves a job row is a root item on the job's instance of the `job` statechart:
 STATUS, STARTJOB, FORCE_STARTJOB, a window timer's replay, KILLJOB, the TIMER input, the flag
 inputs and RELEASE_RESOURCE. SET_GLOBAL's referencers and the period opening's removed holders
-are one root item each. The deadline alarms move no state. Each job row has one `job` instance
+are one root item each. The deadline alarms move no state. SEND_SIGNAL is no item at all: it
+changes no job state, wakes nothing and has no follow-up; the engine writes its line to the
+attempt's wrapper (DL-586). Each job row has one `job` instance
 on the state owner's executor (`RuntimeState.machines`) under the row's `job_key`, with
 `JobData` from the catalog (`job_data`). The owner restores them from the rows
 (`RuntimeState.keep_job_instances`), a fork copies them (`Executor.fork`, DL-339), and a row
@@ -737,6 +739,8 @@ class Oracle(OracleWriters):
         elif kind == RELEASE_RESOURCE:
             job = self._required_job(ev)
             self._root(job, ChartEvent(kind, Payload(units=RowUnits(self, job))))
+        elif kind == "SEND_SIGNAL":
+            pass  # moves nothing: the engine writes the signals to the attempt (DL-586)
         elif kind == "TIMER" and self._handle_timer(ev):
             return
         elif kind in _FLAG_INPUTS:

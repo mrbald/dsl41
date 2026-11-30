@@ -1966,6 +1966,13 @@ class Engine:
             await self.clock.wait_until(pending.at)
         if self.journal is not None:
             self.journal.prove()  # an engine that lost the root applies nothing (S6b)
+        if attempt.kind == "SEND_SIGNAL" and forced is None:
+            # admitted against the attempt its line goes to, from here to the write without a
+            # yield; a refusal takes no index (DL-586)
+            refusal = self.stops.signal_refusal(str(attempt.payload["job"]))
+            if refusal is not None:
+                self._refuse(pending, refusal)
+                return []
         # nothing moves before the wait: a cancel there leaves the engine as the store has it
         self.frontiers = admitted
         self.decisions.note(attempt)
@@ -2014,6 +2021,10 @@ class Engine:
         # the answer follows the durable decision and does not wait on its dispatch: a dispatch
         # that fails stops the engine with its own error, and never leaves the request unanswered
         self._answer(pending, applied.result)
+        if attempt.kind == "SEND_SIGNAL" and applied.result.decision == "applied":
+            # written once its decision is durable and before anything the input's time half
+            # implies is dispatched, so it goes to the attempt it was admitted against (DL-586)
+            self.stops.send_signal(str(attempt.payload["job"]), attempt.payload["signals"])
         # DL-462: time-half kills use the policy; only this command's cascade gets its override.
         default_signals = (self.profile or RuntimeProfile()).kill_signals
         override = default_signals
@@ -2502,6 +2513,7 @@ class Engine:
                 shell=resolve_job_shell(profile.job_shell),
                 site_profile=profile.job_profile,
                 std_file_mode=profile.std_file_mode,
+                job_exec=profile.job_exec,
             )
             task = loop.create_task(
                 self._latching(adapter.observe, job_ir, run_number, ctx, launch)

@@ -2951,6 +2951,16 @@ SCENARIO_ROWS: tuple[Row, ...] = (
         ),
         _row(
             surface="event",
+            member="SEND_SIGNAL",
+            klass=REFUSED,
+            cite="runner_stops.EngineStops.signal_refusal, DL-586",
+            effect="a rehearsal has no process to signal: the engine refuses the event with"
+            " job_not_running and the rehearsal fails; on a running engine the oracle takes it"
+            " as a no-op and the engine writes the signals to the attempt's wrapper",
+            trigger=_scn(BASE_JIL, "0 STARTJOB job=J0", "1 SEND_SIGNAL job=J0 signals=[10]"),
+        ),
+        _row(
+            surface="event",
             member="TIMER",
             klass=SUPPORTED,
             cite="ir-design ss7",
@@ -3229,6 +3239,13 @@ PROFILE_ROWS: tuple[Row, ...] = (
             "DL-462, DL-576, runner_stops.EngineStops.stop",
             "ordered KILLJOB signals, five seconds apart, sent by the wrapper; later kills take"
             " policy updates",
+        ),
+        _profile_row(
+            "job_exec",
+            "true",
+            "runtime_policy.not_exec, DL-586",
+            "a command that is one program by its absolute path with plain arguments runs as"
+            " exec COMMAND, so SEND_SIGNAL reaches the program; later launches take updates",
         ),
         _profile_row(
             "job_env",
@@ -4525,6 +4542,32 @@ LITERAL_ALT_ROWS: tuple[Row, ...] = (
 # ------------------------------------------------------------------ runtime
 
 RUNTIME_ROWS: tuple[Row, ...] = (
+    _row(
+        surface="runtime",
+        member="send-signal-not-running",
+        klass=PROVISIONAL,
+        cite="runner_stops.EngineStops.signal_refusal, DL-586",
+        label="Q19b",
+        sites=("runner_stops.EngineStops.signal_refusal#1",),
+        protocol="Q19",
+        effect="SEND_SIGNAL to a job with no running attempt is refused (job_not_running) and"
+        " records nothing; no vendor sentence gives the answer",
+        trigger=BASE_JIL,
+        quiet=GLOBAL_JIL,
+    ),
+    _row(
+        surface="runtime",
+        member="send-signal-box",
+        klass=PROVISIONAL,
+        cite="runner_stops.EngineStops.signal_refusal, DL-586",
+        label="Q19c",
+        sites=("runner_stops.EngineStops.signal_refusal#1",),
+        protocol="Q19",
+        effect="SEND_SIGNAL to a box is refused (not_a_command); the vendor names command jobs"
+        " only",
+        trigger=_estate(BOX_BLOCK),
+        quiet=BASE_JIL,
+    ),
     _row(
         surface="runtime",
         member="member-arm-scope",

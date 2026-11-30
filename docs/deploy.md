@@ -512,7 +512,9 @@ A resumed or new watch uses the applied default. Explicit job intervals take pre
 A restart reads `engine.kill_signals` from the current configuration on disk;
 its default is `[2, 9]`.
 An edit only to `job_env` advances the revision without stopping jobs,
-including while boxes run (DL-447). Later dispatches and replacements use
+including while boxes run (DL-447). An edit only to `engine.job_exec` does the
+same; later launches take it, and a running attempt keeps how its command was
+composed (DL-586). Later dispatches and replacements use
 the new map; attempts already running keep their recorded environment.
 `reread` and `update` require OPS and prepare inputs under the engine identity (DL-463, DL-567).
 `AUTOSERV`, `AUTOSYS`, `AUTOUSER` and `AUTOROOT` are unset unless this map
@@ -535,6 +537,20 @@ The applied launch settings control every CMD attempt (DL-492):
 - `engine.std_file_mode` is `"append"` by default. `"truncate"` truncates an
   explicit unprefixed output before each launch. `>` truncates and `>>`
   appends independently of this setting. Default per-run logs always append.
+- `engine.job_exec` is `false` by default, as the vendor's
+  `oscomponent.wrapper.exec.force`. `true` composes a command that is one
+  program by its absolute path with plain arguments as `exec COMMAND`, so the
+  program is the job's process and `sendevent -E SEND_SIGNAL` reaches it.
+  Other commands run as written and refuse SEND_SIGNAL. With the setting off,
+  every command runs as written and SEND_SIGNAL is refused, naming the setting.
+  Without it, the shell may remain the job's process, depending on the shell and
+  the profiles (examples under the link below). For such jobs, turning it on
+  changes how they end:
+  the profiles' traps no longer apply to the program, and a program killed by a
+  signal ends TERMINATED where the shell reported exit 128+n, which the job's
+  exit-code rules read, usually as FAILURE. Check the estate's commands under
+  [Write a command that takes signals](authoring.md#write-a-command-that-takes-signals)
+  first (DL-586).
 
 The wrapper opens streams before sourcing profiles. The author's
 [unsupported JIL inventory](authoring.md#2-check-which-constructs-dsl41-accepts)

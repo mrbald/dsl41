@@ -227,7 +227,9 @@ Generated invocation values take precedence.
 A `job_env` name follows the same pattern. Names that start with `DSL41_`, the names
 `AUTO_JOB_NAME` and `AUTORUN`, and values that hold a NUL are refused (DL-447).
 `engine.job_shell`, `engine.job_profile` and `engine.std_file_mode` take effect at
-launch (DL-492).
+launch (DL-492). So does `engine.job_exec`, off by default, which composes a command
+that is one program by its absolute path as `exec COMMAND`, so that SEND_SIGNAL
+reaches the program (DL-586, Q19).
 See [runner §6](runner-design.md#6-adapters) for dispatch durability.
 
 ### SEM-09 · max_exit_success shifts SUCCESS/FAILURE boundary **[V]**
@@ -1915,6 +1917,28 @@ each open question.
   invented time would start it on a run that never happened. No switch and no code marker: the
   default follows the vendor's own statement about a newly inserted job. The runbook's Q18
   protocol settles it.
+- Q19 (SEND_SIGNAL, DL-586): open, pinned defaults. Known: "Events" (AutoSys 12.1),
+  SEND_SIGNAL, "Sends a signal to a running job", needs `-k` and `-J`, and on UNIX is not
+  supported while the agent's `oscomponent.wrapper.exec.force` is false, its default; with
+  it true, chained commands are not supported and belong in a script **[V]**. "sendevent
+  Command -- Communicate with a Job in Progress" (AutoSys 24.2) sends it "to processes that
+  are associated with command jobs", and says it can kill a command job **[V]**. dsl41's
+  `engine.job_exec` mirrors that parameter, off by default. Three things stay unknown, each
+  with dsl41's default:
+  - **Q19a**: the job's status when a signal from SEND_SIGNAL ends the command. The default
+    is TERMINATED, as any death by a signal (E8).
+  - **Q19b**: the answer for a job that is not running. The default refuses it
+    (`job_not_running`) and records nothing.
+  - **Q19c**: SEND_SIGNAL on a box. The default refuses it (`not_a_command`), as the 24.2
+    page's "command jobs" suggests.
+
+  Two documented differences stay, by the stop procedure's design: the wrapper sends a list's
+  signals at once, where the 24.2 page has the agent sleep three seconds between them, and
+  it sends them to the command's process only, where the agent also takes a negative number
+  for its process group. dsl41 raises no SENDSIGFAIL alarm ("Alarms", 12.1); a line that
+  cannot be written is one line in the engine's log. No switch. `# PENDING: Q19b` and
+  `# PENDING: Q19c` mark the two refusals in `runner_stops.EngineStops.signal_refusal`;
+  Q19a needs none, since E8's rule decides it. The runbook's Q19 protocol settles the three.
 
 ## Sources
 Primary: Broadcom TechDocs, AutoSys Workload Automation 12.0/12.0.01/12.1/12.1.01 (Basic Box
