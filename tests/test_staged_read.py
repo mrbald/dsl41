@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from armed import armed_mark, ignores_term
 from reload_fixtures import in_process_worker
 from test_main_config import T0, config_file
 from test_main_config_restart import cli_engine
@@ -485,13 +486,16 @@ def test_dl569_scenario_13_a_reread_while_an_update_stops_or_the_engine_drains(
     tmp_path: Path, busy: str
 ) -> None:
     """The read is shown with the reason no update would take it now, and nothing is staged.
-    The job's stop ignores TERM, so its ladder holds the update or the drain open."""
-    slow = "trap '' TERM; sleep 30 & wait"
+    The job's stop ignores TERM, so its ladder holds the update or the drain open. The job
+    says when it ignores TERM, and the stop waits for that."""
+    armed = armed_mark(tmp_path, "slow")
+    slow = ignores_term(armed)
 
     async def scenario() -> None:
         _estate(tmp_path, **{"a.jil": _jil(A=slow)})
         async with _engine(tmp_path, SLOW) as (engine, server):
             await _start(server, "A")
+            await _until(armed.exists)
             (tmp_path / "a.jil").write_text(_jil(A="sleep 31"))
             plans = tmp_path / "run" / "plans"
             if busy == "stopping":

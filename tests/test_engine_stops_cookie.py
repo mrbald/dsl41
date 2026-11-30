@@ -406,10 +406,6 @@ def _kill(*paths: Path) -> None:
             os.kill(int(path.read_text().split()[0]), signal.SIGKILL)
 
 
-#: a TERM-ignoring child in the leader's group that writes its pid once it ignores TERM
-_STUBBORN = "/bin/sh -c \"trap '' TERM; echo \\$\\$ > {file}; exec sleep 30\" &\n"
-#: the leader waits for the child's marker, then exits 0
-_THEN_EXIT = "while [ ! -s {file} ]; do sleep 0.01; done\nexit 0\n"
 #: the first run leaves the child; a later run of the job only exits 0
 _FIRST_ONLY = "if [ -e {flag} ]; then exit 0; fi\ntouch {flag}\n"
 

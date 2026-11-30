@@ -53,18 +53,19 @@ step_install() { # the wheel, the nightbank estate, the drill's jobs, the unit a
     sudo tee "$DRILL_JOB" >/dev/null <<'SH'
 #!/bin/sh
 # The service drill's one command. long: sleep until stopped. stubborn: ignore TERM, so a
-# stop takes its KILL after the grace. leak: leave a child behind in its own session, which
-# keeps the attempt's DSL41_COOKIE, and exit 0. leak-and-run: leave the child and keep
-# running. The child appends "PID TERM" to the file named by its argument when TERMed. The
-# shell never execs its sleep, so its command line names the mode on every sh.
+# stop takes its KILL after the grace; it touches the file named by its argument once it
+# ignores TERM. leak: leave a child behind in its own session, which keeps the attempt's
+# DSL41_COOKIE, and exit 0. leak-and-run: leave the child and keep running. The child appends
+# "PID ARMED" to the file named by its argument once it traps TERM, and "PID TERM" when
+# TERMed. The shell never execs its sleep, so its command line names the mode on every sh.
 set -eu
 leave_child() {
-    setsid sh -c 'trap "echo \$\$ TERM >>\"\$1\"; exit 0" TERM; while :; do sleep 1; done' \
+    setsid sh -c 'trap "echo \$\$ TERM >>\"\$1\"; exit 0" TERM; echo $$ ARMED >>"$1"; while :; do sleep 1; done' \
         drill-leak-child "$1" </dev/null >/dev/null 2>&1 &
 }
 case $1 in
     long) sleep 600 ;;
-    stubborn) trap '' TERM; sleep 600 ;;
+    stubborn) trap '' TERM; touch "$2"; sleep 600 ;;
     leak) leave_child "$2"; exit 0 ;;
     leak-and-run) leave_child "$2"; sleep 600 ;;
     *) echo "drill-job: unknown mode $1" >&2; exit 2 ;;
@@ -223,11 +224,15 @@ step_kill_engine() { # SIGKILL of the engine: the unit restarts it and the run g
     wait_for 60 "DRILL_LONG_C settled after KILLJOB" attempt_settled DRILL_LONG_C
 }
 
+# the stubborn command touched its mark after it began to ignore TERM
+stubborn_armed() { sudo test -e "$STUBBORN_ARMED"; }
 step_drain() { # systemctl stop with a live job: TERM, the grace, KILL, a clean shutdown
     local mark t0 took after down
     down=$(hook_count engine_down)
+    sudo rm -f "$STUBBORN_ARMED"
     request FORCE_STARTJOB DRILL_STUBBORN_C
     wait_for 60 "DRILL_STUBBORN_C is running" attempt_is DRILL_STUBBORN_C 1 RUNNING
+    wait_for 30 "DRILL_STUBBORN_C ignores TERM" stubborn_armed
     mark=$(date +%s)
     t0=$SECONDS
     sudo systemctl stop "$UNIT"
@@ -304,6 +309,8 @@ step_reload() { # reread and update with a live job and a changed definition (DL
     wait_for 60 "DRILL_LONG_C settled after KILLJOB" attempt_settled DRILL_LONG_C
 }
 
+# a leak row's child wrote that it traps TERM
+armed() { sudo grep -qx '[0-9][0-9]* ARMED' "$LEAK_MARK" 2>/dev/null; }
 # the leak row's child PID wrote that it got TERM, and is gone
 termed() { # termed PID
     sudo grep -qx "$1 TERM" "$LEAK_MARK" 2>/dev/null && ! sudo kill -0 "$1" 2>/dev/null
@@ -328,6 +335,7 @@ step_leak() { # a left child runs on live; the restart TERMs it (DL-576, DL-580)
     wait_for 60 "DRILL_LEAK_C succeeded" job_is DRILL_LEAK_C SUCCESS
     wait_for 30 "DRILL_LEAK_C settled" attempt_settled DRILL_LEAK_C
     wait_for 30 "the child DRILL_LEAK_C left runs on" alive drill-leak-child
+    wait_for 30 "the child DRILL_LEAK_C left traps TERM" armed
     if sudo grep -q TERM "$LEAK_MARK" 2>/dev/null; then
         fail "the engine signalled the child DRILL_LEAK_C left"
     fi
@@ -345,6 +353,7 @@ step_leak() { # a left child runs on live; the restart TERMs it (DL-576, DL-580)
     request FORCE_STARTJOB DRILL_LEAK_LIVE_C
     wait_for 60 "DRILL_LEAK_LIVE_C is running" attempt_is DRILL_LEAK_LIVE_C 1 RUNNING
     wait_for 30 "the child is there" alive drill-leak-child
+    wait_for 30 "the child traps TERM" armed
     child=$(pids_of drill-leak-child)
     [ "$(wc -w <<<"$child")" = 1 ] || fail "more than one child: $child"
     main=$(prop MainPID)

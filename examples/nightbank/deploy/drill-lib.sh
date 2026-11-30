@@ -28,8 +28,10 @@ HOOK_EVENTS=$NIGHT/status-hooks.jsonl
 # the drill's own jobs and their command, installed beside the estate
 DRILL_JIL=$ESTATE/drill.jil
 DRILL_JOB=/opt/dsl41/drill/bin/drill-job
-# where the leak row's child writes the signal it got
+# where the leak row's child writes the signal it got, and ARMED once it traps TERM
 LEAK_MARK=$NIGHT/leak-child.signal
+# what the stubborn command touches once it ignores TERM
+STUBBORN_ARMED=$NIGHT/stubborn.armed
 # the leak row's drill-only drop-in; under /run, so a reboot drops it too
 LEAK_DROP_IN=/run/systemd/system/$UNIT.d/90-drill-leak.conf
 # what the drill keeps between rows; not /tmp, which a container restart empties
@@ -141,7 +143,7 @@ condition: v(DRILL_GATE) = OPEN
 
 insert_job: DRILL_STUBBORN_C
 job_type: c
-command: $DRILL_JOB stubborn
+command: $DRILL_JOB stubborn $STUBBORN_ARMED
 machine: bank_core
 owner: dsl41
 condition: v(DRILL_GATE) = OPEN

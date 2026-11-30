@@ -25,6 +25,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from armed import armed_mark as _armed
 from store_surgery import rows
 
 from dsl41.ir import lower_source
@@ -54,13 +55,6 @@ def _script(tmp_path: Path, name: str, body: str) -> str:
     path.write_text(body)
     # `exec`, so the script is the group's leader on every /bin/sh: dash forks for `-c`
     return f"exec /bin/sh {path}"
-
-
-def _armed(tmp_path: Path, name: str) -> Path:
-    """The file a command's script touches once its trap is set: a stop sent after it is seen
-    reaches the trap, whatever the scheduler did (readiness from the command, never from
-    `spawn.json` or a timer)."""
-    return tmp_path / f"{name}.armed"
 
 
 def _start(
@@ -525,7 +519,8 @@ def test_a_crash_while_draining_is_reported_at_the_restart(tmp_path: Path) -> No
     cause, and journals `drain_interrupted` from the replayed lifecycle, before `engine
     started`."""
     run_root = tmp_path / "run"
-    command = _script(tmp_path, "stubborn", "trap '' TERM\nsleep 30\n")
+    armed = _armed(tmp_path, "stubborn")
+    command = _script(tmp_path, "stubborn", f"trap '' TERM\ntouch {armed}\nsleep 30\n")
     text = _jil({"j": command})
     slow = EngineSettings(grace_term_s=5.0, grace_kill_s=1.0)
 
@@ -534,6 +529,7 @@ def test_a_crash_while_draining_is_reported_at_the_restart(tmp_path: Path) -> No
         loop = asyncio.ensure_future(engine.run_until_quiescent(datetime.max))
         _start_jobs(engine, "j")
         await _spawned(run_root, "j")
+        await _until(armed.exists)
         await _until(lambda: engine.attempt_view("j") is not None)
         await engine.request_stop()
         loop.cancel()  # the engine dies mid-drain: no shutdown record
@@ -1336,13 +1332,6 @@ def test_a_record_during_the_ladder_never_cancels_the_closing_kill(tmp_path: Pat
     assert (ended["outcome"], ended["cause"]) == ("stopped", "engine_stop")
 
 
-def _leader_and_stubborn_child(tmp_path: Path, children: Path, on_term: str = "exit 0") -> str:
-    """A shell leading its group that ends on TERM, and a child that ignores TERM; each child's
-    pid is appended to `children`."""
-    body = f"(trap '' TERM; exec sleep 30) &\necho $! >> {children}\ntrap '{on_term}' TERM\nwait\n"
-    return _script(tmp_path, "leader", body)
-
-
 def _kill_all(children: Path) -> None:
     if children.exists():
         for line in children.read_text().split():
@@ -1427,7 +1416,10 @@ def test_an_oracle_kill_stays_the_cause_across_a_drain_and_a_crash(
         _crash_after_int(tmp_path)
         return
     run_root = tmp_path / "run"
-    command = _script(tmp_path, "slow", "trap 'sleep 1; exit 0' TERM\nsleep 30 &\nwait $!\n")
+    armed = _armed(tmp_path, "slow")
+    command = _script(
+        tmp_path, "slow", f"trap 'sleep 1; exit 0' TERM\ntouch {armed}\nsleep 30 &\nwait $!\n"
+    )
     text = _jil({"j": command})
     slow = EngineSettings(grace_term_s=5.0, grace_kill_s=1.0)
 
@@ -1436,6 +1428,7 @@ def test_an_oracle_kill_stays_the_cause_across_a_drain_and_a_crash(
         loop = asyncio.ensure_future(engine.run_until_quiescent(datetime.max))
         _start_jobs(engine, "j")
         await _spawned(run_root, "j")
+        await _until(armed.exists)
         await _until(lambda: engine.attempt_view("j") is not None)
         with monkeypatch.context() as blind:
             blind.setattr(Observer, "status_recorded", lambda *_: None)

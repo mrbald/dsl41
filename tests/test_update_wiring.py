@@ -29,6 +29,7 @@ from typing import Any, cast
 from types import SimpleNamespace
 
 import pytest
+from armed import armed_mark, ignores_term
 from store_surgery import rows
 from update_wiring_barrier import (
     FAULT_DEADLINES_S,
@@ -681,7 +682,8 @@ def test_a_plan_job_the_oracle_starts_while_the_update_stops_waits_for_the_appli
     """The dispatch filter: while the update stops a job that ignores TERM, the oracle starts a
     job the plan changes; the start is journaled `dispatch_pending` after the intent and is
     dispatched only after `config applied`, under the new definition."""
-    slow = "trap '' TERM; sleep 30 & wait"
+    armed = armed_mark(tmp_path, "slow")
+    slow = ignores_term(armed)
     estate = Estate(tmp_path, _jil({"slow": slow, "dep": "sleep 30"}))
     run_root = tmp_path / "run"
     marker = tmp_path / "dep.new"
@@ -692,6 +694,7 @@ def test_a_plan_job_the_oracle_starts_while_the_update_stops_waits_for_the_appli
         loop = asyncio.ensure_future(engine.run_until_quiescent(datetime.max))
         _start_jobs(engine, "slow")
         await _running(engine, "slow")
+        await _until(armed.exists)
         estate.write(_jil({"slow": "sleep 31", "dep": f"touch {marker}; exec sleep 30"}))
         token = _plan(engine, estate)
         answer = await _update(engine, token)
@@ -827,8 +830,10 @@ def test_a_crash_between_intent_and_application_resumes_to_applied_before_any_di
     loop step before any dispatch of a plan job: the removed job is not rerun, the changed
     idempotent one is, a marked one is held as interrupted, and a running job whose mark the
     plan adds is held under the applied marked set."""
-    slow = "trap '' TERM; sleep 30 & wait"
-    text = _jil({"gone": slow, "idem": slow, "held": slow, "other": slow, "newmark": slow})
+    jobs = ("gone", "idem", "held", "other", "newmark")
+    armed = {job: armed_mark(tmp_path, job) for job in jobs}
+    slow = {job: ignores_term(armed[job]) for job in jobs}
+    text = _jil(slow)
     estate = Estate(tmp_path, text)
     run_root = tmp_path / "run"
     slow_grace = EngineSettings(grace_term_s=5.0, grace_kill_s=1.0)
@@ -845,12 +850,20 @@ def test_a_crash_between_intent_and_application_resumes_to_applied_before_any_di
             launched=main.profile_of(prepare_estate(estate.dir)),
         )
         loop = asyncio.ensure_future(engine.run_until_quiescent(datetime.max))
-        _start_jobs(engine, "gone", "idem", "held", "other", "newmark")
-        await _running(engine, "gone", "idem", "held", "other", "newmark")
+        _start_jobs(engine, *jobs)
+        await _running(engine, *jobs)
+        await _until(lambda: all(mark.exists() for mark in armed.values()))
         estate.write(
             # `newmark` is left running and marked: the crash interrupts it, and the restart
             # chooses its plan under the applied marked set
-            _jil({"idem": "sleep 31", "held": "sleep 31", "other": slow, "newmark": slow}),
+            _jil(
+                {
+                    "idem": "sleep 31",
+                    "held": "sleep 31",
+                    "other": slow["other"],
+                    "newmark": slow["newmark"],
+                }
+            ),
             {"held": "posts twice", "newmark": "posts twice"},
         )
         answer = await _update(engine, _plan(engine, estate))
@@ -951,8 +964,8 @@ def test_a_restart_after_an_update_runs_the_applied_configuration_and_replays_ac
 
 
 def test_a_snapshot_taken_while_the_update_stops_carries_it(tmp_path: Path) -> None:
-    slow = "trap '' TERM; sleep 30 & wait"
-    estate = Estate(tmp_path, _jil({"slow": slow}))
+    armed = armed_mark(tmp_path, "slow")
+    estate = Estate(tmp_path, _jil({"slow": ignores_term(armed)}))
     run_root = tmp_path / "run"
     slow_grace = EngineSettings(grace_term_s=5.0, grace_kill_s=1.0)
 
@@ -970,6 +983,7 @@ def test_a_snapshot_taken_while_the_update_stops_carries_it(tmp_path: Path) -> N
         loop = asyncio.ensure_future(engine.run_until_quiescent(datetime.max))
         _start_jobs(engine, "slow")
         await _running(engine, "slow")
+        await _until(armed.exists)
         estate.write(_jil({"slow": "sleep 31"}))
         await _update(engine, _plan(engine, estate))
         engine.take_snapshot()
@@ -1259,8 +1273,8 @@ def test_while_an_update_stops_a_retry_waits_for_it_and_another_update_is_refuse
     same admission and, once applied, the same application; another plan is refused with
     `update_in_progress`; a sendevent's request id is a reuse. An update sent after the engine
     began to drain is refused with `engine_draining`."""
-    slow = "trap '' TERM; sleep 30 & wait"
-    estate = Estate(tmp_path, _jil({"slow": slow, "b": "sleep 1"}))
+    armed = armed_mark(tmp_path, "slow")
+    estate = Estate(tmp_path, _jil({"slow": ignores_term(armed), "b": "sleep 1"}))
     run_root = tmp_path / "run"
     slow_grace = EngineSettings(grace_term_s=2.0, grace_kill_s=1.0)
     answers: dict[str, UpdateAnswer] = {}
@@ -1284,6 +1298,7 @@ def test_while_an_update_stops_a_retry_waits_for_it_and_another_update_is_refuse
         )
         _start_jobs(engine, "slow")
         await _running(engine, "slow")
+        await _until(armed.exists)
         estate.write(_jil({"slow": "sleep 31", "b": "sleep 1"}))
         first = _plan(engine, estate)
         estate.write(_jil({"slow": "sleep 32", "b": "sleep 1"}))
@@ -1427,9 +1442,9 @@ def test_the_update_verb_refuses_a_malformed_request_and_answers_a_slow_applicat
     from test_main_config import estate_file
     from dsl41 import main_config as main
 
-    slow = "trap '' TERM; sleep 30 & wait"
+    armed = armed_mark(short_root, "slow")
     path = estate_file(short_root)
-    (short_root / "a.jil").write_text(_jil({"slow": slow}))
+    (short_root / "a.jil").write_text(_jil({"slow": ignores_term(armed)}))
     candidate = main.prepare(path)
     run_root = short_root / "run"
     slow_grace = EngineSettings(grace_term_s=3.0, grace_kill_s=1.0)
@@ -1470,6 +1485,7 @@ def test_the_update_verb_refuses_a_malformed_request_and_answers_a_slow_applicat
             answers["unknown"] = await asyncio.to_thread(ask, retry_only=True, **envelope)
             _start_jobs(engine, "slow")
             await _running(engine, "slow")
+            await _until(armed.exists)
             (short_root / "a.jil").write_text(_jil({"slow": "sleep 31"}))
             server._application_window = lambda: 0.05
             answers["pending"] = await asyncio.to_thread(ask, wait=True, **envelope)

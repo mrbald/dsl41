@@ -98,8 +98,18 @@ def mark(head):
         if row['state'] == 'OPEN' and row['head'] == head:
             row.update(state='MERGED', merge_commit=cfg.get('wrong_merge_commit') or head)
 if cfg.get('hang') == tool:
+    # the child says when it ignores TERM; the readiness file is written after that
+    armed = P(cfg['ready']).with_suffix('.armed')
     child = subprocess.Popen([sys.executable, '-c',
-        'import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); time.sleep(300)'], env=env)
+        'import signal,sys,time; signal.signal(signal.SIGTERM,signal.SIG_IGN); '
+        'open(sys.argv[1],"w").close(); time.sleep(300)', str(armed)], env=env)
+    deadline = time.monotonic() + 10
+    while not armed.exists() and child.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    if not armed.exists():
+        child.kill()
+        child.wait()
+        sys.exit(97)
     print('stdout before stop', flush=True)
     print('stderr before stop', file=sys.stderr, flush=True)
     ready = P(cfg['ready'])
