@@ -152,21 +152,40 @@ def _restore_child_subreaper():
 _RUN_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
+def _note_run_ends() -> list[int]:
+    """Count each end of `dsl41 run` in this process: `cli_run._ignore_stop_signals` is
+    wrapped once, at import, so a test's own `monkeypatch.undo()` cannot remove the count."""
+    from dsl41 import cli_run
+
+    ends = [0]
+    ignore = cli_run._ignore_stop_signals
+
+    def ignore_and_count() -> None:
+        ends[0] += 1
+        ignore()
+
+    cli_run._ignore_stop_signals = ignore_and_count
+    return ends
+
+
+_RUN_ENDS = _note_run_ends()
+
+
 @pytest.fixture(autouse=True)
 def _restore_run_signal_handlers():
-    """`dsl41 run` installs asyncio handlers for SIGINT, SIGTERM and SIGHUP,
-    and closing its loop sets each to the default rather than back to the
-    handler it found. Tests run it in-process, and under coverage the handler
-    it found is coverage's SIGTERM handler, which saves the worker's data.
-    Each test gets back the handlers it started with, where the handler now is
-    what closing the loop leaves (`SIG_DFL`, or `default_int_handler` for
-    SIGINT). Any other change is the leak detector's to name (DL-355)."""
+    """The end of `dsl41 run` sets SIGINT, SIGTERM and SIGHUP to `SIG_IGN` and does not put
+    back the handlers it found (DL-581). Tests run it in-process, and under coverage the
+    handler it found is coverage's SIGTERM handler, which saves the worker's data. A test in
+    which the run's end ran gets back the handlers it started with, where the handler now is
+    the ignore. Any other change, and any change in a test where the run's end did not run,
+    is the leak detector's to name (DL-355); the detector then puts it back too."""
+    ends = _RUN_ENDS[0]
     handlers = [signal.getsignal(sig) for sig in _RUN_SIGNALS]
     yield
     for sig, handler in zip(_RUN_SIGNALS, handlers, strict=True):
         now = signal.getsignal(sig)
-        left = now is signal.SIG_DFL or now is signal.default_int_handler
-        if handler is not None and now is not handler and left:
+        ended = _RUN_ENDS[0] != ends
+        if ended and handler is not None and now is not handler and now is signal.SIG_IGN:
             signal.signal(sig, handler)
 
 

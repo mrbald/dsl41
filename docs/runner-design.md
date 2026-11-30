@@ -306,6 +306,59 @@ contract deliberately lets injected STATUS overwrite terminal statuses
 (sendevent CHANGE_STATUS parity). Thus, if a late completion is fed
 through, it silently rewrites history.
 
+**The end of `dsl41 run` (DL-581).** Every way out of `_serve_run` goes through
+one end in two parts: a refusal before or under the lock, a failed replay, a
+refused bind or access map, a start's rollback, an interrupt and the normal
+end. A refusal the command makes before `_serve_run` (a missing config, a
+catalog that does not load, the genesis check, the first preflight) holds no
+lock, store or engine, and exits 2 as before, with no signal protection.
+The settle comes first. It shuts down what the run started, with the join
+timeouts it has: the attached TUI, the loop, the control server and its
+handlers, then the hooks, pending replies, tasks and worker joins. What the
+engine met is read before the TUI is detached. The lifecycle's shutdown
+record and the snapshot that covers it are written in the loop, so a failed
+write of either fails the engine and the run exits 1. A fault met in the
+settle counts. A statechart error turns 0 or 1 into 7, as one a subscriber
+meets while the server closes or the TUI exits does, and keeps any other
+code, an established 6 or 2 included. Any other fault, a TUI whose own exit
+raises or returns nonzero included, turns 0 into 1. The code is decided once,
+at the end of the settle, and not from the failure latch alone, so a
+time-half stop's 6 stays 6. An exception no step caught gets the code the
+verb gave it: 2 for an `EngineError`, and under `--config` also for a
+`RereadRefused` or an `OSError`; 7 for a statechart error; else 1 with its
+traceback. That code is never below what the engine had already met: 7 after
+a statechart error, 6 after a time-half stop. A `KeyboardInterrupt`, a
+`SystemExit` or a cancellation settles what the run holds, best effort, and
+goes on unchanged. The settle's three outer stages, the loop's join, the
+server's close and the engine's shutdown, each run in the `finally` of the one
+before, so an interrupt in one stage does not skip the next. Inside the
+engine's shutdown the hooks, replies, tasks and worker joins run in sequence. The limit: a
+cancellation of the main task while an attached TUI is open leaves the TUI's
+task to asyncio's own cleanup after the unlock; once the run's handlers are
+installed, no signal cancels the main task. The `shutdown_during_startup` fallback record and the
+`engine_refused` delivery are best effort and come before the leave. A
+second stop signal keeps its meaning during a drain.
+The leave ignores TERM, INT and HUP from its start to the process's end. A
+stop or reload that a signal queued before then does nothing. Then the leave
+cancels the loop's stall watchdog, closes the store and releases the lock,
+each step on its own. A step that fails is one line in the engine's log, and
+the code stands, 0 included: every commit is durable before it. The release
+is the run's only one: a start refused under the lock `dsl41 run` supplied
+leaves the lock to the leave, while a start that took its own lock, as
+`rehearse` does, still gives it back itself. The last line, `engine stopped:
+...`, is one unbuffered write after the store's close and the unlock. A
+standard stream whose flush fails at the leave is pointed at `/dev/null`, so
+the interpreter's own flush at exit cannot fail on it. The limit: a stream
+that breaks after the leave and is written to after it can still turn the
+code into 120. The signal handlers of `dsl41 run` are plain handlers of the
+main thread that queue their callback on the loop. They are outside
+asyncio's registry, so the loop's close sets no default over the ignore. A
+signal that lands in the instant before the loop sleeps is taken at its next
+wake, within a second while the engine serves. SIGHUP reloads an armed
+access map once its reload handler is installed, before the control socket
+answers. From the start of the serve, before the lock, until then, it writes
+one line and changes nothing. A restart's inspection closes are guarded the same way.
+
 ## 5. Scheduler — the calendar the oracle deliberately lacks
 
 The oracle "owns no calendar". In trace tests, the script injects STARTJOB

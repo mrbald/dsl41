@@ -471,7 +471,7 @@ def test_dl563_a_clean_stop_and_a_cancellation_set_no_latch_and_end_as_before(
             )
             await _until(lambda: engine._queue)
             run_end = cli_run._RunEnd(loop, None, None, {loop} if end == "engine_stop" else set())
-            code = await cli_run._stop_and_judge(engine, server, run_end)
+            code = await cli_run._stop_and_judge(engine, server, run_end, cli_run._Held())
             async with asyncio.timeout(TIMEOUT_S):
                 cut = await queued.read()
             assert not engine.failure.is_set
@@ -981,7 +981,7 @@ def test_dl563_a_later_task_fault_never_changes_the_exit_the_first_cause_chose(
                 await asyncio.wait({loop})
             run_end = cli_run._RunEnd(loop, None, None, {loop})
             try:
-                return await cli_run._stop_and_judge(engine, server, run_end)
+                return await cli_run._stop_and_judge(engine, server, run_end, cli_run._Held())
             except UnhandledEvent as exc:  # the `run` verb's guard (`stops_on_statechart_error`)
                 return statechart_report(exc)
             except Exception as exc:  # an uncaught error ends the CLI with 1
@@ -1177,7 +1177,7 @@ def test_dl563_the_exit_status_is_the_gravest_fault_in_any_order(
                 await asyncio.wait({loop})
             run_end = cli_run._RunEnd(loop, None, None, {loop})
             try:
-                return await cli_run._stop_and_judge(engine, server, run_end)
+                return await cli_run._stop_and_judge(engine, server, run_end, cli_run._Held())
             except UnhandledEvent as exc:  # the `run` verb's guard (`stops_on_statechart_error`)
                 return statechart_report(exc)
         finally:
@@ -1300,7 +1300,7 @@ def test_dl563_a_failed_engine_s_shutdown_raises_nothing_over_the_judge(
             assert loop.cancelled() and isinstance(engine.failure.cause, sqlite3.OperationalError)
             run_end = cli_run._RunEnd(loop, None, None, {loop})
             try:
-                return await cli_run._stop_and_judge(engine, server, run_end)
+                return await cli_run._stop_and_judge(engine, server, run_end, cli_run._Held())
             except UnhandledEvent as exc:  # the `run` verb's guard (`stops_on_statechart_error`)
                 return statechart_report(exc)
             except Exception as exc:  # an uncaught error ends the CLI with 1

@@ -97,6 +97,7 @@ from dsl41.runner_config import (
 )
 from dsl41.runner_journal import (
     STORE_NAME,
+    best_effort,
     best_effort_report,
     Journal,
     OpenAttempt,
@@ -386,7 +387,8 @@ def start_run(
     With a run root: take its lock, refuse a used root, create `runs/`, `plans/` and
     `engine.db`, write the configuration and `engine started`. Without one (a rehearsal), the
     same records go to a `MemoryStore`. `launched` is the launch's profile; the wired
-    components are read back over it. A failure releases the lock."""
+    components are read back over it. A failure releases a lock this call took; a lock the
+    caller supplied stays the caller's to release (DL-581)."""
     if run_root is None:
         return _genesis(
             catalog,
@@ -403,6 +405,7 @@ def start_run(
             source_capture=source_capture,
             hook_configured=hook_configured,
         )
+    owned = lock is None
     lock = lock or acquire_run_root(run_root)
     try:
         refuse_old_root(run_root)
@@ -430,7 +433,8 @@ def start_run(
             hook_configured=hook_configured,
         )
     except BaseException:
-        lock.release()
+        if owned:
+            lock.release()
         raise
 
 
@@ -614,11 +618,13 @@ async def resume_run(
 
     A refused restart holds nothing: every task it started is cancelled and collected, the store
     is closed with `shutdown_during_startup` recorded when it was opened and the start's history
-    row committed (DL-553), and the lock is released last."""
+    row committed (DL-553), and a lock this call took is released last; a lock the caller
+    supplied stays the caller's to release (DL-581)."""
     if grace_seconds is not None:
         settings = (settings or EngineSettings()).overridden(grace_term_s=grace_seconds)
     # acquire first (S6a, DL-99): a mutex taken after the first read or side effect is not a
     # mutex
+    owned = lock is None
     lock = lock or acquire_run_root(run_root)
     journals: list[Journal] = []
     engines: list[Engine] = []
@@ -656,10 +662,11 @@ async def resume_run(
                     journal.engine("shutdown_during_startup", restored.now_present())
             with contextlib.suppress(Exception):
                 journal.detach()
-        lock.release()
+        if owned:
+            lock.release()
         raise
     finally:
-        inspections.close()
+        best_effort("the restart's inspection close", inspections.close)
     return engine
 
 
@@ -715,7 +722,7 @@ async def _resume_under_lock(
             start if rev == first else _load_active_configuration(store, rev, where=str(path))
         )
     except BaseException:
-        store.close()
+        best_effort("the inspected store's close", store.close)
         raise
     journal = Journal(
         store,

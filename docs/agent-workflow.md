@@ -184,8 +184,14 @@ handler, a child process not yet reaped and a live non-daemon thread.
 A restore fixture undoes only a production path's deliberate state change,
 so the detector still sees a test's own change (DL-355).
 The restore fixtures in `tests/conftest.py` put back the oracle's recursion-limit
-raise, the Linux child-subreaper flag, and the defaults `dsl41 run` leaves on
+raise, the Linux child-subreaper flag, and the dispositions `dsl41 run` leaves on
 SIGINT, SIGTERM and SIGHUP. Tests must restore any other state they change.
+The signal fixture puts a handler back only in a test in which the end of
+`dsl41 run` ran in-process, and only from the `SIG_IGN` that end leaves; any
+other change of those three signals is the detector's to name (DL-581).
+After its check, passed or failed, the detector puts back the SIGINT, SIGTERM
+and SIGHUP handlers the test changed, so such a leak does not reach the next
+test; another signal's change is named and left as it is.
 The subreaper fixture remains in the suite; the supervisor runtime is excluded
 by DL-424.
 The check compares each test with itself, so the order of the tests and the worker do not

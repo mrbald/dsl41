@@ -372,3 +372,129 @@ def test_the_fixture_fails_a_leaking_test_after_its_restore_fixture(tmp_path: Pa
     assert "ERROR at teardown of test_leaks" in result.stdout
     assert "the test left global process state changed" in result.stdout
     assert "recursion limit: before " in result.stdout
+
+
+def test_a_leaked_disposition_is_named_and_put_back_and_a_run_s_end_is_seen_after_undo(
+    tmp_path: Path,
+) -> None:
+    """A real pytest run with the suite's conftest. A test that leaves SIGTERM ignored errors
+    at teardown, naming it, and the next test starts with the handler it had. A test that
+    calls `monkeypatch.undo()` and then ends a `dsl41 run` gets its handlers back from the
+    ignore and passes: the count of the run's ends is not the test's to undo."""
+    (tmp_path / "test_dispositions.py").write_text(
+        textwrap.dedent(
+            """
+            import signal
+
+            from dsl41 import cli_run
+
+            RUN = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+            START = {sig: signal.getsignal(sig) for sig in RUN}
+
+            def test_leaks_an_ignore():
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+
+            def test_after_the_leak():
+                assert signal.getsignal(signal.SIGTERM) is START[signal.SIGTERM]
+
+            def test_a_run_end_after_undo(monkeypatch):
+                monkeypatch.setenv("DSL41_TEST_UNDO", "1")
+                monkeypatch.undo()
+                cli_run._ignore_stop_signals()  # the leave of a `dsl41 run`
+
+            def test_after_the_run_end():
+                assert {sig: signal.getsignal(sig) for sig in RUN} == START
+            """
+        )
+    )
+    # the suite's own conftest, as the root conftest of this run
+    (tmp_path / "conftest.py").write_text((TESTS / "conftest.py").read_text())
+    env = {**os.environ, "PYTHONPATH": str(TESTS)}
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "-p",
+            "no:transition_hits_plugin",
+            "-p",
+            "no:cacheprovider",
+            "-p",
+            "no:randomly",
+            str(tmp_path / "test_dispositions.py"),
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "4 passed, 1 error" in result.stdout, result.stdout
+    assert "ERROR at teardown of test_leaks_an_ignore" in result.stdout
+    assert "signal handlers: SIGTERM: before" in result.stdout, result.stdout
+
+
+def test_a_session_fixture_s_signal_handler_stays_and_a_leaked_term_ignore_is_put_back(
+    tmp_path: Path,
+) -> None:
+    """A real pytest run with the suite's conftest. The first test requests a session fixture
+    that installs a SIGUSR2 handler after the detector's snapshot, and leaves SIGTERM ignored.
+    Both are named and the test errors at teardown. Only the TERM ignore is put back: the
+    second test finds the live fixture's SIGUSR2 handler still installed, and SIGTERM as it
+    started."""
+    (tmp_path / "test_session_handler.py").write_text(
+        textwrap.dedent(
+            """
+            import signal
+
+            import pytest
+
+            START = signal.getsignal(signal.SIGTERM)
+
+            @pytest.fixture(scope="session")
+            def usr2():
+                def handler(signum, frame):
+                    pass
+
+                old = signal.signal(signal.SIGUSR2, handler)
+                yield handler
+                signal.signal(signal.SIGUSR2, old)
+
+            def test_requests_the_session_fixture_and_leaks(request):
+                request.getfixturevalue("usr2")
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+
+            def test_the_session_handler_is_still_there(usr2):
+                assert signal.getsignal(signal.SIGUSR2) is usr2
+                assert signal.getsignal(signal.SIGTERM) is START
+            """
+        )
+    )
+    (tmp_path / "conftest.py").write_text((TESTS / "conftest.py").read_text())
+    env = {**os.environ, "PYTHONPATH": str(TESTS)}
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "-p",
+            "no:transition_hits_plugin",
+            "-p",
+            "no:cacheprovider",
+            "-p",
+            "no:randomly",
+            str(tmp_path / "test_session_handler.py"),
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "2 passed, 1 error" in result.stdout, result.stdout
+    assert "ERROR at teardown of test_requests_the_session_fixture_and_leaks" in result.stdout
+    assert "SIGTERM: before" in result.stdout and "SIGUSR2: before" in result.stdout

@@ -582,6 +582,15 @@ def best_effort_report(line: str) -> None:
         pass
 
 
+def best_effort(what: str, step: Callable[[], object]) -> None:
+    """Run `step`, a close on the way out of a decided start or run. A raise is one line on
+    stderr naming `what`, and the outcome already decided stands (DL-581)."""
+    try:
+        step()
+    except Exception as exc:  # noqa: BLE001 -- the decided outcome stands; the line reports it
+        best_effort_report(f"dsl41: {what} failed: {exc!r}")
+
+
 # ---------------------------------------------------------------- the wire
 
 

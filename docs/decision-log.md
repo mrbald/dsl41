@@ -28830,3 +28830,43 @@ relitigate an entry; append a new one.
   `_restart_ladders`, `_owed_ends`, `_group_of`, `command_group`, `NO_GROUP`, `signal_ours`,
   `pidfd_supported`, `scanned_process_gone`, `verify_alive`, `Left`, the scan's start token and
   the start line `dsl41: cookie scan signalling: ...`. No spec, spool or state version changes.
+- DL-581 `dsl41 run` ends in two parts: the settle decides the exit code once, the leave
+  cannot change it
+  (2026-11-30; closes BUG-124 and BUG-13; owner-approved design of 2026-11-29; src/dsl41/
+  cli_run.py, runner_journal.py, runner_startup.py; docs: runner-design §4, deploy,
+  incident-triage, access-model §7)
+  THE RULE. (1) Every way out of `_serve_run` takes one end: a refusal before or under the
+  lock, a failed replay, a refused bind or map, a rollback, an interrupt, the normal end. A
+  refusal `run` makes before it (config, catalog, genesis, first preflight) holds no lock or
+  store and exits 2 as before, unprotected. (2) The settle reads what the engine met, then
+  detaches the TUI and runs three stages, each in the `finally` of the one before: the
+  loop's join, the server's close, `Engine.shutdown` (hooks, replies, tasks, worker joins in
+  sequence). The shutdown record and its snapshot stay in the loop; a failed write fails the
+  engine. A fault met in the settle counts: a statechart error turns 0 or 1 into 7 and keeps
+  any other code (6, 2); another, a failing TUI exit included, turns 0 into 1. The code is
+  decided once, not from the latch alone. An uncaught exception keeps the verb's code (2 for
+  `EngineError`, under --config also `RereadRefused`, `OSError`; 7 for a statechart error;
+  else 1 and its traceback), never below what the engine met (7, 6). An interrupt, exit or
+  cancellation settles, best effort, and goes on unchanged. The fallback record and the
+  `engine_refused` delivery precede the leave. (3) The leave ignores TERM, INT and HUP to
+  the end; a callback a signal queued before does nothing. Watchdog cancel, store close and
+  unlock are guarded alone: a failure is one line and the code stands, 0 included. The
+  leave's unlock is the run's only one: a start helper releases only a lock it took. The
+  last line is one unbuffered write after the unlock; a stream broken by then is pointed at
+  /dev/null. (4) The handlers are main-thread `signal.signal` handlers queued with
+  `call_soon_threadsafe`, outside asyncio's registry. From the first step of the serve,
+  before the lock, a SIGHUP is one line until the reload handler is in, before the socket
+  answers; it ended the engine with -1 before.
+  THE CAUSE. The code was decided mid-teardown, and a later raise replaced it: 6 or 7 became
+  1, or 2 under --config, and the unit restarted. The loop's close reset TERM and HUP after
+  `clean_shutdown`: a signal then gave -15 or -1. A caught broken pipe made the flush give 120.
+  REJECTED. 1 for a close failing after a clean stop: the commits are durable. A code from
+  the final latch: a late chart fault would turn 6 into 7.
+  LIMITS. A stream breaking after the leave and written to can still give 120. A signal just
+  before the loop sleeps waits for its next wake, within 1 s while serving. A cut teardown
+  leaves no `engine stopped` line; `stop --wait` on the lock fallback can return before it.
+  A main-task cancellation with a TUI open leaves the TUI's task to asyncio after the unlock.
+  UNCHANGED. What each exit code means, the unit, `engine stop --wait` (DL-496), DL-563's
+  latch, the reread worker, the wrapper, the clients. `rehearse` takes and releases its own
+  lock and exits as before.
+  THE COST. The refusal hook runs before the unlock.

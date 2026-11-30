@@ -8,7 +8,9 @@ oracle, and run history folded out of one or more run roots.
 
 from __future__ import annotations
 
+import contextlib
 import shlex
+import sys
 
 from enum import Enum
 import os
@@ -48,6 +50,7 @@ if TYPE_CHECKING:
     import asyncio
     from collections.abc import Callable, Mapping, Sequence
     from datetime import datetime
+    from types import FrameType
 
     from dsl41.ir import JobIR
     from dsl41.lint import Violation
@@ -56,6 +59,7 @@ if TYPE_CHECKING:
     from dsl41.runner_access import AccessControl
     from dsl41.runner_adapters import FakeAdapter
     from dsl41.runner_control import ControlServer
+    from dsl41.runner_ledger import LeaderLock
     from dsl41.runner_clock import VirtualClock, ZeroDelayCycleError
     from dsl41.runner_scheduler import Scheduler
     from dsl41.runner_config import RuntimeProfile
@@ -403,33 +407,30 @@ def run(
         machine_policy=machine_policy,
         semantics=overrides,
     )
-    try:
-        raise typer.Exit(
-            asyncio.run(
-                _serve_run(
-                    catalog,
-                    run_root,
-                    resume,
-                    warns,
-                    profile=profile,
-                    ui=ui,
-                    spec_texts=_spec_texts(parsed, catalog),
-                    estate_fingerprint=fingerprint,
-                    access_map=access_map,
-                    non_idempotent=marked,
-                    overrides={
-                        "grace_term_s": grace_term,
-                        "grace_kill_s": grace_kill,
-                        "snapshot_interval_s": snapshot_interval,
-                        "retention_days": retention_days,
-                        "archive_days": archive_days,
-                    },
-                )
+    # `_serve_run` judges every way out, a start or resume gate's refusal included (DL-581)
+    raise typer.Exit(
+        asyncio.run(
+            _serve_run(
+                catalog,
+                run_root,
+                resume,
+                warns,
+                profile=profile,
+                ui=ui,
+                spec_texts=_spec_texts(parsed, catalog),
+                estate_fingerprint=fingerprint,
+                access_map=access_map,
+                non_idempotent=marked,
+                overrides={
+                    "grace_term_s": grace_term,
+                    "grace_kill_s": grace_kill,
+                    "snapshot_interval_s": snapshot_interval,
+                    "retention_days": retention_days,
+                    "archive_days": archive_days,
+                },
             )
         )
-    except EngineError as exc:
-        # start/resume gates (existing journal, hash/domain mismatch, live socket): never started
-        raise typer.Exit(refuse(exc)) from exc
+    )
 
 
 def _run_main_config(path: Path, *, ui: bool) -> None:
@@ -458,18 +459,21 @@ def _run_main_config(path: Path, *, ui: bool) -> None:
         else None
     )
     try:
-        _run_main_config_checked(path, ui=ui, hooks=hooks, raw=raw)
+        code = _run_main_config_checked(path, ui=ui, hooks=hooks, raw=raw)
     except typer.Exit as exc:
+        # a refusal before the run: `_serve_run` attempts the delivery for its own (DL-581)
         if exc.exit_code == 2 and hooks.status_hook is not None:
             try:
                 asyncio.run(notify_once(hooks.status_hook, root, "engine_refused", exit_code=2))
             except Exception:
                 pass
         raise
+    raise typer.Exit(code)
 
 
-def _run_main_config_checked(path: Path, *, ui: bool, hooks: HookSettings, raw: bytes) -> None:
-    """Prepare a new root; an existing root loads its stored capture under lock (DL-437)."""
+def _run_main_config_checked(path: Path, *, ui: bool, hooks: HookSettings, raw: bytes) -> int:
+    """Prepare a new root; an existing root loads its stored capture under lock (DL-437).
+    Answers the run's exit code."""
     import asyncio
     from datetime import UTC, datetime
 
@@ -517,25 +521,23 @@ def _run_main_config_checked(path: Path, *, ui: bool, hooks: HookSettings, raw: 
         if ui:
             import_tui_or_exit_2()
         access = launch["access_map"]
-        raise typer.Exit(
-            asyncio.run(
-                _serve_run(
-                    catalog,
-                    root,
-                    False,
-                    warns,
-                    profile=profile,
-                    ui=ui,
-                    access_map=None if access is None else Path(str(access)),
-                    main_config_path=path,
-                    captured_estate=estate,
-                    main_launch=launch,
-                    hook_settings=hooks,
-                )
-            )
-        )
     except (RereadRefused, EngineError, OSError) as exc:
         raise typer.Exit(refuse(exc)) from exc
+    return asyncio.run(
+        _serve_run(
+            catalog,
+            root,
+            False,
+            warns,
+            profile=profile,
+            ui=ui,
+            access_map=None if access is None else Path(str(access)),
+            main_config_path=path,
+            captured_estate=estate,
+            main_launch=launch,
+            hook_settings=hooks,
+        )
+    )
 
 
 def _attach_tui(server_path: Path, owns_run: bool) -> tuple[Any, "asyncio.Task[Any]"]:
@@ -578,27 +580,64 @@ def _preflight_launch(access_map: "Path | None") -> None:
         load_policy(access_map, generation=1)
 
 
-def _install_signal_handlers(stop: "Callable[[], object]", access: "AccessControl | None") -> None:
-    """Route SIGINT and SIGTERM to `stop`, the engine's `stop_requested` (a drain; a second one
-    moves its deadline to now; in STARTING, `shutdown_during_startup`), and SIGHUP to the access
-    reload."""
+def _install_signal_handlers(
+    stop: "Callable[[], object] | None", access: "AccessControl | None", held: "_Held"
+) -> None:
+    """Route SIGHUP to the access reload, or with no access map armed to one line that changes
+    nothing (DL-581), and with a `stop` SIGINT and SIGTERM to it: the engine's `stop_requested`
+    (a drain; a second one moves its deadline to now; in STARTING, `shutdown_during_startup`).
+    Each is a plain handler of the main thread that hands its callback to the running loop. It
+    is outside asyncio's own registry, so closing the loop sets no default over the ignore that
+    the run's end sets. A signal that lands just before the loop sleeps is taken at its next
+    wake."""
     import asyncio
     import signal as signal_mod
 
     loop = asyncio.get_running_loop()
-    for sig in (signal_mod.SIGINT, signal_mod.SIGTERM):
-        try:
-            loop.add_signal_handler(sig, stop)
-        except (NotImplementedError, ValueError, RuntimeError):
-            # non-main-thread embedding (test harnesses): stoppable only by engine failure
-            pass
-    if access is not None:
-        # access-model ss7: explicit reload; a failed one keeps the old policy and writes the
-        # receipt, never kills the engine
-        try:
-            loop.add_signal_handler(signal_mod.SIGHUP, access.reload)
-        except (NotImplementedError, ValueError, RuntimeError):
-            pass
+    # access-model ss7: explicit reload; a failed one keeps the old policy and writes the
+    # receipt, never kills the engine
+    reload = _no_access_map if access is None else access.reload
+    routes: dict[int, Callable[[], object]] = {signal_mod.SIGHUP: reload}
+    if stop is not None:
+        routes |= {signal_mod.SIGINT: stop, signal_mod.SIGTERM: stop}
+    for sig, callback in routes.items():
+        # off the main thread (test harnesses) the run is stoppable only by engine failure
+        with contextlib.suppress(ValueError):
+            signal_mod.signal(sig, _forward_to(loop, callback, held))
+
+
+def _no_access_map() -> None:
+    """SIGHUP with no access map armed: nothing to reload, and the engine runs on (DL-581)."""
+    from dsl41.runner_journal import best_effort_report
+
+    best_effort_report("dsl41: SIGHUP: no access map is armed; nothing was reloaded")
+
+
+def _forward_to(
+    loop: "asyncio.AbstractEventLoop", callback: "Callable[[], object]", held: "_Held"
+) -> "Callable[[int, FrameType | None], None]":
+    """A signal handler that queues `callback` on `loop`, as `loop.add_signal_handler` would.
+    A callback still queued when the leave begins does nothing (DL-581)."""
+
+    def take() -> None:
+        if not held.leaving:
+            callback()
+
+    def forward(_signum: int, _frame: "FrameType | None") -> None:
+        with contextlib.suppress(RuntimeError):  # a loop that already closed takes nothing
+            loop.call_soon_threadsafe(take)
+
+    return forward
+
+
+def _ignore_stop_signals() -> None:
+    """From the leave to the process's end, TERM, INT and HUP are ignored: the exit code is
+    decided, and a signal must not end the process with a status of its own (DL-581)."""
+    import signal as signal_mod
+
+    for sig in (signal_mod.SIGINT, signal_mod.SIGTERM, signal_mod.SIGHUP):
+        with contextlib.suppress(ValueError):  # off the main thread (test harnesses)
+            signal_mod.signal(sig, signal_mod.SIG_IGN)
 
 
 class _EarlyStops:
@@ -675,95 +714,197 @@ async def _stop_and_judge(
     engine: "Engine",
     server: "ControlServer",
     end: _RunEnd,
+    held: "_Held",
 ) -> int:
-    """How the run ended: tear down the TUI, the server and the engine; return the exit code."""
+    """Settle the run, then decide its exit code once (DL-581). How the run ended is read first:
+    the gravest failure the engine met decides (DL-563). Then the attached TUI, the loop, the
+    server and the engine are settled, and a fault met there counts (`_counted`). No exception
+    leaves it. A drain's `engine stopped` line goes to `held`, which writes it last."""
     import asyncio
-    import contextlib
 
     from dsl41.runner_admission import TimeHalfStop
 
     loop_task, tui, ui_task, done = end
-    code = 0
-    try:
-        tui_failure = _tui_failure(tui, ui_task, done)
-        if tui is not None and ui_task is not None and ui_task not in done:
-            tui.exit()  # engine crash or signal: detach the viewer first
-            with contextlib.suppress(Exception):
-                await ui_task
-        # how the loop ended, if on its own; a loop the server cancelled ended for the server's
-        # error, read below. The gravest failure the engine met decides (DL-563)
-        ended = loop_task in done and not loop_task.cancelled()
-        raised = loop_task.exception() if ended else None
-        gravest = engine.failure.gravest or raised
-        outcome = engine.failure.cause or raised
-        if isinstance(gravest, StatechartError) and gravest is server.statechart_error:
-            # one a control handler met; the handler sent no reply, hung up and cancelled the
-            # loop
-            code = statechart_report(gravest)
-            # never a raw await: a loop that crashed in the same instant must not skip the
-            # teardown or the report's precedence
-            loop_task.cancel()
-            await asyncio.wait({loop_task})
-            if not loop_task.cancelled() and loop_task.exception() is not None:
-                typer.echo(f"engine failed: {loop_task.exception()}", err=True)
-        elif isinstance(gravest, StatechartError):
-            # an assertion failure, not a crash: every report line goes out under one prefix, and
-            # its own code keeps the unit down until a fixed build runs
-            # (docs/statechart-engine.md ss5)
-            code = statechart_report(gravest)
-            if outcome is not gravest:  # the first failure, shown beside the gravest
-                typer.echo(f"engine failed: {outcome}", err=True)
-        elif isinstance(gravest, TimeHalfStop):
-            # not a crash: a restart meets the same timers, so its own code keeps the unit down
-            # until a fixed build runs (concurrency-model ss4)
-            typer.echo(f"engine stopped: {gravest}", err=True)
-            code = EXIT_TIME_HALF_STOP
-            if outcome is not gravest:
-                typer.echo(f"engine failed: {outcome}", err=True)
-        elif ended and outcome is None and engine.exit_code is not None:
-            # the drain reached STOPPED: a signal, `engine stop`, or quitting the attached TUI
-            # (ss11: --ui tethers the run to this terminal; `dsl41 ui` attaches viewers that
-            # must not stop it). Its record says whether every attempt settled (spec-drain)
-            code = engine.exit_code
-            if tui_failure is not None:
-                typer.echo(f"TUI failed: {tui_failure}", err=True)
-                code = 1
-            leaving = engine.leaving_record
-            typer.echo(f"engine stopped: {leaving}" if leaving else "engine stopped")
-        else:  # hold_open never quiesces: this is a crash
-            typer.echo(f"engine failed: {outcome}", err=True)
+    tui_failure = _tui_failure(tui, ui_task, done)
+    # how the loop ended, if on its own; a loop the server cancelled ended for the server's
+    # error, read below. All of it is read before the settle begins
+    ended = loop_task in done and not loop_task.cancelled()
+    raised = loop_task.exception() if ended else None
+    before = engine.failure.gravest
+    gravest = before or raised
+    outcome = engine.failure.cause or raised
+    late = await _detach_tui(tui, ui_task, done)
+    if isinstance(gravest, StatechartError) and gravest is server.statechart_error:
+        # one a control handler met; the handler sent no reply, hung up and cancelled the loop
+        code = _chart_report(gravest)
+        # never a raw await: a loop that crashed in the same instant must not skip the teardown
+        # or the report's precedence
+        loop_task.cancel()
+        await asyncio.wait({loop_task})
+        if not loop_task.cancelled() and loop_task.exception() is not None:
+            _say(f"engine failed: {loop_task.exception()}")
+    elif isinstance(gravest, StatechartError):
+        # an assertion failure, not a crash: every report line goes out under one prefix, and
+        # its own code keeps the unit down until a fixed build runs
+        # (docs/statechart-engine.md ss5)
+        code = _chart_report(gravest)
+        if outcome is not gravest:  # the first failure, shown beside the gravest
+            _say(f"engine failed: {outcome}")
+    elif isinstance(gravest, TimeHalfStop):
+        # not a crash: a restart meets the same timers, so its own code keeps the unit down
+        # until a fixed build runs (concurrency-model ss4)
+        _say(f"engine stopped: {gravest}")
+        code = EXIT_TIME_HALF_STOP
+        if outcome is not gravest:
+            _say(f"engine failed: {outcome}")
+    elif ended and outcome is None and engine.exit_code is not None:
+        # the drain reached STOPPED: a signal, `engine stop`, or quitting the attached TUI
+        # (ss11: --ui tethers the run to this terminal; `dsl41 ui` attaches viewers that
+        # must not stop it). Its record says whether every attempt settled (spec-drain)
+        code = engine.exit_code
+        if tui_failure is not None:
+            _say(f"TUI failed: {tui_failure}")
             code = 1
-        if not loop_task.done():
+        leaving = engine.leaving_record
+        held.line = f"engine stopped: {leaving}" if leaving else "engine stopped"
+    else:  # hold_open never quiesces: this is a crash
+        _say(f"engine failed: {outcome}")
+        code = 1
+    late += await _settle_engine(engine, server, loop_task, held)
+    return _counted(code, late, engine, before)
+
+
+async def _detach_tui(
+    tui: Any, ui_task: "asyncio.Task[Any] | None", done: "set[asyncio.Task[Any]]"
+) -> list[Exception]:
+    """The settle's first step: an attached TUI that is still open is told to exit and joined.
+    Answers its own failure there, a raise or a nonzero return, as a fault of the settle
+    (DL-581); a fault the engine meets meanwhile goes to its latch."""
+    import asyncio
+
+    if tui is None or ui_task is None or ui_task in done:
+        return []
+    try:
+        tui.exit()  # engine crash or signal: detach the viewer first
+    except Exception as exc:  # noqa: BLE001 -- a fault met in the settle counts
+        ui_task.cancel()
+        await asyncio.gather(ui_task, return_exceptions=True)
+        _say(f"TUI failed: {exc!r}")
+        return [exc]
+    await asyncio.gather(ui_task, return_exceptions=True)
+    failure = _tui_failure(tui, ui_task, {ui_task})
+    if failure is None:
+        return []
+    _say(f"TUI failed: {failure}")
+    return [RuntimeError(f"TUI failed: {failure}")]
+
+
+async def _settle_engine(
+    engine: "Engine",
+    server: "ControlServer | None",
+    loop_task: "asyncio.Task[Any] | None",
+    held: "_Held",
+) -> list[Exception]:
+    """The rest of the settle in three stages, each whatever the one before it met: the loop,
+    the server and its handlers, then `Engine.shutdown` (in sequence the hooks, pending
+    replies, tasks and worker joins, with their join timeouts). Answers what a stage raised,
+    each reported once (DL-581). A fault of the loop or of a task goes to the engine's latch (DL-563), which
+    `_counted` reads."""
+    import asyncio
+
+    raised: list[Exception] = []
+    # each step in the `finally` of the one before it: an exception or a cancellation in one
+    # step does not skip the next (DL-145)
+    try:
+        if loop_task is not None:
             loop_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await loop_task
+            await asyncio.gather(loop_task, return_exceptions=True)
     finally:
-        # whatever the branch above met, the server and the engine are torn down
         try:
-            await server.close()
+            if server is not None:
+                try:
+                    await server.close()
+                except Exception as exc:  # noqa: BLE001 -- a fault met in the settle counts
+                    raised.append(exc)
         finally:
-            await engine.shutdown()
-    return code
+            try:
+                await engine.shutdown()
+            except Exception as exc:  # noqa: BLE001 -- a fault met in the settle counts
+                raised.append(exc)
+            finally:
+                held.settled = True  # every step ran, or was attempted
+    for fault in raised:
+        _say(f"engine failed: {fault}")
+    return raised
 
 
-def _finish_run(
-    server: "ControlServer",
+async def _settled(
+    engine: "Engine",
     code: int,
+    held: "_Held",
+    *,
+    server: "ControlServer | None" = None,
+    loop_task: "asyncio.Task[Any] | None" = None,
 ) -> int:
-    """After the teardown: judge the server's statechart error against the exit code. Returns the
-    exit code."""
-    if server.statechart_error is not None and code != EXIT_STATECHART_ERROR:
-        # recorded while a loop outcome took precedence, or met while the server closed. A crash or a clean stop becomes 7; a halt the engine chose
-        # keeps its code
-        statechart_report(server.statechart_error)
-        if code in (0, 1):
-            code = EXIT_STATECHART_ERROR
-        else:
-            typer.echo(
-                f"{STATECHART_LOG_PREFIX}: the engine had already stopped with exit {code}",
-                err=True,
-            )
+    """Settle an engine that the run leaves with `code` before it served: a refused access
+    map or bind, a restart's preflight error, a raise (DL-581). Answers the code, counted."""
+    before = engine.failure.gravest
+    raised = await _settle_engine(engine, server, loop_task, held)
+    return _counted(code, raised, engine, before)
+
+
+def _met(code: int, engine: "Engine") -> int:
+    """The code of a raise no step caught, once the engine's own faults count: not lower than
+    what the engine had met, 7 for a statechart error and 6 for a time-half stop (DL-581)."""
+    from dsl41.runner_admission import TimeHalfStop
+
+    met = engine.failure.gravest
+    if isinstance(met, StatechartError) and code != EXIT_STATECHART_ERROR:
+        return _chart_report(met)
+    if isinstance(met, TimeHalfStop) and code not in (EXIT_TIME_HALF_STOP, EXIT_STATECHART_ERROR):
+        _say(f"engine stopped: {met}")
+        return EXIT_TIME_HALF_STOP
     return code
+
+
+def _counted(code: int, raised: list[Exception], engine: "Engine", before: Exception | None) -> int:
+    """The exit code once the faults met in the settle count (DL-581): what a step raised, and
+    the engine's gravest fault when the settle changed it (a subscriber's statechart error as
+    the server closes or the TUI exits, a task's fault). A statechart error turns 0 or 1 into 7
+    and keeps any other code; another fault turns 0 into 1. The code is not recomputed from
+    the latch: a time-half stop's 6 stays 6."""
+    gained = engine.failure.gravest
+    late = [*raised, *([gained] if gained is not before and gained is not None else [])]
+    chart = next((fault for fault in late if isinstance(fault, StatechartError)), None)
+    if chart is None or code == EXIT_STATECHART_ERROR:  # a 7 has its report
+        return 1 if late and code == 0 else code
+    _chart_report(chart)
+    if code in (0, 1):
+        return EXIT_STATECHART_ERROR
+    _say(f"{STATECHART_LOG_PREFIX}: the engine had already stopped with exit {code}")
+    return code
+
+
+def _say(line: str) -> None:
+    """One line of the run's end on standard error. A stream that cannot take it changes no
+    exit code (DL-581)."""
+    with contextlib.suppress(Exception):
+        typer.echo(line, err=True)
+
+
+def _refused(exc: BaseException | str) -> int:
+    """`refuse`, whose line a broken stream cannot turn into another code (DL-581)."""
+    with contextlib.suppress(Exception):
+        refuse(exc)
+    return 2
+
+
+def _chart_report(exc: StatechartError) -> int:
+    """`statechart_report`, whose report a broken stream cannot turn into another code
+    (DL-581)."""
+    with contextlib.suppress(Exception):
+        statechart_report(exc)
+    return EXIT_STATECHART_ERROR
 
 
 def _check_genesis(run_root: Path, *, owned: bool = False) -> None:
@@ -921,7 +1062,185 @@ async def _serve_run(
 
     The profile is REQUIRED and is the one source of every launch option read here (timezone,
     alias table, the FW window) (DL-137); `engine.toml` with `overrides` over it is the source
-    of the stop grace, the snapshot cadence, the retention and the archive."""
+    of the stop grace, the snapshot cadence, the retention and the archive.
+
+    Every way out ends here in two parts (DL-581). The settle shuts down what the run started
+    and decides the exit code once; an exception no step caught gets its code from its kind
+    (`_exit_for`). Then `_Held.leave` gives back what the run held and writes its
+    last line, and nothing there changes the code. Only a `BaseException` passes through."""
+    held = _Held()
+    try:
+        # SIGHUP never ends the run: until an access map is armed it is one line (DL-581)
+        _install_signal_handlers(None, None, held)
+        try:
+            code = await _serve(
+                held,
+                catalog,
+                run_root,
+                resume,
+                warns,
+                profile=profile,
+                ui=ui,
+                spec_texts=spec_texts,
+                estate_fingerprint=estate_fingerprint,
+                access_map=access_map,
+                non_idempotent=non_idempotent,
+                overrides=overrides,
+                main_config_path=main_config_path,
+                captured_estate=captured_estate,
+                main_launch=main_launch,
+                hook_settings=hook_settings,
+            )
+        except Exception as exc:  # noqa: BLE001 -- every way out is judged here (DL-581)
+            code = _exit_for(exc, main_config=main_config_path is not None)
+            if held.engine is not None:
+                # a raise comes before any settle in `_serve`: each settle is its last step
+                code = await _settled(
+                    held.engine,
+                    _met(code, held.engine),
+                    held,
+                    server=held.server,
+                    loop_task=held.loop_task,
+                )
+        except BaseException:
+            # an interrupt, an exit or a cancellation goes on unchanged once what the run holds
+            # is settled, best effort, and the failed start's record is attempted (DL-581)
+            if held.engine is not None and not held.settled:
+                with contextlib.suppress(Exception):
+                    await _settle_engine(held.engine, held.server, held.loop_task, held)
+            if held.engine is not None:
+                _record_shutdown(held.engine, running=held.running)
+            raise
+        if held.engine is not None:
+            _record_shutdown(held.engine, running=held.running)
+        if code == 2 and hook_settings is not None and hook_settings.status_hook is not None:
+            # best effort, as the start refused: delivery is attempted before the exit (DL-446)
+            with contextlib.suppress(Exception):
+                await notify_once(
+                    hook_settings.status_hook, run_root, "engine_refused", exit_code=2
+                )
+    finally:
+        held.leave()
+    return code
+
+
+class _Held:
+    """What `dsl41 run` holds as it comes to exist, for the two parts of its end (DL-581). The
+    settle shuts down an engine, its bound server and its loop left unsettled by a raise; the
+    leave gives back the stall watchdog, the store and the lock, and writes `line` last."""
+
+    def __init__(self) -> None:
+        self.lock: "LeaderLock | None" = None
+        self.stall: LoopStallWatchdog | None = None
+        self.engine: "Engine | None" = None
+        self.server: "ControlServer | None" = None
+        self.loop_task: "asyncio.Task[Any] | None" = None
+        self.running = False
+        #: every step of the engine's settle ran or was attempted; an interrupt adds none
+        self.settled = False
+        #: the leave began: a signal's queued callback does nothing from here
+        self.leaving = False
+        #: the run's last line on standard output: the drain's `engine stopped`
+        self.line: str | None = None
+
+    def leave(self) -> None:
+        """The second part of the end (DL-581). TERM, INT and HUP are ignored from here to the
+        process's end. Then each step is guarded alone: a failure is one line on standard
+        error and the code stands, 0 included, since every commit is already durable. The
+        last line is written unbuffered, and a standard stream that failed is made safe for
+        the interpreter's own flush at exit."""
+        from dsl41.runner_journal import best_effort
+
+        self.leaving = True
+        _ignore_stop_signals()
+        if self.stall is not None:
+            best_effort("the loop's stall watchdog cancel", self.stall.cancel)  # DL-574
+        if self.engine is not None and self.engine.journal is not None:
+            best_effort("the store's close", self.engine.journal.detach)
+        if self.lock is not None:
+            best_effort("the run root's lock release", self.lock.release)
+        if self.line is not None:
+            _last_line(self.line)
+        _quiet_streams()
+
+
+def _exit_for(exc: Exception, *, main_config: bool) -> int:
+    """The exit code of an exception that no step of `dsl41 run` caught, by its kind
+    (DL-581): a CLI exit keeps its code, a statechart error is 7, a refusal is
+    2 (an `EngineError`; under --config also a `RereadRefused` or an `OSError`), and any other
+    is a crash, 1, with its traceback on standard error."""
+    import traceback
+
+    from dsl41.reload_plan import RereadRefused
+    from dsl41.runner_clock import EngineError
+
+    if isinstance(exc, typer.Exit):
+        return int(exc.exit_code)
+    if isinstance(exc, StatechartError):
+        return _chart_report(exc)
+    if isinstance(exc, (RereadRefused, EngineError, OSError) if main_config else EngineError):
+        return _refused(exc)
+    _say("".join(traceback.format_exception(exc)).rstrip())
+    return 1
+
+
+def _last_line(line: str) -> None:
+    """The run's last line on standard output, after what the stream still holds, with one
+    unbuffered write. A stream that cannot take it is one line on standard error (DL-581). A
+    stream with no descriptor (an in-process caller's capture) takes it as a write."""
+    from dsl41.runner_journal import best_effort_report
+
+    stream = sys.stdout
+    try:
+        stream.flush()
+        try:
+            fd = stream.fileno()
+        except (AttributeError, OSError, ValueError):
+            stream.write(f"{line}\n")
+            stream.flush()
+        else:
+            os.write(fd, f"{line}\n".encode())
+    except Exception as exc:  # noqa: BLE001 -- the code stands; the line is reported
+        best_effort_report(f"dsl41: the last line was not written: {exc!r}")
+
+
+def _quiet_streams() -> None:
+    """Flush standard output and error. A stream whose flush fails is pointed at /dev/null, so
+    the interpreter's own flush at exit cannot fail on it and turn the code into 120
+    (DL-581)."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:  # noqa: BLE001 -- the stream is broken; what it holds is dropped
+            with contextlib.suppress(Exception):
+                fd = stream.fileno()
+                null = os.open(os.devnull, os.O_WRONLY)
+                os.dup2(null, fd)
+                os.close(null)
+
+
+async def _serve(
+    held: _Held,
+    catalog: CatalogIR,
+    run_root: Path,
+    resume: bool,
+    warns: "list[PreflightItem]",
+    *,
+    profile: "RuntimeProfile",
+    ui: bool,
+    spec_texts: "dict[str, str] | None",
+    estate_fingerprint: "dict[str, str] | None",
+    access_map: "Path | None",
+    non_idempotent: "dict[str, str] | None",
+    overrides: "dict[str, float | int | None] | None",
+    main_config_path: Path | None,
+    captured_estate: "Estate | None",
+    main_launch: dict[str, object] | None,
+    hook_settings: HookSettings | None,
+) -> int:
+    """The body of `dsl41 run`: the checks and refusals before and under the lock, the start
+    or restart, the serve and the judgment of how it ended. Answers the exit code. What it
+    acquires goes on `held` as it comes to exist, for `_serve_run` to settle and leave."""
     import asyncio
 
     from datetime import UTC, datetime
@@ -940,7 +1259,7 @@ async def _serve_run(
     try:
         _preflight_launch(access_map)
     except (EngineError, AccessError) as exc:
-        return refuse(exc)
+        return _refused(exc)
     # DL-433: optimistic validation cannot authorize an effect; ownership revalidates it.
     if (run_root / "engine.db").exists() and not (run_root / "leader.lock").exists():
         try:
@@ -955,237 +1274,206 @@ async def _serve_run(
             )
         except (EngineError, OSError, ValueError, RereadRefused) as exc:
             if not (run_root / "leader.lock").exists():
-                return refuse(exc)
+                return _refused(exc)
     # DL-433: the canonical lock precedes every effect and is never unlinked on refusal.
     try:
         _check_genesis(run_root)
-        lock = acquire_run_root(run_root)
+        held.lock = lock = acquire_run_root(run_root)
     except (OSError, EngineError) as exc:
-        return refuse(exc)
-    # ONE teardown, for every way out (DL-145). The leader lock is taken here and given back
-    # here, after the store; `release` is idempotent, so the S6a close inside `journal.close`
-    # stays where the record ends.
+        return _refused(exc)
+    # the leader lock is taken here and given back by the leave, after the store
     from dsl41.runner_journal import STORE_NAME
 
     resume = (run_root / STORE_NAME).exists()
     try:
         _check_genesis(run_root, owned=True)
     except (OSError, EngineError) as exc:
-        lock.release()
-        return refuse(exc)
+        return _refused(exc)
     # every SIGTERM is the lifecycle's `stop_requested`: one that lands while the engine is
     # built is kept and handed to it as soon as it exists (spec-drain)
     early = _EarlyStops()
-    _install_signal_handlers(early.stop, None)
-    engine: "Engine | None" = None
-    code = 1
-    running = False
+    _install_signal_handlers(early.stop, None, held)
     # the applied estate's source baseline, which `spec_drift` compares the disk with (DL-569)
     sources: "dict[str, Any] | None" = None
-    stall: LoopStallWatchdog | None = None
-    try:
-        if main_config_path is not None:
-            from dsl41 import main_config
-            from dsl41.runner_startup import active_configuration
+    if main_config_path is not None:
+        from dsl41 import main_config
+        from dsl41.runner_startup import active_configuration
 
-            try:
-                if resume:
-                    stored = active_configuration(run_root, locked=True, check_lowering=True)
-                    if not stored.source_capture:
-                        return refuse("main-config restart requires a stored main-config capture")
-                    captured_estate = main_config.decoded_parts(
-                        stored.source_capture, applied=stored
-                    )
-                    catalog, profile = (
-                        stored.catalog,
-                        stored.profile.model_copy(update={"kill_signals": profile.kill_signals}),
-                    )
-                    assert main_launch is not None
-                    from dsl41.runner_config import with_host_settings
-
-                    profile = with_host_settings(
-                        profile,
-                        cast(list[str], main_launch["as_machine"]),
-                        str(main_launch["machine_policy"]),
-                    )
-
-                assert captured_estate is not None
-                spec_texts = _spec_texts(list(captured_estate.parsed), catalog)
-                estate_fingerprint = main_config.fingerprint(captured_estate)
-                sources = main_config.source_baseline(captured_estate)
-                non_idempotent = captured_estate.metadata["non_idempotent"]
-            except (EngineError, ValueError, RereadRefused) as exc:
-                return refuse(exc)
-        try:
-            # read, not written: a root the restart refuses gains no file
-            settings = load_settings(run_root, create=False).overridden(**(overrides or {}))
-        except (EngineError, ValueError) as exc:
-            return refuse(exc)
-        # ONE wiring builder (DL-137): genesis and restart build adapters and scheduler from the
-        # PROFILE and the settings
-        try:
-            wiring = wire_from_profile(
-                catalog, profile, start=datetime.now(UTC).replace(tzinfo=None), settings=settings
-            )
-        except EngineError as exc:
-            return refuse(exc)
         try:
             if resume:
-                restart_warnings: list[PreflightItem] = []
-                engine = await _resume_run(
-                    catalog,
-                    run_root,
-                    clock=clock,
-                    adapters=wiring.adapters,
-                    scheduler=wiring.scheduler,
-                    hold_open=True,
-                    lock=lock,
-                    # the launch options no wired object can report (machine identity and policy):
-                    # without them the core gate inherits them from the store and can never
-                    # disagree with it (DL-151)
-                    declared=profile,
-                    machines=wiring.machines,
-                    settings=settings,
-                    stored_sources=main_config_path is not None,
-                    hook_configured=hook_settings is not None
-                    and hook_settings.status_hook is not None,
-                    preflight_warnings=restart_warnings,
-                    lint_ignore=captured_estate.metadata["config"]["lint"]["ignore"]
-                    if captured_estate is not None
-                    else (),
+                stored = active_configuration(run_root, locked=True, check_lowering=True)
+                if not stored.source_capture:
+                    return _refused("main-config restart requires a stored main-config capture")
+                captured_estate = main_config.decoded_parts(stored.source_capture, applied=stored)
+                catalog, profile = (
+                    stored.catalog,
+                    stored.profile.model_copy(update={"kill_signals": profile.kill_signals}),
                 )
-                printed = {(item.code, item.job, item.message) for item in warns}
-                _restart_preflight_items_or_exit(
-                    [
-                        item
-                        for item in restart_warnings
-                        if (item.code, item.job, item.message) not in printed
-                    ],
-                    main_config_path,
-                )
-                warns = restart_warnings
-            else:
-                engine = start_run(
-                    catalog,
-                    run_root,
-                    clock=clock,
-                    adapters=wiring.adapters,
-                    scheduler=wiring.scheduler,
-                    hold_open=True,
-                    lock=lock,
-                    launched=profile,
-                    non_idempotent=non_idempotent,
-                    machines=wiring.machines,
-                    settings=settings,
-                    hook_configured=hook_settings is not None
-                    and hook_settings.status_hook is not None,
-                    source_capture=(
-                        None
-                        if captured_estate is None
-                        else main_config.encoded_parts(captured_estate)
-                    ),
-                )
-        except StatechartError as exc:
-            # a replayed input that meets one: the report names the input, and exit 7 keeps
-            # the unit down (docs/statechart-engine.md ss5)
-            return statechart_report(exc)
-        except EngineError as exc:
-            return refuse(exc)
-        # the first run writes the defaults out (spec-wiring 1b); the read above already
-        # refused a file that does not read
-        engine.launch_settings = dict(main_launch or {})
-        engine.reread_source = None if main_config_path is None else str(main_config_path)
-        if hook_settings is not None and hook_settings.status_hook is not None:
-            engine.status_hooks = StatusHooks(engine, hook_settings)
-        load_settings(run_root)
-        # DL-545: pruned rows are copied and verified first; the shutdown stops the worker
-        arm_archive(engine, run_root, settings)
-        if warns and engine.journal is not None:
-            engine.journal.preflight(warns, engine.now_present())
-        access = None
-        if access_map is not None:
-            # access-model ss4: a configured path that does not load REFUSES;
-            # it never falls back to owner-wide authority
-            from dsl41.runner_access import AccessControl, AccessError
+                assert main_launch is not None
+                from dsl41.runner_config import with_host_settings
 
-            try:
-                access = AccessControl.arm(access_map, run_root)
-            except AccessError as exc:
-                await engine.shutdown()
-                return refuse(exc)
-        server = ControlServer(
-            engine,
-            run_root / "control.sock",
-            spec_texts=spec_texts,
-            estate_fingerprint=estate_fingerprint,
-            sources=sources,
-            access=access,
+                profile = with_host_settings(
+                    profile,
+                    cast(list[str], main_launch["as_machine"]),
+                    str(main_launch["machine_policy"]),
+                )
+
+            assert captured_estate is not None
+            spec_texts = _spec_texts(list(captured_estate.parsed), catalog)
+            estate_fingerprint = main_config.fingerprint(captured_estate)
+            sources = main_config.source_baseline(captured_estate)
+            non_idempotent = captured_estate.metadata["non_idempotent"]
+        except (EngineError, ValueError, RereadRefused) as exc:
+            return _refused(exc)
+    try:
+        # read, not written: a root the restart refuses gains no file
+        settings = load_settings(run_root, create=False).overridden(**(overrides or {}))
+    except (EngineError, ValueError) as exc:
+        return _refused(exc)
+    # ONE wiring builder (DL-137): genesis and restart build adapters and scheduler from the
+    # PROFILE and the settings
+    try:
+        wiring = wire_from_profile(
+            catalog, profile, start=datetime.now(UTC).replace(tzinfo=None), settings=settings
         )
-        # Handlers go in BEFORE the socket is bound, so a SIGHUP after this engine bound
-        # control.sock is a reload, not a kill. A stop that came while the engine was built
-        # (the fold) is the lifecycle's now: STARTING + stop_requested
-        early.hand_to(engine)
-        _install_signal_handlers(engine.request_stop, access)
-        # the socket binds before the loop takes its first step, so every verb is served during
-        # a restart's catch-up and `status` says STARTING (spec-restart §8, ruling R2)
-        try:
-            await server.start()
-        except EngineError as exc:
-            # the handlers stay until `loop.close()`, as on the success path; the tasks the
-            # restart started stop before the store closes and the lock is released below
-            await engine.shutdown()
-            return refuse(exc)
-        engine.control_socket = server.path.absolute()
-        loop_task = asyncio.ensure_future(engine.run_until_quiescent(datetime.max))
-        # a control handler's StatechartError stops the run as one from the loop does
-        # (statechart-engine ss5): the handler cancels the loop at once and the run wakes on
-        # `failed`
-        server.on_statechart_error = loop_task.cancel
-        # DL-574: the loop's own stall line runs from here to the teardown below
-        stall = start_loop_stall_watchdog(asyncio.get_running_loop())
-        if not await _await_started(engine, loop_task):
-            done = {loop_task} if loop_task.done() else set()
-            code = await _stop_and_judge(engine, server, _RunEnd(loop_task, None, None, done))
-            return code
-        running = True
-        typer.echo(f"engine up; control socket: {server.path}")
-        if resume and captured_estate is not None:
-            from dsl41.main_config import pending_source_changes
-            from dsl41.runner_config import Configuration
-
-            applied = Configuration(
-                catalog=engine.oracle.catalog,
-                profile=engine.profile or profile,
-                source_capture=engine.source_capture,
+    except EngineError as exc:
+        return _refused(exc)
+    restart_warnings: list[PreflightItem] = []
+    try:
+        if resume:
+            engine = await _resume_run(
+                catalog,
+                run_root,
+                clock=clock,
+                adapters=wiring.adapters,
+                scheduler=wiring.scheduler,
+                hold_open=True,
+                lock=lock,
+                # the launch options no wired object can report (machine identity and policy):
+                # without them the core gate inherits them from the store and can never
+                # disagree with it (DL-151)
+                declared=profile,
+                machines=wiring.machines,
+                settings=settings,
+                stored_sources=main_config_path is not None,
+                hook_configured=hook_settings is not None and hook_settings.status_hook is not None,
+                preflight_warnings=restart_warnings,
+                lint_ignore=captured_estate.metadata["config"]["lint"]["ignore"]
+                if captured_estate is not None
+                else (),
             )
-            parts = main_config.decoded_parts(applied.source_capture, applied=applied)
-            with time_watchdog("scanning the estate files for changes since the start"):
-                pending = pending_source_changes(parts)
-            if pending > 0:
-                typer.echo(
-                    f"{pending} pending source changes; run dsl41 reread -S {shlex.quote(str(server.path))}",
-                    err=True,
-                )
-        end = await _await_run_end(engine, server, loop_task, ui)
-        code = await _stop_and_judge(engine, server, end)
-        # the CLI wrapper reports a statechart error as exit 7
-        code = _finish_run(server, code)
-        return code
-    finally:
-        # EACH step guaranteed, whatever the one before it did (DL-145): the shutdown record,
-        # the store's close and the leader lock are obligations to different things. A failing
-        # close must PROPAGATE, but must not also strand the lock, which would refuse the
-        # operator's retry with "held by another engine".
-        if stall is not None:
-            stall.cancel()  # DL-574
+        else:
+            engine = start_run(
+                catalog,
+                run_root,
+                clock=clock,
+                adapters=wiring.adapters,
+                scheduler=wiring.scheduler,
+                hold_open=True,
+                lock=lock,
+                launched=profile,
+                non_idempotent=non_idempotent,
+                machines=wiring.machines,
+                settings=settings,
+                hook_configured=hook_settings is not None and hook_settings.status_hook is not None,
+                source_capture=(
+                    None if captured_estate is None else main_config.encoded_parts(captured_estate)
+                ),
+            )
+    except StatechartError as exc:
+        # a replayed input that meets one: the report names the input, and exit 7 keeps
+        # the unit down (docs/statechart-engine.md ss5)
+        return _chart_report(exc)
+    except EngineError as exc:
+        return _refused(exc)
+    held.engine = engine
+    if resume:
+        printed = {(item.code, item.job, item.message) for item in warns}
+        _restart_preflight_items_or_exit(
+            [
+                item
+                for item in restart_warnings
+                if (item.code, item.job, item.message) not in printed
+            ],
+            main_config_path,
+        )
+        warns = restart_warnings
+    # the first run writes the defaults out (spec-wiring 1b); the read above already
+    # refused a file that does not read
+    engine.launch_settings = dict(main_launch or {})
+    engine.reread_source = None if main_config_path is None else str(main_config_path)
+    if hook_settings is not None and hook_settings.status_hook is not None:
+        engine.status_hooks = StatusHooks(engine, hook_settings)
+    load_settings(run_root)
+    # DL-545: pruned rows are copied and verified first; the shutdown stops the worker
+    arm_archive(engine, run_root, settings)
+    if warns and engine.journal is not None:
+        engine.journal.preflight(warns, engine.now_present())
+    access = None
+    if access_map is not None:
+        # access-model ss4: a configured path that does not load REFUSES;
+        # it never falls back to owner-wide authority
+        from dsl41.runner_access import AccessControl
+
         try:
-            if engine is not None and engine.journal is not None:
-                try:
-                    _record_shutdown(engine, running=running)
-                finally:
-                    engine.journal.close()
-        finally:
-            lock.release()
+            access = AccessControl.arm(access_map, run_root)
+        except AccessError as exc:
+            return await _settled(engine, _refused(exc), held)
+    server = ControlServer(
+        engine,
+        run_root / "control.sock",
+        spec_texts=spec_texts,
+        estate_fingerprint=estate_fingerprint,
+        sources=sources,
+        access=access,
+    )
+    # Handlers go in BEFORE the socket is bound, so a SIGHUP after this engine bound
+    # control.sock is a reload, not a kill. A stop that came while the engine was built
+    # (the fold) is the lifecycle's now: STARTING + stop_requested
+    early.hand_to(engine)
+    _install_signal_handlers(engine.request_stop, access, held)
+    # the socket binds before the loop takes its first step, so every verb is served during
+    # a restart's catch-up and `status` says STARTING (spec-restart §8, ruling R2)
+    try:
+        await server.start()
+    except EngineError as exc:
+        # the handlers stay until the leave, as on the success path; the tasks the restart
+        # started stop before the store closes and the lock is released
+        return await _settled(engine, _refused(exc), held)
+    held.server = server
+    engine.control_socket = server.path.absolute()
+    held.loop_task = loop_task = asyncio.ensure_future(engine.run_until_quiescent(datetime.max))
+    # a control handler's StatechartError stops the run as one from the loop does
+    # (statechart-engine ss5): the handler cancels the loop at once and the run wakes on
+    # `failed`
+    server.on_statechart_error = loop_task.cancel
+    # DL-574: the loop's own stall line runs from here to the leave
+    held.stall = start_loop_stall_watchdog(asyncio.get_running_loop())
+    if not await _await_started(engine, loop_task):
+        done = {loop_task} if loop_task.done() else set()
+        return await _stop_and_judge(engine, server, _RunEnd(loop_task, None, None, done), held)
+    held.running = True
+    typer.echo(f"engine up; control socket: {server.path}")
+    if resume and captured_estate is not None:
+        from dsl41.main_config import pending_source_changes
+        from dsl41.runner_config import Configuration
+
+        applied = Configuration(
+            catalog=engine.oracle.catalog,
+            profile=engine.profile or profile,
+            source_capture=engine.source_capture,
+        )
+        parts = main_config.decoded_parts(applied.source_capture, applied=applied)
+        with time_watchdog("scanning the estate files for changes since the start"):
+            pending = pending_source_changes(parts)
+        if pending > 0:
+            typer.echo(
+                f"{pending} pending source changes; run dsl41 reread -S {shlex.quote(str(server.path))}",
+                err=True,
+            )
+    end = await _await_run_end(engine, server, loop_task, ui)
+    # the CLI wrapper reports a statechart error as exit 7
+    return await _stop_and_judge(engine, server, end, held)
 
 
 def _record_shutdown(engine: "Engine", *, running: bool) -> None:
@@ -1193,14 +1481,16 @@ def _record_shutdown(engine: "Engine", *, running: bool) -> None:
     writes `clean_shutdown` or `unclean_shutdown` (spec-drain); an engine that never reached
     RUNNING records `shutdown_during_startup` and no snapshot; one that failed while running
     records nothing, so the restart's fold sees where it stopped (a drain it interrupted
-    included)."""
+    included). Best effort: a failure is one line and the code stands (DL-581)."""
+    from dsl41.runner_journal import best_effort_report
+
     assert engine.journal is not None
     if engine.shutdown_recorded or running:
         return
     try:
         engine.journal.engine("shutdown_during_startup", engine.now_present())
     except Exception as exc:  # noqa: BLE001 -- the record is best effort; the close follows
-        typer.echo(f"dsl41: the shutdown record was not written: {exc}", err=True)
+        best_effort_report(f"dsl41: the shutdown record was not written: {exc}")
 
 
 class RehearseFormat(str, Enum):

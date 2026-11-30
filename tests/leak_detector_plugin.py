@@ -20,15 +20,21 @@ before the detector checks:
 - `_restore_child_subreaper` (conftest.py): `Supervisor.run()` makes its
   process a Linux child subreaper, and some tests run a supervisor in-process
   (DL-354).
-- `_restore_run_signal_handlers` (conftest.py): `dsl41 run` installs asyncio
-  handlers for SIGINT, SIGTERM and SIGHUP, and closing its loop leaves the
-  defaults, not the handlers it found; tests run it in-process, under coverage
-  too.
+- `_restore_run_signal_handlers` (conftest.py): the end of `dsl41 run` leaves
+  SIGINT, SIGTERM and SIGHUP ignored, not the handlers it found; tests run it
+  in-process, under coverage too. Only a test in which the run's end ran gets
+  its handlers back, and only from the ignore; the run's ends are counted by a
+  wrapper set once at import, which a test's `monkeypatch.undo()` keeps.
 - `_restore_match_bound_handler` (conftest.py): the first bounded pass
   installs the `SIGVTALRM` handler for the life of the process (DL-514).
 - `_restore_signal_handlers` (test_runner_supervisor.py): `Supervisor.run()`
   installs its handlers before it binds, and a test that stops it at the bind
   leaves them behind.
+
+After its check, passed or failed, the detector itself puts back the
+SIGINT, SIGTERM and SIGHUP handlers the test changed, so a leak of those it
+names does not reach the next test. Another signal's change is named and left
+as it is: its handler may belong to a session fixture the test requested.
 
 Two probes count only what is new: a child process, or a non-daemon thread,
 alive after the test and not before it. A test reaps its children and joins
@@ -41,6 +47,7 @@ the wait they serve returns.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ctypes
 import gc
 import logging
@@ -52,6 +59,7 @@ import warnings
 from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from typing import Any, cast
 
 import pytest
 
@@ -283,11 +291,32 @@ def pytest_configure(config: pytest.Config) -> None:
     _current_loop()
 
 
+#: the signals whose handlers the detector puts back: the three the end of `dsl41 run` sets to
+#: ignore. Another signal's handler may belong to a session fixture first requested inside
+#: the test, so it is named and left as it is
+_RESTORED = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+
+def _restore_signal_handlers(before: dict[str, object]) -> None:
+    """Put back the SIGINT, SIGTERM and SIGHUP handlers a test changed, so the leak the
+    detector names does not reach the next test. A handler Python cannot set back (None:
+    installed outside Python) is left as it is."""
+    for signum in _RESTORED:
+        handler = before.get(signal.Signals(signum).name)
+        if handler is not None and signal.getsignal(signum) is not handler:
+            with contextlib.suppress(OSError, ValueError, TypeError):
+                signal.signal(signum, cast(Any, handler))
+
+
 @pytest.fixture(autouse=True)
 def _leak_detector() -> Iterator[None]:
     before = snapshot()
     yield
-    if leaked := changes(before, snapshot()):
+    try:
+        leaked = changes(before, snapshot())
+    finally:
+        _restore_signal_handlers(cast(dict[str, object], before.get("signal handlers", {})))
+    if leaked:
         pytest.fail(
             "the test left global process state changed (DL-355):\n  " + "\n  ".join(leaked),
             pytrace=False,

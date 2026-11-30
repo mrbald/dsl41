@@ -409,6 +409,12 @@ explicit: write a temp file, fsync it, rename it over the map, and send
 reload. A socket file alone proves nothing. A crashed run can leave one
 behind, and before the handler is armed the signal keeps its default
 action, which stops the process.
+`dsl41 run` installs a SIGHUP handler when it begins to serve, after the
+estate is prepared and before it takes the run root's lock. Until the reload
+handler is installed, a SIGHUP writes one line and changes nothing. The reload
+handler is installed before the control socket answers, so from then on a
+SIGHUP reloads, as above. From the engine's leave on, SIGHUP is ignored
+(DL-581).
 
 `SIGHUP` reloads the armed access map's contents only. It does not reread
 the main config or apply estate changes. Main-config host settings,

@@ -848,11 +848,12 @@ def test_serve_wires_every_adapter_window_from_the_profile_and_the_settings(
 
 
 def test_a_failing_store_close_still_gives_the_leader_lock_back(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, capsys
 ) -> None:
-    """DL-145, the other half of the one teardown. A failing close must PROPAGATE; what it must
-    not ALSO do is strand the estate's leader lock: the operator's retry would then be refused
-    with "held by another engine" by a process that is gone."""
+    """DL-145, the other half of the one teardown, as DL-581 has it. A failing close is one
+    line and the decided code stands; it must not ALSO strand the estate's leader lock: the
+    operator's retry would then be refused with "held by another engine" by a process that is
+    gone."""
     from dsl41 import runner_control, runner_journal
     from dsl41.runner_ledger import acquire_run_root
 
@@ -866,9 +867,15 @@ def test_a_failing_store_close_still_gives_the_leader_lock_back(
         raise OSError("pin: the close failed on the way out")
 
     monkeypatch.setattr(runner_control.ControlServer, "start", _no_socket)
-    monkeypatch.setattr(runner_journal.Journal, "close", _bad_close)
-    with pytest.raises(OSError, match="the close failed on the way out"):
-        asyncio.run(_serve_run(_catalog(), run_root, False, [], profile=runtime_profile_from_cli()))
+    monkeypatch.setattr(runner_journal.Journal, "detach", _bad_close)
+    code = asyncio.run(
+        _serve_run(_catalog(), run_root, False, [], profile=runtime_profile_from_cli())
+    )
+    assert code == 2  # the refused bind's
+    lines = [line for line in capsys.readouterr().err.splitlines() if "on the way out" in line]
+    assert lines == [
+        "dsl41: the store's close failed: OSError('pin: the close failed on the way out')"
+    ]
     acquire_run_root(run_root).release()
 
 

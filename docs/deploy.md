@@ -605,6 +605,17 @@ Use prebuilt JIL when the deployment requires reproducible builds.
 | 6 | The time-processing part of an engine input failed before the input was logged. |
 | 7 | A declared state machine hit an assertion failure. |
 
+The code is decided before the engine closes its store and releases its lock
+(DL-581). From then to the process's end, TERM, INT and HUP are ignored, so a
+stop signal cannot replace the code with a signal death. A close that fails
+after that is one line in the journal, `dsl41: ... failed: ...`, and the code
+stands. A statechart error met while the engine shuts down turns 0 or 1 into
+7; an established 6 or 2 stays, with a line that says so. Any other fault
+there turns 0 into 1. A refusal before the run claims its root (a missing
+config, a catalog that does not load, the first preflight) exits 2 as before,
+with no such protection. A SIGHUP with no access map writes one line and the
+engine runs on.
+
 ## Read the engine's output
 
 For the operator, read the engine's journal with:
@@ -1146,6 +1157,11 @@ or in the foreground terminal. The stored record says how the stop ended:
 | `clean_shutdown` | Every attempt settled. |
 | `unclean_shutdown` | The drain deadline passed with unsettled attempts retained for restart. |
 | `shutdown_during_startup` | The operator stopped restart catch-up; the next restart takes the remaining steps. This stop exits 0. |
+
+The engine writes `engine stopped: ...` last, after its store is closed and
+its lock released. A teardown that systemd cuts short at `TimeoutStopSec`
+leaves no such line, and `engine stop --wait` on the lock fallback can return
+before it is written; the stored record is there either way (DL-581).
 
 The shutdown actions in [engine_charts.py](../src/dsl41/engine_charts.py)
 (`_clean_shutdown`, `_unclean_shutdown`, `_shutdown_during_startup`) define these

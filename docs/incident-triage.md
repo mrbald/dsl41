@@ -409,6 +409,8 @@ An armed access map writes the denial to [`$RUN_ROOT/perimeter.jsonl`](access-mo
 Escalate `dsl41: statechart error`, `dsl41: input quarantined`,
 `engine failed:`, unexplained shutdowns, or engine exit `6` or `7`.
 A normal `engine stopped: clean_shutdown` is a stop record, not a fault.
+A `dsl41: the store's close failed: ...` or `dsl41: the run root's lock release failed: ...`
+line comes after the exit code was decided; the code stands (DL-581).
 Keep statechart report lines whole. A job's own exit code and logs belong
 to the application. The TUI banner's `FILES CHANGED on disk, not read` and
 `N pending source changes; run dsl41 reread -S SOCKET` report pending sources.
