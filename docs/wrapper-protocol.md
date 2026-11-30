@@ -158,11 +158,39 @@ that it does not implement. `true` and `1.0` are not the integer 1
 `Wrapper-owned spool files` row of `docs/protocol-evolution.md`. The engine
 treats an unsupported version as unread, so it cannot supply an outcome
 (DL-151, DL-229). At restart an unread record is
-quarantined under DL-433; it does not become a guessed completion.
+quarantined under DL-433 unless the status reads; it does not become a
+guessed completion.
 
 An **absent** `version` passes the spool reader. These two files form the
 wrapper-owned spool row of the evolution matrix, and that row alone passes
 an absent version (`docs/protocol-evolution.md` §1, DL-227, DL-229).
+
+The engine has one reader for both files, and each engine reader uses it:
+the adapter while the engine runs, a restart and the offline history
+(DL-582). The restore drill keeps its own read, as an independent witness
+of this format. The reader reads each file once and decodes the bytes it
+read. It answers one of three. A file that is not there is absent. A
+record of this attempt (its `run_id`, `job` and `run_number`, an integer)
+in a version the reader implements, whose defined fields are sound, is
+readable. Any other file is refused, and a refused record is never read as
+an absent one. The defined fields of `spawn.json` are every key the
+wrapper writes there but its time: the three pids, positive integers, with
+`command_pgid == command_pid`; the two start tokens, each a string or
+null; the boot id, a string. Those of `status.json` are its
+outcome's (table below): `exit_code` an integer from 0 to 255, `signal` a
+positive integer, `error` any value, kept as its text, and for `terminated` a cause the
+wrapper writes and an `observed` that is a command's end of this form, or
+null for a stop before the launch (never with the spawn-record cause). The
+readable record holds only these fields, the identity, the version and its
+time, each of a type the engine's store encodes: other fields are neither
+looked at nor carried on. The one field without a bound is the wrapper's
+own `error` text. A `started_at` or
+`ended_at` that is missing, or is not an ISO 8601 timestamp with a zone, is
+dropped with one line in the engine's log, and the rest of the record
+reads; the outcome record names the dropped field. A dropped end is the journal's time for a completion
+and unknown for an interruption. While the engine runs, a refused
+`status.json` reads as no record, as for a wrapper gone. At a restart a
+readable `status.json` decides; otherwise a refused record is quarantined.
 
 ### spawn.json — written by the wrapper immediately after spawning
 
@@ -246,7 +274,7 @@ DL-424, DL-429):
 | `terminated`, `parent lost`, with no stop recorded (a restart's) | `stopped{lifeline}` | Apply the interruption rule. |
 | `terminated`, `kill requested`, with no stop recorded (a restart's) | `stopped{oracle_kill}`: only an oracle kill writes a `kill` line | Apply the interruption rule: plan `none`, the oracle ended the run. |
 | `spawn_failed`, or a spawn record that could not be built or written | `spawn_failed` | Feed FAILURE `wrapper_spawn_failed`; retain whether launch occurred. |
-| No readable record (wrapper gone, unread version, or restart) | `unobservable` | Apply the interruption rule. |
+| No readable record (wrapper gone, a refused record, or restart) | `unobservable` | Apply the interruption rule. |
 
 The interruption rule can replace an idempotent attempt without ending its
 run, hold a marked job or a run at its attempt limit, or preserve an oracle
@@ -255,8 +283,9 @@ DL-424 limits E7 to unobserved exits outside the interruption rule.
 At restart, a missing record carries the first stop's cause or
 `engine_death`. Before it serves, a restart ends what carries the run root's
 cookie (below, DL-580); it then reads each open attempt once and waits for no
-previous wrapper (DL-433). Mismatched or unreadable records cause quarantine
-with evidence; a missing record or failed process scan does not (DL-433).
+previous wrapper (DL-433). A refused record causes quarantine with
+evidence unless the status reads; a missing record or failed process scan
+does not (DL-433, DL-582).
 
 ### DSL41_RUN env tag — forensics only
 

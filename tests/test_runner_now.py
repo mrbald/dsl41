@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -470,7 +470,13 @@ def test_recovered_end_ahead_of_wall_is_fed_at_now(tmp_path):
     root = tmp_path / "run"
     (dispatch,) = _open(root, JIL, ["j"], clock=Wall())
     ended = T0 + timedelta(minutes=5)
-    _write(dispatch, "status.json", outcome="exited", exit_code=0, ended_at=ended.isoformat())
+    _write(
+        dispatch,
+        "status.json",
+        outcome="exited",
+        exit_code=0,
+        ended_at=ended.replace(tzinfo=UTC).isoformat(),
+    )
 
     async def scenario():
         clock = Wall(T0 + timedelta(minutes=1))
@@ -498,7 +504,13 @@ def test_recovered_feed_remembers_only_a_binding_cap(short_root, ended_minutes):
     text = JIL.replace("term_run_time: 10\n", "")
     (dispatch,) = _open(root, text, ["j"], clock=Wall())
     ended = T0 + timedelta(minutes=ended_minutes)
-    _write(dispatch, "status.json", outcome="exited", exit_code=0, ended_at=ended.isoformat())
+    _write(
+        dispatch,
+        "status.json",
+        outcome="exited",
+        exit_code=0,
+        ended_at=ended.replace(tzinfo=UTC).isoformat(),
+    )
 
     async def scenario():
         given_before_step = []
@@ -610,7 +622,13 @@ def test_resumed_update_does_not_wait_behind_a_recorded_end(short_root, owned_pr
             await _crash(engine, loop)
         # The existing restart helper supplies the wrapper record that could land during the outage.
         ended = T0 + timedelta(minutes=5)
-        _write(dispatch, "status.json", outcome="exited", exit_code=0, ended_at=ended.isoformat())
+        _write(
+            dispatch,
+            "status.json",
+            outcome="exited",
+            exit_code=0,
+            ended_at=ended.replace(tzinfo=UTC).isoformat(),
+        )
         clock.set(T0 + timedelta(minutes=1))
         engine = await resume_run(
             estate.catalog,
@@ -646,7 +664,7 @@ def test_backward_read_during_catch_up_keeps_observations_before_feeds(tmp_path)
             "status.json",
             outcome="exited",
             exit_code=0,
-            ended_at=(T0 + timedelta(seconds=30)).isoformat(),
+            ended_at=(T0 + timedelta(seconds=30)).replace(tzinfo=UTC).isoformat(),
         )
 
     async def scenario():

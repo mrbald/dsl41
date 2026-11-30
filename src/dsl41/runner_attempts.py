@@ -63,17 +63,15 @@ from dsl41.engine_charts import (
     Lifecycle,
 )
 from dsl41.engine_charts import ORACLE_KILL as _ORACLE_KILL
+from dsl41 import runner_wrapper as _wrapper
 from dsl41.runner_adapters import AdapterResult, Failed, outcome_from_status
 from dsl41.ir import Semantics
 from dsl41.state_machine import Event, Executor, Outcome
 
 #: The `status.json` cause the wrapper writes when the lifeline was lost, with the command's end
-#: inside `observed` (DL-503).
-LIFELINE_CAUSE: Final = "parent lost"
+#: inside `observed` (DL-503). The wrapper's own definition (DL-582).
+LIFELINE_CAUSE: Final = _wrapper.LIFELINE_CAUSE
 
-#: The start of the cause the wrapper writes when it launched the command, could not build or
-#: write `spawn.json`, and killed the command (`docs/wrapper-protocol.md`).
-SPAWN_RECORD_FAILED: Final = "spawn record write failed"
 #: The oracle statuses that count as a live run for the interruption rule: a box member can be
 #: dispatched while its row is still STARTING.
 LIVE_STATUSES: Final = frozenset({"STARTING", "RUNNING"})
@@ -106,6 +104,7 @@ def exit_record_from_status(
     *,
     stop_in_progress: bool,
     spawn: Mapping[str, Any] | None = None,
+    dropped: tuple[str, ...] = (),
 ) -> ExitRecord:
     """Translate one `status.json` into one `ExitRecord`.
 
@@ -126,13 +125,15 @@ def exit_record_from_status(
     outcome, so `oracle_input_for` maps it as `outcome_from_status` does. `spawn` is the
     attempt's `spawn.json`, which gives the start time; `status.json` has none. A `terminated`
     record with a null `observed` is the stop of a wrapper that started no command: the stop
-    arrived while it opened the job's files (DL-575).
+    arrived while it opened the job's files (DL-575). The records are the spool decoder's
+    readable ones (`runner_adapters.decode_spool_record`): `dropped` names the time fields it
+    dropped from them, which the record keeps as its label (DL-582).
     """
     outcome = status.get("outcome")
     cause = status.get("cause")
     terminated_by: Literal["lifeline", "stop", "wrapper"] | None = None
     launched = True
-    if outcome == "terminated" and str(cause).startswith(SPAWN_RECORD_FAILED):
+    if outcome == "terminated" and _wrapper.is_spawn_record_cause(cause):
         terminated_by = "wrapper"
     elif outcome in ("exited", "signaled", "terminated") and stop_in_progress:
         terminated_by = "stop"
@@ -160,6 +161,7 @@ def exit_record_from_status(
         launched=launched,
         observed=dict(observed) if isinstance(observed, Mapping) else None,
         error=None if error is None else str(error),
+        dropped=dropped or None,
     )
 
 
@@ -378,9 +380,11 @@ class Processes(Protocol):
 
 @dataclass
 class _Attempt:
-    """The tier's own facts about one attempt: its spawn record and whether its plan is done."""
+    """The tier's own facts about one attempt: its spawn record, the time field the decoder
+    dropped from it, and whether its plan is done."""
 
     spawn: Mapping[str, Any] | None = None
+    dropped: tuple[str, ...] = ()
     plan_done: bool = False
 
 
@@ -461,26 +465,43 @@ class AttemptTier:
         quarantine) (spec-restart §4, DL-433)."""
         self._post(attempt, Event(ENGINE_DIED, outcome))
 
-    def spawn_recorded(self, attempt: str, spawn: Mapping[str, Any]) -> None:
-        """`spawn.json` appeared. Post it before any record found in the same poll; a second
-        sight of it posts nothing, because the chart takes it once. In STOPPING the chart keeps
-        the pid and starts nothing (DL-576)."""
+    def spawn_recorded(
+        self, attempt: str, spawn: Mapping[str, Any], *, dropped: tuple[str, ...] = ()
+    ) -> None:
+        """`spawn.json` appeared, readable, `dropped` naming a time field the decoder dropped.
+        Post it before any record found in the same poll; a second sight of it posts nothing,
+        because the chart takes it once. In STOPPING the chart keeps the pid and starts nothing
+        (DL-576)."""
         known = self._known(attempt)
         if known.spawn is not None:
             return
-        known.spawn = spawn
+        known.spawn, known.dropped = spawn, dropped
         self._post(attempt, Event(SPAWN_RECORDED, spawn))
 
-    def status_recorded(self, attempt: str, status: Mapping[str, Any]) -> None:
-        """`status.json` appeared: translate it and post `exit_recorded`. Any record is the
-        stop's while the attempt is STOPPING. A record for an ended attempt is kept in
-        `late_records` and changes nothing."""
+    def status_recorded(
+        self, attempt: str, status: Mapping[str, Any], *, dropped: tuple[str, ...] = ()
+    ) -> AttemptOutcome | None:
+        """`status.json` appeared, readable, `dropped` naming a time field the decoder dropped:
+        translate it and post `exit_recorded`. Any record is the stop's while the attempt is
+        STOPPING. A record for an ended attempt is kept in `late_records` and changes nothing.
+        Answers the outcome the record gave, read before its intents run (they can forget the
+        attempt), or None for a late record."""
         known = self._known(attempt)
         stopping = self.state(attempt) == "STOPPING"
-        record = exit_record_from_status(status, stop_in_progress=stopping, spawn=known.spawn)
+        record = exit_record_from_status(
+            status,
+            stop_in_progress=stopping,
+            spawn=known.spawn,
+            dropped=known.dropped + dropped,
+        )
         if self.state(attempt) == "ENDED":
             self.late_records.setdefault(attempt, []).append(record)
-        self._post(attempt, Event(EXIT_RECORDED, record))
+            self._post(attempt, Event(EXIT_RECORDED, record))
+            return None
+        outcomes = self.machines.dispatch(self.key(attempt), Event(EXIT_RECORDED, record))
+        ended = self.outcome(attempt)
+        self._perform(attempt, outcomes)
+        return ended
 
     def spawn_failed(self, attempt: str, error: str | None) -> None:
         """The adapter could not start the wrapper or hand it the spec: nothing launched. Once

@@ -275,7 +275,15 @@ def test_a_killed_attempt_is_closed_with_no_plan_once_reaped(tmp_path: Path) -> 
     [
         ({"outcome": "exited", "exit_code": 0}, "natural", "complete"),
         ({"outcome": "signaled", "signal": 9}, "natural", "complete"),
-        ({"outcome": "terminated", "cause": "parent lost"}, "stopped", "rerun"),
+        (
+            {
+                "outcome": "terminated",
+                "cause": "parent lost",
+                "observed": {"outcome": "signaled", "signal": 15},
+            },
+            "stopped",
+            "rerun",
+        ),
         ({"outcome": "spawn_failed", "error": "no such file"}, "spawn_failed", "complete"),
         (None, "unobservable", "rerun"),
     ],

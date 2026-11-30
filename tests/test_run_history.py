@@ -61,6 +61,17 @@ T0 = datetime(2026, 7, 1, 8, 0)
 
 #: a run_id in the ss11a grammar, spelled as test_decision_record.py spells it
 _RID = "00000000-0000-4000-8000-000000000001"
+#: the process identity the wrapper writes in `spawn.json`
+_PIDS = {
+    "wrapper_pid": 41,
+    "command_pid": 42,
+    "command_pgid": 42,
+    "wrapper_start_time": None,
+    "command_start_time": None,
+    "boot_id": "b",
+}
+#: a `status.json` of `j1` run 1, the wrapper's exit 0, with no end
+_EXITED = {"job": "j1", "run_number": 1, "run_id": _RID, "outcome": "exited", "exit_code": 0}
 
 #: one CMD job, the smallest estate a replay can be asked about
 _SOLO_JIL = "insert_job: j1\njob_type: c\ncommand: exit 0\nmachine: m1\n"
@@ -488,7 +499,8 @@ def test_a_spool_record_naming_a_stranger_reads_as_absent(tmp_path: Path) -> Non
                 "job": "j1",
                 "run_number": 1,
                 "run_id": "rid-else",
-                "started_at": "2026-07-01T08:00:00",
+                **_PIDS,
+                "started_at": "2026-07-01T08:00:00+00:00",
             }
         )
     )
@@ -502,7 +514,8 @@ def test_a_spool_record_naming_a_stranger_reads_as_absent(tmp_path: Path) -> Non
                 "job": "j1",
                 "run_number": 1,
                 "run_id": "rid-bound",
-                "started_at": "2026-07-01T08:00:00",
+                **_PIDS,
+                "started_at": "2026-07-01T08:00:00+00:00",
             }
         )
     )
@@ -550,12 +563,20 @@ def test_read_spool_reads_a_valid_matching_spawn_and_status(tmp_path: Path) -> N
     run_dir = tmp_path / "runs" / "j1.1"
     run_dir.mkdir(parents=True)
     (run_dir / "spawn.json").write_text(
-        json.dumps({"job": "j1", "run_number": 1, "started_at": "2026-07-01T08:00:01.5+00:00"})
+        json.dumps(
+            {
+                "job": "j1",
+                "run_number": 1,
+                "run_id": _RID,
+                **_PIDS,
+                "started_at": "2026-07-01T08:00:01.5+00:00",
+            }
+        )
     )
     (run_dir / "status.json").write_text(
-        json.dumps({"job": "j1", "run_number": 1, "ended_at": "2026-07-01T08:00:11.5+00:00"})
+        json.dumps({**_EXITED, "ended_at": "2026-07-01T08:00:11.5+00:00"})
     )
-    found = read_spool(run_dir, "j1", 1)
+    found = read_spool(run_dir, "j1", 1, _RID)
     assert found is not None
     assert found.started_at == datetime(2026, 7, 1, 8, 0, 1, 500000)  # aware -> naive UTC
     assert found.ended_at == datetime(2026, 7, 1, 8, 0, 11, 500000)
@@ -565,16 +586,18 @@ def test_read_spool_returns_none_for_a_pruned_run_dir(tmp_path: Path) -> None:
     """(deployment-runbook ss2: retention is a business decision): retention prunes the spool
     long before the run rows it summarized -- a missing directory is not an
     error, just no spool."""
-    assert read_spool(tmp_path / "runs" / "gone.1", "gone", 1) is None
+    assert read_spool(tmp_path / "runs" / "gone.1", "gone", 1, _RID) is None
 
 
 def test_read_spool_never_trusts_a_spawn_record_for_a_different_run(tmp_path: Path) -> None:
     run_dir = tmp_path / "runs" / "j1.1"
     run_dir.mkdir(parents=True)
     (run_dir / "spawn.json").write_text(
-        json.dumps({"job": "OTHER", "run_number": 9, "started_at": T0.isoformat()})
+        json.dumps(
+            {"job": "OTHER", "run_number": 9, "run_id": _RID, **_PIDS, "started_at": T0.isoformat()}
+        )
     )
-    assert read_spool(run_dir, "j1", 1) is None
+    assert read_spool(run_dir, "j1", 1, _RID) is None
 
 
 def test_spool_preferred_over_journal_when_both_files_are_present(tmp_path: Path) -> None:
@@ -583,10 +606,18 @@ def test_spool_preferred_over_journal_when_both_files_are_present(tmp_path: Path
     run_dir = tmp_path / "runs" / "j1.1"
     run_dir.mkdir(parents=True)
     (run_dir / "spawn.json").write_text(
-        json.dumps({"job": "j1", "run_number": 1, "started_at": "2026-07-01T08:00:01+00:00"})
+        json.dumps(
+            {
+                "job": "j1",
+                "run_number": 1,
+                "run_id": _RID,
+                **_PIDS,
+                "started_at": "2026-07-01T08:00:01+00:00",
+            }
+        )
     )
     (run_dir / "status.json").write_text(
-        json.dumps({"job": "j1", "run_number": 1, "ended_at": "2026-07-01T08:00:11+00:00"})
+        json.dumps({**_EXITED, "ended_at": "2026-07-01T08:00:11+00:00"})
     )
     records = [
         _header(),
@@ -594,7 +625,7 @@ def test_spool_preferred_over_journal_when_both_files_are_present(tmp_path: Path
         _status_input(1, T0 + timedelta(seconds=20), job="j1", run_number=1, exit_code=0),
         _applied(1),
     ]
-    spool_read = read_spool(run_dir, "j1", 1)
+    spool_read = read_spool(run_dir, "j1", 1, _RID)
     assert spool_read is not None  # a None here would pass the test for the wrong reason
     [row] = fold_run_rows(records, spool={("j1", 1): spool_read})
     assert row.clock_source == "spool"
@@ -624,7 +655,15 @@ def test_a_partially_pruned_spool_never_mixes_clocks(tmp_path: Path) -> None:
     run_dir = tmp_path / "runs" / "j1.1"
     run_dir.mkdir(parents=True)
     (run_dir / "spawn.json").write_text(
-        json.dumps({"job": "j1", "run_number": 1, "started_at": "2026-07-01T08:00:01+00:00"})
+        json.dumps(
+            {
+                "job": "j1",
+                "run_number": 1,
+                "run_id": _RID,
+                **_PIDS,
+                "started_at": "2026-07-01T08:00:01+00:00",
+            }
+        )
     )
     records = [
         _header(),
@@ -632,7 +671,7 @@ def test_a_partially_pruned_spool_never_mixes_clocks(tmp_path: Path) -> None:
         _status_input(1, T0 + timedelta(seconds=20), job="j1", run_number=1, exit_code=0),
         _applied(1),
     ]
-    spool_read = read_spool(run_dir, "j1", 1)
+    spool_read = read_spool(run_dir, "j1", 1, _RID)
     assert spool_read is not None  # a None here would pass the test for the wrong reason
     [row] = fold_run_rows(records, spool={("j1", 1): spool_read})
     assert row.clock_source == "journal"
@@ -645,10 +684,18 @@ def test_an_open_run_prefers_spools_started_at_with_no_ended_at_to_mix(tmp_path:
     run_dir = tmp_path / "runs" / "j1.1"
     run_dir.mkdir(parents=True)
     (run_dir / "spawn.json").write_text(
-        json.dumps({"job": "j1", "run_number": 1, "started_at": "2026-07-01T08:00:01+00:00"})
+        json.dumps(
+            {
+                "job": "j1",
+                "run_number": 1,
+                "run_id": _RID,
+                **_PIDS,
+                "started_at": "2026-07-01T08:00:01+00:00",
+            }
+        )
     )
     records = [_header(), _dispatch("j1", 1, run_dir=str(run_dir), started_at=T0)]
-    spool_read = read_spool(run_dir, "j1", 1)
+    spool_read = read_spool(run_dir, "j1", 1, _RID)
     assert spool_read is not None  # a None here would pass the test for the wrong reason
     [row] = fold_run_rows(records, spool={("j1", 1): spool_read})
     assert row.clock_source == "spool"

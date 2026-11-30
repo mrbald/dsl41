@@ -337,6 +337,14 @@ a missing process from status alone.
 Command evidence is under `runs/<job>.<run>/<ordinal>/` in the run root;
 `spawn.json` and `status.json` identify that attempt.
 Do not signal an unverified PID or edit those records.
+A log line `is not a timestamp: dropped` or `is missing: dropped` names a
+time field the engine dropped; the outcome stands. The line says when a dropped end is the
+journal's time, for a completion, and when it is unknown, for an
+interruption. A record the engine refused is named in the log while it
+runs. After a restart a refused `spawn.json` beside a readable status is
+one log line, `the start time and pid are unknown`, and no quarantine.
+Any other refusal is named in the quarantine's note, which is the held
+job's `interrupted` evidence when the plan holds the job (DL-582).
 
 An engine death ends the attempt. Before it serves, a restart ends every
 process carrying the run root's cookie and logs one line naming the pids it

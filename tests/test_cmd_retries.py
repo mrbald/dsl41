@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -46,6 +46,15 @@ from dsl41.runner_journal import OpenTable, check_dispatch
 from dsl41.runner_stops import AttemptFacts
 
 RID = "5b0c3f0e-6a52-4d3e-9a0b-2f7d6c1e4a10"
+#: the process identity the wrapper writes in `spawn.json`
+_PIDS = {
+    "wrapper_pid": 41,
+    "command_pid": 42,
+    "command_pgid": 42,
+    "wrapper_start_time": None,
+    "command_start_time": None,
+    "boot_id": "b",
+}
 
 
 def natural(code: Any = 1, **fields: Any) -> AttemptOutcome:
@@ -517,15 +526,27 @@ def test_retry_history_spans_three_minute_attempts(tmp_path, monkeypatch, missin
     for index in range(3):
         directory = tmp_path / str(index + 1)
         directory.mkdir()
-        identity = {"job": "j1", "run_number": 1, "run_id": str(uuid4())}
+        identity = {"job": "j1", "run_number": 1, "run_id": str(uuid4()), **_PIDS}
         (directory / "spawn.json").write_text(
             json.dumps(
-                {**identity, "started_at": (T0 + timedelta(minutes=index, seconds=1)).isoformat()}
+                {
+                    **identity,
+                    "started_at": (T0 + timedelta(minutes=index, seconds=1))
+                    .replace(tzinfo=UTC)
+                    .isoformat(),
+                }
             )
         )
         (directory / "status.json").write_text(
             json.dumps(
-                {**identity, "ended_at": (T0 + timedelta(minutes=index + 1, seconds=1)).isoformat()}
+                {
+                    **identity,
+                    "outcome": "exited",
+                    "exit_code": 0,
+                    "ended_at": (T0 + timedelta(minutes=index + 1, seconds=1))
+                    .replace(tzinfo=UTC)
+                    .isoformat(),
+                }
             )
         )
         if missing == ("first", "middle", "last")[index]:
@@ -547,14 +568,14 @@ def test_retry_history_spans_three_minute_attempts(tmp_path, monkeypatch, missin
         unreadable = (
             tmp_path / "3" / ("spawn.json" if missing == "unreadable-spawn" else "status.json")
         )
-        open_record = Path.open
+        open_record = os.open
 
         def refuse_latest(path, *args, **kwargs):
-            if path == unreadable:
+            if Path(path) == unreadable:
                 raise PermissionError("synthetic unreadable latest record")
             return open_record(path, *args, **kwargs)
 
-        monkeypatch.setattr(Path, "open", refuse_latest)
+        monkeypatch.setattr(os, "open", refuse_latest)
     journal.extend(
         [
             _status_input(1, T0 + timedelta(minutes=3), job="j1", run_number=1, exit_code=0),
@@ -582,9 +603,11 @@ def test_later_spawn_failure_history_uses_first_dispatch(tmp_path, rerun):
     first.mkdir()
     later.mkdir()
     first_id, later_id = str(uuid4()), str(uuid4())
-    identity = {"job": "j1", "run_number": 1, "run_id": first_id}
+    identity = {"job": "j1", "run_number": 1, "run_id": first_id, **_PIDS}
     (first / "spawn.json").write_text(
-        json.dumps({**identity, "started_at": (T0 + timedelta(seconds=1)).isoformat()})
+        json.dumps(
+            {**identity, "started_at": (T0 + timedelta(seconds=1)).replace(tzinfo=UTC).isoformat()}
+        )
     )
     (first / "status.json").write_text(
         json.dumps(
@@ -592,7 +615,7 @@ def test_later_spawn_failure_history_uses_first_dispatch(tmp_path, rerun):
                 **identity,
                 "outcome": "exited",
                 "exit_code": 3,
-                "ended_at": (T0 + timedelta(seconds=3)).isoformat(),
+                "ended_at": (T0 + timedelta(seconds=3)).replace(tzinfo=UTC).isoformat(),
             }
         )
     )
@@ -603,7 +626,7 @@ def test_later_spawn_failure_history_uses_first_dispatch(tmp_path, rerun):
                 "run_id": later_id,
                 "outcome": "spawn_failed",
                 "error": "synthetic failure",
-                "ended_at": (T0 + timedelta(seconds=5)).isoformat(),
+                "ended_at": (T0 + timedelta(seconds=5)).replace(tzinfo=UTC).isoformat(),
             }
         )
     )
@@ -656,13 +679,13 @@ def test_restart_natural_failure_defers_until_due_work(tmp_path, expired):
     root = tmp_path / "run"
     text = _jil({"j": "true"}, "n_retrys: 2\nterm_run_time: 10\n")
     [dispatch] = _open(root, text, ["j"])
-    _write(dispatch, "spawn.json", started_at=T0.isoformat())
+    _write(dispatch, "spawn.json", started_at=T0.replace(tzinfo=UTC).isoformat())
     _write(
         dispatch,
         "status.json",
         outcome="exited",
         exit_code=1,
-        ended_at=(T0 + timedelta(minutes=1)).isoformat(),
+        ended_at=(T0 + timedelta(minutes=1)).replace(tzinfo=UTC).isoformat(),
     )
 
     async def scenario():

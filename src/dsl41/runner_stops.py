@@ -36,7 +36,7 @@ from typing import TYPE_CHECKING, Any, Final
 
 from dsl41 import runner_procid as _procid
 from dsl41.engine_charts import AttemptOutcome
-from dsl41.runner_adapters import Launch
+from dsl41.runner_adapters import Launch, SpoolRecord
 from dsl41.runner_config import EngineSettings
 from dsl41.runner_journal import best_effort_report
 from dsl41.time_watchdog import time_watchdog
@@ -80,23 +80,51 @@ class AttemptFacts:
 
 
 class Observer:
-    """One attempt's adapter reports, posted to the attempt tier under its run id."""
+    """One attempt's adapter reports, posted to the attempt tier under its run id. A record's
+    dropped time field and a record that does not read are each one line in the engine's log
+    (DL-582)."""
 
     def __init__(self, stops: EngineStops, run_id: str) -> None:
         self.stops = stops
         self.run_id = run_id
 
-    def spawn_recorded(self, spawn: Mapping[str, Any]) -> None:
-        self.stops.engine.attempts.spawn_recorded(self.run_id, spawn)
+    def spawn_recorded(self, spawn: SpoolRecord) -> None:
+        assert spawn.record is not None  # the adapter posts a readable record only
+        self._report(spawn.lines(self._name()))
+        self.stops.engine.attempts.spawn_recorded(
+            self.run_id, spawn.record, dropped=spawn.dropped_fields
+        )
 
-    def status_recorded(self, status: Mapping[str, Any]) -> None:
-        self.stops.engine.attempts.status_recorded(self.run_id, status)
+    def status_recorded(self, status: SpoolRecord) -> None:
+        """A dropped `ended_at` is reported with what the outcome made of it: the journal's
+        time for a completion, unknown for an interruption, nothing for a late record."""
+        assert status.record is not None  # the adapter posts a readable record only
+        name = self._name()
+        ended = self.stops.engine.attempts.status_recorded(
+            self.run_id, status.record, dropped=status.dropped_fields
+        )
+        self._report(status.lines(name, None if ended is None else ended.kind))
+
+    def record_refused(self, read: SpoolRecord) -> None:
+        """A file that does not read gives no outcome: a refused status reads as no record, and
+        a refused `spawn.json` costs the start time and the pid (docs/wrapper-protocol.md ss3,
+        DL-582)."""
+        self._report([read.refusal(self._name())])
 
     def spawn_failed(self, error: str) -> None:
         self.stops.engine.attempts.spawn_failed(self.run_id, error)
 
     def wrapper_exited(self, spawn: Mapping[str, Any] | None) -> None:
         self.stops.engine.attempts.wrapper_exited(self.run_id, spawn)
+
+    def _name(self) -> str:
+        facts = self.stops.engine.attempt_facts(self.run_id)
+        return f"{facts.job}.{facts.run_number}.{facts.ordinal}"
+
+    @staticmethod
+    def _report(lines: Iterable[str]) -> None:
+        for line in lines:
+            best_effort_report(line)
 
 
 def _pids(pids: Iterable[int]) -> str:

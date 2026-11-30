@@ -51,7 +51,6 @@ from dsl41.runner_adapters import (
     Launch,
     LocalCommandAdapter,
     Terminated,
-    spool_names_run,
 )
 from dsl41.runner_clock import EngineError, RealClock, VirtualClock
 from dsl41.runner_journal import read_records
@@ -117,7 +116,8 @@ def _resumed_status(run_root: Path, text: str, status: dict) -> dict:
         spool = Path(dispatch["spool"])
         spool.mkdir(parents=True)
         identity = {"version": 1, "run_id": dispatch["attempt"], "job": "j", "run_number": 1}
-        (spool / "status.json").write_text(json.dumps({**identity, **status}))
+        ended = {"ended_at": "2026-07-01T08:00:09+00:00"}  # the wrapper always writes its end
+        (spool / "status.json").write_text(json.dumps({**identity, **ended, **status}))
         resumed = await resume_run(
             lower_source(text),
             run_root,
@@ -152,7 +152,9 @@ def test_one_adapter_result_is_reported_the_same_live_and_at_resume(tmp_path: Pa
     One body now (`runner_adapters.status_payload`), driven here through the
     live call site and the restart's attempt chart over the same records. The
     restart reads a wrapper record only through `outcome_from_status`, so an
-    unclassifiable result has no door there any more."""
+    unclassifiable result has no door there any more. A `terminated` record always names a
+    stop the wrapper writes, which the interruption rule takes, so it has no natural row here
+    (DL-582)."""
     from dsl41.runner_adapters import outcome_from_status, status_payload
 
     text = "insert_job: j\njob_type: c\ncommand: x\nmachine: m1\n"
@@ -160,7 +162,6 @@ def test_one_adapter_result_is_reported_the_same_live_and_at_resume(tmp_path: Pa
         {"outcome": "exited", "exit_code": 0},
         {"outcome": "exited", "exit_code": 7},
         {"outcome": "signaled", "signal": 9},
-        {"outcome": "terminated", "cause": "wrapper lost"},
         {"outcome": "spawn_failed", "error": "EMFILE"},
     )
     for index, record in enumerate(records):
@@ -566,6 +567,7 @@ def _launch() -> Launch:
     class _Ignored:
         def spawn_recorded(self, *_: Any) -> None: ...
         def status_recorded(self, *_: Any) -> None: ...
+        def record_refused(self, *_: Any) -> None: ...
         def spawn_failed(self, *_: Any) -> None: ...
         def wrapper_exited(self, *_: Any) -> None: ...
 
@@ -1074,40 +1076,19 @@ def test_pr36a_the_wrapper_spec_carries_the_decision_minted_run_id(tmp_path: Pat
     assert spec_empty["run_id"] == ""
 
 
-def test_a_kill_refuses_a_spawn_record_naming_a_stranger(tmp_path: Path) -> None:
-    """DL-118 at the sharpest edge: the spawn record names the process group
-    the stop ladder will signal, and the pid-reuse token proves that group is
-    ALIVE, not that it is ours. A spoofed record with a live foreign token
-    would aim the ladder at a stranger's processes -- refused on identity
-    before any process field is read, wherever the tier reads the spool."""
-    from dsl41.runner_adapters import spool_record
+def test_a_spawn_record_naming_a_stranger_is_refused(tmp_path: Path) -> None:
+    """DL-118: a spawn record that names another run id is a stranger's. It is refused on
+    identity before any process field is read, wherever the spool is read, and a refused record
+    is never taken for an absent one (DL-582)."""
+    from dsl41.runner_adapters import read_spool_record
 
     run_dir = tmp_path / "j.1"
     run_dir.mkdir()
     (run_dir / "spawn.json").write_text(
         json.dumps({"run_id": "rid-else", "command_pid": os.getpid(), "command_pgid": os.getpid()})
     )
-    with pytest.raises(EngineError, match="stranger's record"):
-        spool_record(run_dir / "spawn.json", "rid-wal")
-
-
-def test_spool_names_run_checks_only_the_dimensions_given() -> None:
-    """DL-178y: `spool_names_run` is the one owner of the DL-118 identity
-    gate -- absent doc, a job/run_number mismatch, or a run_id mismatch are
-    each False, but only for a dimension the caller actually supplies. A
-    caller that never asks about `run_id` (or `job`/`run_number`) does not
-    get a new refusal it did not ask for -- the predicate's whole point is
-    that each of the five sites keeps its own checked dimensions."""
-    doc = {"job": "j", "run_number": 1, "run_id": "rid"}
-    assert spool_names_run(doc) is True  # nothing checked -> named
-    assert spool_names_run(None) is False
-    assert spool_names_run(doc, job="j", run_number=1) is True
-    assert spool_names_run(doc, job="other") is False
-    assert spool_names_run(doc, run_number=2) is False
-    assert spool_names_run(doc, run_id="rid") is True
-    assert spool_names_run(doc, run_id="stranger") is False
-    assert spool_names_run(doc, job="j", run_number=1, run_id="rid") is True
-    assert spool_names_run(doc, job="j", run_number=1, run_id="stranger") is False
+    read = read_spool_record(run_dir, "spawn.json", run_id="rid-wal", job="j", run_number=1)
+    assert read.record is None and read.refused is not None and "rid-else" in read.refused
 
 
 def test_durable_write_leaves_no_temp_file_and_content_matches(tmp_path: Path) -> None:

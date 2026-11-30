@@ -28870,3 +28870,39 @@ relitigate an entry; append a new one.
   latch, the reread worker, the wrapper, the clients. `rehearse` takes and releases its own
   lock and exits as before.
   THE COST. The refusal hook runs before the unlock.
+- DL-582 One reader for the wrapper's spool records: a bad time is dropped, a bad record refused
+  (2026-11-30; owner ruling, group-01 design A1; narrows BUG-115, DL-118's live refusal, DL-151
+  and DL-433; runner_adapters.py, runner_attempts.py, runner_stops.py, runner_startup.py,
+  runner_history.py, runner_runs.py, runner.py, runner_wrapper.py, engine_charts.py; docs:
+  wrapper-protocol, runner-design, control-protocol, protocol-evolution, blocks/attempts,
+  blocks/wrapper, incident-triage)
+  THE RULE. `read_spool_record` opens `spawn.json` or `status.json` once and decodes the bytes it
+  read; the adapter, the restart's catch-up and `dsl41 runs` read through it, and the restore
+  drill keeps its own read as a witness of the format. It answers absent (no file), readable (a
+  record of this attempt, run id, job and wire-integer run number, in a version this build reads,
+  whose defined fields are present and sound) or refused (any other file, any error of the JSON
+  layer), and refused is never absent. Defined: in `spawn.json` every key the wrapper writes but
+  its time, three positive pids with the command leading its group, two start tokens that are
+  text or null, a boot id that is text; in `status.json` its outcome's keys, `exit_code` 0 to
+  255, `signal` positive, `error` any value kept as its text, a `terminated` record's cause as the
+  wrapper writes it and an `observed` that is a sound end, or null before the launch. The
+  readable record carries these fields alone, each of a type the store encodes; the one field
+  without a bound is the wrapper's own error text. A `started_at` or `ended_at` that is missing or
+  not an aware ISO 8601 timestamp is dropped with one log line, the outcome stands, and the
+  outcome record and the `history` answer name it in `dropped`; when the end was dropped, the
+  feed step and the recovered feed name it too. A dropped end is the journal's time for a
+  completion and unknown for an interruption, which keeps the frontier rule. While the engine
+  runs a refused status is one log line, then the lost wrapper's path. At a restart a readable
+  status decides; a refused status, or a refused `spawn.json` with no status, quarantines. The
+  wrapper's stop causes and the spawn-record failure's form have one definition, in
+  `runner_wrapper`.
+  THE REASON. Four readers had four sets of checks. Exit 0 with `ended_at: "yesterday"` stopped
+  the engine at every start (BUG-115); a status that did not decode reran a job where the frozen
+  protocol promises a quarantine; an impossible exit, a damaged cause or end, or a stray field
+  gave a verdict or failed the append; a record of another run stopped a running engine.
+  WHAT IT IS NOT. No change to what the wrapper writes, to the spool, spec, control or state
+  version: `dropped` is additive, written only when a time was dropped. A readable status beside
+  an absent `spawn.json` gets no log line: a failed spawn writes none. Live, an unknown outcome
+  is refused, so an idempotent job runs again. A key written twice keeps its last value. The
+  store's row limit is not checked for an error text. A store that already holds a bad
+  `ended_at` fails at its start until the stored-state checks land.

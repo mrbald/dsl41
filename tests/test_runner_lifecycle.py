@@ -31,7 +31,7 @@ import signal
 import subprocess
 import sys
 import time
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -957,7 +957,7 @@ def _fabricate_exit_record(run_root: Path, job: str, run_number: int, ended_at: 
                 "run_number": run_number,
                 "outcome": "exited",
                 "exit_code": 0,
-                "ended_at": ended_at.isoformat(),
+                "ended_at": ended_at.replace(tzinfo=UTC).isoformat(),  # aware
             }
         )
     )

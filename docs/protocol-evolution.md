@@ -189,6 +189,15 @@ the history index and writes nothing. Its one new code, `history_unavailable`, i
 additive within dialect 5 too. The
 store, the records, the snapshot and the state version are unchanged.
 
+The `history` answer's attempt `dropped` (DL-582) is an additive field in
+dialect 5. It reads the `dropped` key an outcome record holds when the spool
+reader dropped a wrapper time field. When the end time was dropped, the
+durable `follow_up` feed step of that outcome's plan and a recovered STATUS
+input that carries the substituted end hold the key too; a dropped start
+time alone is named in the outcome and the attempt history only. These keys
+are additive and written only then; other records and the state version are
+unchanged.
+
 **Store and wire are different formats (DL-428).** Store kinds are
 `input`, `decision`, `dispatch`, `dispatch_pending`, `outcome`, `follow_up`,
 `drop`, `preflight`, `config` and `engine`. The stream projects `segment`
@@ -345,7 +354,8 @@ not count (DL-151). Only the two wrapper spool files allow an absent
 `version` (DL-157, DL-227). Stored configurations support an absent discriminator
 as version 1 (DL-437).
 Reload plans refuse an absent discriminator as retired version 1 (DL-486).
-Unread or mismatched restart evidence is quarantined under DL-433;
+Unread or mismatched restart evidence is quarantined under DL-433 unless
+the status reads;
 missing evidence follows the interruption rule, not a guessed outcome.
 
 The wrapper input schema is frozen (DL-150). Optional `shell` and `limits`

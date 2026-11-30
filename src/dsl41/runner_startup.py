@@ -77,10 +77,11 @@ from dsl41.runner import (
     refit_adapters,
 )
 from dsl41.runner_adapters import (
+    SPAWN_FILE,
+    STATUS_FILE,
     JobAdapter,
-    load_json,
+    read_spool_record,
     read_watch_log,
-    spool_names_run,
 )
 from dsl41.runner_archive import ArchiveWorker
 from dsl41.runner_clock import Clock, EngineError
@@ -1233,26 +1234,6 @@ def _adopt_open_attempts(
 # ---------------------------------------------------------------- the catch-up's steps
 
 
-def _record(spool: Path, name: str, attempt: OpenAttempt) -> dict[str, Any] | None | str:
-    """One spool record of an attempt: None when absent, unreadable as JSON, or naming another
-    (job, run) (DL-178y); or why it does not read, for a quarantine: it names another run id
-    than the dispatch bound (DL-118), or it cannot be read (spec-restart §7)."""
-    path = spool / name
-    try:
-        path.read_bytes()
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        return f"{name} unreadable: {exc.strerror or exc}"
-    doc = load_json(path)
-    if doc is not None and doc.get("run_id") != attempt.attempt:
-        return (
-            f"{name} reports run_id {doc.get('run_id')!r} but the dispatch record bound"
-            f" {attempt.attempt!r} (DL-118)"
-        )
-    return doc if spool_names_run(doc, job=attempt.job, run_number=attempt.run_number) else None
-
-
 def _spool_listing(spool: Path) -> str | None:
     """Why a spool directory cannot be listed, or None (a missing one is an empty spool)."""
     try:
@@ -1262,27 +1243,6 @@ def _spool_listing(spool: Path) -> str | None:
     except OSError as exc:
         return f"spool unreadable: {exc.strerror or exc}"
     return None
-
-
-def _records(spool: Path, attempt: OpenAttempt) -> tuple[Any, Any] | str:
-    """An attempt's `spawn.json` and `status.json` (`_record`), or why the records do not read,
-    for a quarantine: the spool directory, or either record (spec-restart §7)."""
-    listing = _spool_listing(spool)
-    if listing is not None:
-        return listing
-    spawn, status = _record(spool, "spawn.json", attempt), _record(spool, "status.json", attempt)
-    for doc in (spawn, status):
-        if isinstance(doc, str):
-            return doc
-    return spawn, status
-
-
-def _spawn_record(attempt: OpenAttempt) -> dict[str, Any] | None | str:
-    """An attempt's `spawn.json` alone, whatever its `status.json` says (`_record`): a
-    quarantine still shows the command's pid."""
-    assert attempt.spool is not None
-    spool = Path(attempt.spool)
-    return _spool_listing(spool) or _record(spool, "spawn.json", attempt)
 
 
 def _watch_split(attempt: OpenAttempt) -> str | None:
@@ -1317,35 +1277,72 @@ def _watch(
 def _observe(
     engine: Engine, attempt: OpenAttempt, stop: str | None, found: Mapping[int, str]
 ) -> None:
-    """One open attempt without an outcome, observed once (spec-restart §4): its spool read
-    once, with no wait, then `spawn_recorded`, the recorded first stop before any status, so an
-    exit the previous engine's stop caused is `stopped` (DL-426), and the end: the wrapper's
-    record, or `engine_died` when there is none. The live record path does the rest: the
-    outcome and its plan; nothing is looked for after it (DL-576). Records that do not read
-    quarantine the attempt, its note naming the pids the start-up function found carrying its
-    marker (`found`, spec-restart §7)."""
+    """One open attempt without an outcome, observed once (spec-restart §4): each spool file read
+    once through the spool reader, with no wait (`read_spool_record`, DL-582), then
+    `spawn_recorded` for a readable `spawn.json`, the recorded first stop before any status, so
+    an exit the previous engine's stop caused is `stopped` (DL-426), and the end: the wrapper's
+    readable status, or `engine_died` when there is no file. The live record path does the
+    rest: the outcome and its plan; nothing is looked for after it (DL-576).
+
+    The status decides, as while the engine runs: a readable status is the outcome whatever
+    `spawn.json` is, and a refused `spawn.json` beside it costs the start time and the pid, one
+    line in the log. A spool that cannot be listed, a refused status, or a refused `spawn.json`
+    with no status quarantines the attempt, the note naming the command's pid from a readable
+    `spawn.json` and the pids the start-up function found carrying its marker (`found`,
+    spec-restart §7). Each dropped time field is one line in the log."""
     assert attempt.spool is not None
     run_id = attempt.attempt
-    records = _records(Path(attempt.spool), attempt)
-    if isinstance(records, str):
-        spawn = _spawn_record(attempt)
-        if isinstance(spawn, dict):
-            engine.attempts.spawn_recorded(run_id, spawn)
-        pids = sorted(pid for pid, run in found.items() if run == run_id)
-        named = " ".join(str(pid) for pid in pids)
-        engine.quarantine(run_id, f"{records} (pids {named})" if pids else records)
-        return
-    spawn, status = records
+    spool = Path(attempt.spool)
+    facts = engine.attempt_facts(run_id)
+    name = f"{facts.job}.{facts.run_number}.{facts.ordinal}"
     tier = engine.attempts
-    if spawn is not None:
-        tier.spawn_recorded(run_id, spawn)
+    listing = _spool_listing(spool)
+    if listing is not None:
+        _quarantine(engine, run_id, [listing], None, found)
+        return
+    spawn, status = (
+        read_spool_record(
+            spool, file, run_id=run_id, job=attempt.job, run_number=attempt.run_number
+        )
+        for file in (SPAWN_FILE, STATUS_FILE)
+    )
+    for line in spawn.lines(name):
+        best_effort_report(line)
+    if spawn.record is not None:
+        tier.spawn_recorded(run_id, spawn.record, dropped=spawn.dropped_fields)
+    if status.refused is not None or (spawn.refused is not None and status.record is None):
+        refusals = [why for why in (spawn.refused, status.refused) if why is not None]
+        _quarantine(engine, run_id, refusals, spawn.record, found)
+        return
+    if spawn.refused is not None:
+        best_effort_report(spawn.refusal(name))
     if stop is not None:
         # the stop outlived the engine that sent it; this engine has no wrapper to tell
         tier.stop(run_id, stop)
-    if status is not None:
-        tier.status_recorded(run_id, status)
-    else:
+    if status.record is None:
         tier.engine_died(run_id)
+        return
+    ended = tier.status_recorded(run_id, status.record, dropped=status.dropped_fields)
+    for line in status.lines(name, None if ended is None else ended.kind):
+        best_effort_report(line)
+
+
+def _quarantine(
+    engine: Engine,
+    run_id: str,
+    refusals: list[str],
+    spawn: Mapping[str, Any] | None,
+    found: Mapping[int, str],
+) -> None:
+    """Quarantine an attempt whose records do not read (spec-restart §7): the note is the
+    refusals, the command pid a readable `spawn.json` names, and the pids the start-up function
+    found carrying the attempt's marker."""
+    note = "; ".join(refusals)
+    if spawn is not None:
+        note += f"; spawn.json names command pid {spawn['command_pid']}"
+    pids = sorted(pid for pid, run in found.items() if run == run_id)
+    named = " ".join(str(pid) for pid in pids)
+    engine.quarantine(run_id, f"{note} (pids {named})" if pids else note)
 
 
 def _owed(

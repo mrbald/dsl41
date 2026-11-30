@@ -33,7 +33,8 @@ from dsl41.runner_adapters import (
     FileWatcherAdapter,
     Launch,
     LocalCommandAdapter,
-    spool_record,
+    SpoolRecord,
+    read_spool_record,
 )
 from dsl41.runner_clock import EngineError, RealClock, VirtualClock
 from dsl41.runner_config import EngineSettings
@@ -59,11 +60,14 @@ class _Seen:
     def __init__(self) -> None:
         self.calls: list[tuple[str, Any]] = []
 
-    def spawn_recorded(self, spawn: Mapping[str, Any]) -> None:
-        self.calls.append(("spawn", dict(spawn)))
+    def spawn_recorded(self, spawn: SpoolRecord) -> None:
+        self.calls.append(("spawn", dict(spawn.record or {})))
 
-    def status_recorded(self, status: Mapping[str, Any]) -> None:
-        self.calls.append(("status", dict(status)))
+    def status_recorded(self, status: SpoolRecord) -> None:
+        self.calls.append(("status", dict(status.record or {})))
+
+    def record_refused(self, read: SpoolRecord) -> None:
+        self.calls.append(("refused", read.refused))
 
     def spawn_failed(self, error: str) -> None:
         self.calls.append(("spawn_failed", error))
@@ -395,7 +399,7 @@ def test_a_closed_lifeline_ends_the_command_as_engine_death_does(tmp_path: Path)
     ctx = _ctx(tmp_path)
 
     class _ClosesAtSpawn(_Seen):
-        def spawn_recorded(self, spawn: Mapping[str, Any]) -> None:
+        def spawn_recorded(self, spawn: SpoolRecord) -> None:
             super().spawn_recorded(spawn)
             launch.release()
 
@@ -411,10 +415,14 @@ def test_a_closed_lifeline_ends_the_command_as_engine_death_does(tmp_path: Path)
 
 
 def test_a_spool_record_naming_another_run_refuses(tmp_path: Path) -> None:
+    """DL-118, DL-582: a record naming another run id is refused, never read as absent; no file
+    is absent."""
     (tmp_path / "spawn.json").write_text(json.dumps({"version": 1, "run_id": OTHER_ID}))
-    with pytest.raises(EngineError, match="stranger's record .DL-118."):
-        spool_record(tmp_path / "spawn.json", RUN_ID)
-    assert spool_record(tmp_path / "status.json", RUN_ID) is None
+    spawn = read_spool_record(tmp_path, "spawn.json", run_id=RUN_ID, job="j", run_number=1)
+    assert spawn.record is None and spawn.refused is not None
+    assert spawn.refused.startswith("spawn.json reports run_id") and "(DL-118)" in spawn.refused
+    status = read_spool_record(tmp_path, "status.json", run_id=RUN_ID, job="j", run_number=1)
+    assert status == SpoolRecord("status.json")
 
 
 def test_a_wrapper_that_leaves_no_record_is_reported_with_its_spawn(
@@ -425,16 +433,16 @@ def test_a_wrapper_that_leaves_no_record_is_reported_with_its_spawn(
     seen = _Seen()
     ctx = _ctx(tmp_path)
     launch = Launch(seen, ctx.spool)
-    real = runner_adapters.spool_record
+    real = runner_adapters.read_spool_record
 
-    def late(path: Path, run_id: str) -> Any:
-        if path.name == "status.json":
-            return None  # as if the wrapper never wrote it
+    def late(spool: Path, name: Any, **identity: Any) -> SpoolRecord:
+        if name == "status.json":
+            return SpoolRecord(name)  # as if the wrapper never wrote it
         # spawn.json is first seen only after the wrapper exited
         exited = launch.proc is not None and launch.proc.returncode is not None
-        return real(path, run_id) if exited else None
+        return real(spool, name, **identity) if exited else SpoolRecord(name)
 
-    monkeypatch.setattr(runner_adapters, "spool_record", late)
+    monkeypatch.setattr(runner_adapters, "read_spool_record", late)
     asyncio.run(
         asyncio.wait_for(
             LocalCommandAdapter(grace_seconds=1.0).observe(_job("true"), 1, ctx, launch), 30
@@ -463,8 +471,8 @@ def test_a_cancelled_watch_closes_the_lifeline_and_lets_the_wrapper_record(
 
     asyncio.run(scenario())
     assert ctx.spool is not None
-    status = spool_record(ctx.spool / "status.json", RUN_ID)
-    assert status is not None and status["cause"] == "parent lost"
+    status = read_spool_record(ctx.spool, "status.json", run_id=RUN_ID, job="j", run_number=1)
+    assert status.record is not None and status.record["cause"] == "parent lost"
 
 
 def _group(command: list[str]) -> tuple[subprocess.Popen[bytes], str]:
@@ -625,6 +633,9 @@ def _resume(run_root: Path) -> Engine:
 
 def _write(spool: Path, name: str, dispatch: dict[str, Any], **fields: Any) -> None:
     identity = {"version": 1, "run_id": dispatch["attempt"], "job": "j", "run_number": 1}
+    if name == "spawn.json":  # the process identity the wrapper always writes
+        identity |= {"wrapper_pid": 1, "command_pid": 2**22 + 7, "command_pgid": 2**22 + 7}
+        identity |= {"wrapper_start_time": None, "command_start_time": None, "boot_id": "b"}
     (spool / name).write_text(json.dumps({**identity, **fields}))
 
 
@@ -689,14 +700,17 @@ def test_a_recorded_group_without_the_marker_is_not_signalled(tmp_path: Path) ->
     assert (ended["outcome"], ended["cause"]) == ("unobservable", "engine_death")
 
 
-def test_a_record_that_names_another_run_tuple_is_read_as_absent(tmp_path: Path) -> None:
+def test_a_record_that_names_another_run_tuple_is_quarantined(tmp_path: Path) -> None:
+    """DL-582: a record of another (job, run) than the attempt's is refused, never absent, and
+    a refused record quarantines the attempt at a restart."""
     run_root, dispatch = _open(tmp_path)
     spool = Path(dispatch["spool"])
     _write(spool, "status.json", dispatch, job="k", outcome="exited", exit_code=0)
-    _write(spool, "spawn.json", dispatch, wrapper_pid="x", boot_id="another boot")
+    _write(spool, "spawn.json", dispatch, boot_id="another boot")
     _resume(run_root)
     [ended] = [b for _, k, b in rows(run_root) if k == "outcome"]
-    assert ended["outcome"] == "unobservable"
+    assert (ended["outcome"], ended["cause"]) == ("unobservable", "quarantined")
+    assert ended["status"]["note"].startswith("status.json names job 'k' run 1")
 
 
 def test_the_evidence_folds_from_the_snapshot_and_the_tail(tmp_path: Path) -> None:

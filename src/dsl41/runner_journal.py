@@ -957,8 +957,10 @@ _STOP_RECORDS: Final = frozenset({"draining", "clean_shutdown", "unclean_shutdow
 
 def outcome_end(body: Mapping[str, Any]) -> str | None:
     """The end an `outcome` record holds, naive UTC ISO: the wrapper's recorded end, or for a
-    completion with no wrapper record (an adapter's own result) the record's instant; None for
-    an interruption with no record (DL-426, spec-restart §4)."""
+    completion with no wrapper end (an adapter's own result, or a wrapper's `ended_at` the
+    spool decoder dropped, which the record's `dropped` names) the record's instant, the
+    journal's time; None for an interruption with no wrapper end (DL-426, DL-582, spec-restart
+    §4). A wrapper end that reaches a record has passed the decoder's check."""
     ended = (body.get("status") or {}).get("ended_at")
     if isinstance(ended, str):
         return naive_utc(datetime.fromisoformat(ended)).isoformat()

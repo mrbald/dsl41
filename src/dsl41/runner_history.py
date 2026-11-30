@@ -37,10 +37,12 @@ five decisions shape it.
 
 3. **An incomplete run gets no duration.** A run with no journal-visible and no trace close
    gets `ended_at: None, duration_s: None`. So does a `STATUS` input from `source="reconcile"`
-   whose payload has no `ended_at`: a restart's plan step (`runner.Engine.record_outcome`)
-   writes it only when status.json supplied a true one, and a feed with no record omits it
-   because the process's real end is unknown and the event's own `at` is only when the
-   engine noticed. Such a row keeps its recorded status and a null duration.
+   whose payload has no `ended_at`: a restart's plan step (`runner.Engine.perform_plan`)
+   writes the end the outcome holds (`runner_journal.outcome_end`), the wrapper's, or the
+   journal's time for a completion with none that reads (DL-582), and an interruption with no
+   record omits it because the process's real end is unknown and the event's own `at` is only
+   when the engine noticed. Such a row keeps its recorded status and a null duration. Either
+   way the row's clock is the journal's (`clock_source`).
 
 4. **Segmentation follows the job, not the estate.** Every row carries the `catalog_hash` of its
    segment and this job's own `job_hash`, in every `--format`. The break line `--format table`
@@ -99,7 +101,7 @@ from pydantic import BaseModel, ConfigDict
 from dsl41.canon import is_wire_int, naive_utc
 from dsl41.ir import CatalogIR, Semantics
 from dsl41.oracle_state import LIVE, TERMINAL, JobRuntime, JobStatus, OracleError, TraceEntry
-from dsl41.runner_adapters import load_json, spool_names_run
+from dsl41.runner_adapters import SPAWN_FILE, STATUS_FILE, read_spool_record
 from dsl41.runner_admission import ApplyResult
 from dsl41.runner_clock import EngineError
 from dsl41.reload_diff import catalog_hash_v2
@@ -1039,32 +1041,26 @@ def fold_run_rows(
 # ------------------------------------------------------------- I/O: the spool
 
 
-def read_spool(
-    run_dir: Path, job: str, run_number: int, bound_run_id: str | None = None
-) -> SpoolRead | None:
-    """One run's spool, validated against (job, run_number) (wrapper-protocol ss3's frozen
-    spawn.json/status.json shapes). None when spawn.json is missing, unparseable, or names a
-    different run (the rule the restart's observation applies, `runner_startup._records`).
-
-    `bound_run_id` is the attempt identity in its durable dispatch (DL-118): a spool record
-    naming a different `run_id` is a stranger's and reads as absent, not refused, so one corrupt
-    directory costs one row's timings."""
-    spawn = load_json(run_dir / "spawn.json")
-    if not spool_names_run(spawn, job=job, run_number=run_number, run_id=bound_run_id):
-        return None
-    assert spawn is not None
-    raw_started = spawn.get("started_at")
+def read_spool(run_dir: Path, job: str, run_number: int, bound_run_id: str) -> SpoolRead | None:
+    """One run's spool, each file read once through the spool decoder
+    (`runner_adapters.read_spool_record`, DL-582) against the attempt identity in its durable
+    dispatch (DL-118) and (job, run_number). None when `spawn.json` is absent, refused, or has
+    no `started_at` that reads: the row then keeps the journal's clock. A refused `status.json`,
+    or one whose `ended_at` the decoder dropped, gives no end. A record that does not read is
+    never an outcome here and never stops the report: one damaged directory costs one row's
+    timings."""
+    spawn = read_spool_record(
+        run_dir, SPAWN_FILE, run_id=bound_run_id, job=job, run_number=run_number
+    ).record
+    raw_started = None if spawn is None else spawn.get("started_at")
     if not isinstance(raw_started, str):
         return None
-    started_at = _parse_timestamp(raw_started)
-    ended_at = None
-    status = load_json(run_dir / "status.json")
-    if spool_names_run(status, job=job, run_number=run_number, run_id=bound_run_id):
-        assert status is not None
-        raw_ended = status.get("ended_at")
-        if isinstance(raw_ended, str):
-            ended_at = _parse_timestamp(raw_ended)
-    return SpoolRead(started_at=started_at, ended_at=ended_at)
+    status = read_spool_record(
+        run_dir, STATUS_FILE, run_id=bound_run_id, job=job, run_number=run_number
+    ).record
+    raw_ended = None if status is None else status.get("ended_at")
+    ended_at = _parse_timestamp(raw_ended) if isinstance(raw_ended, str) else None
+    return SpoolRead(started_at=_parse_timestamp(raw_started), ended_at=ended_at)
 
 
 def _read_all_spool(records: list[dict[str, Any]]) -> dict[tuple[str, int], SpoolRead]:

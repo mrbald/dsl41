@@ -28,7 +28,7 @@ import sqlite3
 import subprocess
 import sys
 from contextlib import closing, suppress
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -49,6 +49,8 @@ from dsl41.runner_startup import resume_run, start_run
 
 T0 = datetime(2026, 7, 1, 8, 0)
 GRACE = EngineSettings(grace_term_s=0.2, grace_kill_s=0.3)
+#: the end of a running command the lifeline's stop sequence ended
+_SIGTERMED = {"outcome": "signaled", "signal": 15}
 linux_cookie = pytest.mark.skipif(
     not sys.platform.startswith("linux"),
     reason="the process cookie is read on Linux only",
@@ -110,6 +112,9 @@ def _write(dispatch: dict[str, Any], name: str, **fields: Any) -> None:
         "job": dispatch["job"],
         "run_number": dispatch["run_number"],
     }
+    if name == "spawn.json":  # the process identity the wrapper always writes
+        identity |= {"wrapper_pid": 1, "command_pid": 2**22 + 7, "command_pgid": 2**22 + 7}
+        identity |= {"wrapper_start_time": None, "command_start_time": None, "boot_id": "b"}
     (spool / name).write_text(json.dumps({**identity, **fields}))
 
 
@@ -245,7 +250,9 @@ def test_a_success_recorded_before_the_crash_stays_success_at_its_recorded_end(
     text = "insert_job: x\njob_type: c\ncommand: x\nterm_run_time: 5\n"
     [dispatch] = _open(run_root, text, ["x"])
     ended = T0 + timedelta(minutes=2)
-    _write(dispatch, "status.json", outcome="exited", exit_code=0, ended_at=ended.isoformat())
+    # the wrapper writes an aware time
+    stamp = ended.replace(tzinfo=UTC).isoformat()
+    _write(dispatch, "status.json", outcome="exited", exit_code=0, ended_at=stamp)
     engine = _restart(run_root, text, minutes=30)
     assert engine.oracle.store.job["x"].status == "SUCCESS"
     [feed] = [b for _, k, b in rows(run_root) if k == "input" and b.get("source") == "reconcile"]
@@ -260,7 +267,7 @@ def test_parent_lost_is_stopped_lifeline_and_reruns_or_holds(tmp_path: Path, mar
     run_root = tmp_path / "run"
     text = _jil("j")
     [dispatch] = _open(run_root, text, ["j"], marked={"j": "posts"} if marked else None)
-    _write(dispatch, "status.json", outcome="terminated", cause="parent lost")
+    _write(dispatch, "status.json", outcome="terminated", cause="parent lost", observed=_SIGTERMED)
     engine = _restart(run_root, text)
     [outcome] = [b for _, k, b in rows(run_root) if k == "outcome"]
     assert (outcome["outcome"], outcome["cause"]) == ("stopped", "lifeline")
@@ -286,7 +293,7 @@ def test_std_file_prefixes_on_restart_replacement(tmp_path, prefix):
     root = tmp_path / "run"
     clock = RealClock()
     [first] = _open(root, text, ["j"], clock=clock, at=clock.now())
-    _write(first, "status.json", outcome="terminated", cause="parent lost")
+    _write(first, "status.json", outcome="terminated", cause="parent lost", observed=_SIGTERMED)
 
     async def scenario():
         engine = await resume_run(

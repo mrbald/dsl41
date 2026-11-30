@@ -31,6 +31,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Final, Literal
 
+from dsl41 import runner_wrapper as _wrapper
 from dsl41.state_machine import (
     Context,
     Effects,
@@ -92,8 +93,8 @@ ENGINE_DEATH: Final = "engine_death"
 QUARANTINED: Final = "quarantined"
 
 #: The `status.json` cause the wrapper writes for a stop a `kill` line started (DL-575): the
-#: engine writes one only for an oracle kill (DL-576).
-KILL_REQUESTED: Final = "kill requested"
+#: engine writes one only for an oracle kill (DL-576). The wrapper's own definition (DL-582).
+KILL_REQUESTED: Final = _wrapper.KILL_CAUSE
 
 #: The seconds the drain's deadline adds to the longest stop sequence and `grace_kill_s`.
 DRAIN_MARGIN_S: Final = 5.0
@@ -148,7 +149,9 @@ class ExitRecord:
     the record's own fields, which the adapter's oracle mapping reads. `launched` is False only
     when the wrapper never launched the command; `observed` is the command's end, seen at either
     look around the lifeline read that found the lifeline lost, or caused by the wrapper's own
-    kill (docs/wrapper-protocol.md ss3, DL-544)."""
+    kill (docs/wrapper-protocol.md ss3, DL-544). `dropped` names the time fields of the
+    wrapper's records that failed their check and were dropped, None when none was: with
+    `ended_at` among them the outcome's end is the journal's time (DL-582)."""
 
     exit_code: int | None = None
     signal: int | None = None
@@ -160,6 +163,7 @@ class ExitRecord:
     launched: bool = True
     observed: Mapping[str, Any] | None = None
     error: str | None = None
+    dropped: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)

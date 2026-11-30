@@ -1070,7 +1070,8 @@ answers `invalid_argument`.
                          "rev": 2, "after": null, "spool": "…",
                          "log_out": "…", "log_err": "…",
                          "outcome": {"kind": "natural", "exit_code": 0,
-                                     "ended_at": "…", "ladder": null}}],
+                                     "ended_at": "…", "ladder": null,
+                                     "dropped": null}}],
            "attempts_cut": false}],
  "incomplete": [], "next": 3, "more": true,
  "full_from": {"seq": 41, "at": "2026-07-01T08:00:00"},
@@ -1087,7 +1088,10 @@ dispatches in order, each with its own rev and the outcome its `outcome`
 record holds, or null for none recorded; no environment is shown. A
 stop's record keeps the command's own end inside `observed`, and its
 `exit_code` is the attempt's exit code when the record has none of its
-own. `ladder` is always null: the engine runs no stop ladder (DL-576). A run
+own. `ladder` is always null: the engine runs no stop ladder (DL-576).
+`dropped` lists the wrapper's time fields the spool reader dropped, or is
+null. With `ended_at` in it, the attempt's `ended_at` is the journal's time
+for a completion and null for an interruption (DL-582). A run
 shows at most its 50 newest attempts, and `attempts_cut` says some were left
 out.
 

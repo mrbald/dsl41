@@ -53,9 +53,16 @@ from dsl41.canon import (
     is_scalar_json,
     is_scalar_string,
     is_wire_int,
+    naive_utc,
 )
 from dsl41.ir import ExecSpec, FwSpec, JobIR
-from dsl41.runner_procid import SPEC_VERSION, fsync_dir, spool_version_supported, write_all
+from dsl41.runner_procid import (
+    SPEC_VERSION,
+    SPOOL_VERSION,
+    fsync_dir,
+    spool_version_supported,
+    write_all,
+)
 from dsl41.runner_config import FW_DEFAULT_INTERVAL_S, GRACE_TERM_S
 from dsl41.runner_clock import Clock, EngineError
 from dsl41.runner_ledger import Proof
@@ -106,11 +113,15 @@ class AdapterContext:
 
 class AttemptObserver(Protocol):
     """What an observed adapter reports about one attempt while its wrapper runs: the attempt
-    tier's observations (spec-wiring 2b). Each call returns at once."""
+    tier's observations (spec-wiring 2b). Each call returns at once. `spawn_recorded` and
+    `status_recorded` get a readable record; `record_refused` a file that is there and does
+    not read, which the adapter then treats as no record (DL-582)."""
 
-    def spawn_recorded(self, spawn: Mapping[str, Any]) -> None: ...
+    def spawn_recorded(self, spawn: SpoolRecord) -> None: ...
 
-    def status_recorded(self, status: Mapping[str, Any]) -> None: ...
+    def status_recorded(self, status: SpoolRecord) -> None: ...
+
+    def record_refused(self, read: SpoolRecord) -> None: ...
 
     def spawn_failed(self, error: str) -> None: ...
 
@@ -286,30 +297,241 @@ class FakeAdapter:
         return exit_code
 
 
-def load_json(path: Path) -> dict[str, Any] | None:
-    """Tolerant spool read: missing or unparseable -> None (an unreadable record is never trusted
-    for signaling; the ladder falls through).
+#: the wrapper's two spool files (docs/wrapper-protocol.md ss3)
+SPAWN_FILE: Final = "spawn.json"
+STATUS_FILE: Final = "status.json"
+#: each file's time field: incidental evidence, dropped when it fails its check (DL-582)
+_TIME_FIELDS: Final[Mapping[str, str]] = {SPAWN_FILE: "started_at", STATUS_FILE: "ended_at"}
+#: the stop causes the wrapper writes on a `terminated` record besides the spawn-record failure
+_STOP_CAUSES: Final = (_wrapper.LIFELINE_CAUSE, _wrapper.KILL_CAUSE)
+#: the process identity of `spawn.json`: positive integers, and the opaque start tokens
+#: (DL-582)
+_SPAWN_PIDS: Final = ("wrapper_pid", "command_pid", "command_pgid")
+_SPAWN_TOKENS: Final = ("wrapper_start_time", "command_start_time")
+#: the largest exit code a process can report
+_EXIT_MAX: Final = 255
+#: the most of a dropped value the engine's log shows
+_SHOWN: Final = 80
 
-    A record carrying an unpaired surrogate is unreadable (PR-10a): it decodes, but nothing
-    downstream can canonicalize it. So are bytes that are not UTF-8 (DL-151); they are decoded as
-    strict UTF-8 before parsing, because `json.load` on a binary handle accepts UTF-16 and UTF-32
-    (DL-229).
 
-    A `version` this binary does not implement is unreadable too: the `Wrapper-owned spool files`
-    row of docs/protocol-evolution.md is tolerant on fields and STRICT on versions. None is this
-    reader's whole refusal vocabulary, and every caller's next step is safe: an unread
-    `status.json` becomes `exit_status_unobservable`, never a success, and an unread `spawn.json`
-    is a group this engine will not signal."""
+@dataclass(frozen=True)
+class SpoolRecord:
+    """One spool file of an attempt, read once and decoded (DL-582). Three answers, never two:
+    absent (no file, both fields None), readable (`record`, a record of this attempt in a
+    version this build reads) and refused (`refused` says why: a file is there and it is not
+    that). A readable record whose time field is missing or failed its check has none; `dropped`
+    holds the field and the value as the log shows it, None for a missing one."""
+
+    name: str
+    record: dict[str, Any] | None = None
+    refused: str | None = None
+    dropped: tuple[tuple[str, str | None], ...] = ()
+
+    @property
+    def dropped_fields(self) -> tuple[str, ...]:
+        """The names of the fields `dropped` holds."""
+        return tuple(field for field, _ in self.dropped)
+
+    def lines(self, attempt: str, kind: str | None = None) -> list[str]:
+        """The engine's log lines for the dropped fields of attempt `attempt`'s record, one per
+        field. `kind` is the outcome a `status.json` gave, None for none or a late record: the
+        journal's time is the end of a completion, and an interruption's end is unknown."""
+        tail = {"natural": "the journal's time", "spawn_failed": "the journal's time"}.get(
+            kind or "", "unknown" if kind is not None else ""
+        )
+        return [
+            f"dsl41: {attempt}: {self.name} {field} "
+            + ("is missing" if shown is None else f"{shown} is not a timestamp")
+            + ": dropped"
+            + (f", so the attempt's end is {tail}" if field == "ended_at" and tail else "")
+            + " (DL-582)"
+            for field, shown in self.dropped
+        ]
+
+    def refusal(self, attempt: str) -> str:
+        """The engine's log line for a refused file that gives no quarantine: a `spawn.json`
+        costs the start time and the pid, a `status.json` reads as no record (DL-582)."""
+        what = (
+            "the start time and pid are unknown"
+            if self.name == SPAWN_FILE
+            else ("it is read as no record")
+        )
+        return f"dsl41: {attempt}: {self.refused}: {what} (DL-582)"
+
+
+def read_spool_record(
+    spool: Path, name: str, *, run_id: str, job: str, run_number: int
+) -> SpoolRecord:
+    """Open `name` in `spool` once and decode the bytes that were read
+    (`decode_spool_record`). No file is absent; any other failed open or read refuses. The
+    wrapper writes each file by a rename (docs/wrapper-protocol.md ss3), so a read sees no
+    file or the whole of one: a file that does not decode is damaged, never one in writing."""
     try:
-        with path.open("rb") as f:
-            loaded = json.loads(f.read().decode("utf-8"))
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-        return None
-    if not isinstance(loaded, dict) or not is_scalar_json(loaded):
-        return None
+        fd = os.open(spool / name, os.O_RDONLY | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return SpoolRecord(name)
+    except OSError as exc:
+        return SpoolRecord(name, refused=f"{name} unreadable: {exc.strerror or exc}")
+    try:
+        chunks: list[bytes] = []
+        while chunk := os.read(fd, 1 << 16):
+            chunks.append(chunk)
+    except OSError as exc:
+        return SpoolRecord(name, refused=f"{name} unreadable: {exc.strerror or exc}")
+    finally:
+        os.close(fd)
+    return decode_spool_record(
+        name, b"".join(chunks), run_id=run_id, job=job, run_number=run_number
+    )
+
+
+def decode_spool_record(
+    name: str, data: bytes, *, run_id: str, job: str, run_number: int
+) -> SpoolRecord:
+    """The one decoder of the wrapper's spool records, for every reader of the engine: the
+    adapter, the restart's catch-up and the offline history (docs/wrapper-protocol.md ss3,
+    DL-582).
+
+    A record is readable when it names this attempt (`run_id` and `job` equal, `run_number`
+    the same wire integer, DL-118), in a version this build reads (DL-151), and the fields its
+    kind defines are present and sound: in `spawn.json` the process identity
+    (`_spawn_fields`), in `status.json` the fields its outcome defines (`_status_fields`). The
+    readable record is built from those fields alone, with the identity, the version and a
+    time that passed its check: nothing else in the file reaches a reader. Any other file is
+    refused: bytes that are not strict UTF-8 JSON (`json.loads` on bytes would take UTF-16 and
+    UTF-32, DL-229), any error of the JSON layer (an integer too long to convert included), a
+    value that is not an object, a string no record can keep (an unpaired surrogate, PR-10a).
+    A `started_at` or `ended_at` that is missing, or is not an aware ISO 8601 timestamp, is
+    dropped: the wrapper always writes both."""
+
+    def refuse(why: str) -> SpoolRecord:
+        return SpoolRecord(name, refused=f"{name} {why}")
+
+    try:
+        loaded = json.loads(data.decode("utf-8"))
+        scalar = is_scalar_json(loaded)
+    except (ValueError, RecursionError):  # UnicodeDecodeError and JSONDecodeError among them
+        return refuse("is not JSON text in UTF-8")
+    if not isinstance(loaded, dict):
+        return refuse("is not a JSON object")
+    if not scalar:
+        return refuse("holds a string that is not Unicode text (PR-10a)")
     if not spool_version_supported(loaded):
-        return None
-    return loaded
+        return refuse(
+            f"has version {loaded['version']!r}; this build reads version {SPOOL_VERSION} (DL-151)"
+        )
+    if loaded.get("run_id") != run_id:
+        return refuse(
+            f"reports run_id {loaded.get('run_id')!r} but the dispatch record bound {run_id!r}"
+            " (DL-118)"
+        )
+    number = loaded.get("run_number")
+    if loaded.get("job") != job or not (is_wire_int(number) and number == run_number):
+        return refuse(
+            f"names job {loaded.get('job')!r} run {number!r}, not this attempt's {job!r} run"
+            f" {run_number} (DL-118)"
+        )
+    fields = _status_fields(loaded) if name == STATUS_FILE else _spawn_fields(loaded)
+    if isinstance(fields, str):
+        return refuse(fields)
+    record = {key: loaded[key] for key in ("version",) if key in loaded}
+    record |= {"run_id": run_id, "job": job, "run_number": run_number, **fields}
+    field = _TIME_FIELDS[name]
+    if field in loaded and _is_spool_time(loaded[field]):
+        return SpoolRecord(name, record | {field: loaded[field]})
+    shown = None if field not in loaded else repr(loaded[field])
+    if shown is not None and len(shown) > _SHOWN:
+        shown = shown[: _SHOWN - 1] + "…"
+    return SpoolRecord(name, record, dropped=((field, shown),))
+
+
+def _end_fields(end: Mapping[str, Any], what: str) -> dict[str, Any] | str:
+    """A command's end, the record itself or a `terminated` record's `observed`, as the fields
+    its outcome defines, or why it is not one the wrapper writes: `exited` with an integer
+    `exit_code` from 0 to 255, or `signaled` with a positive integer `signal`. A boolean is
+    not an integer."""
+    outcome = end.get("outcome")
+    if outcome == "exited":
+        code = end.get("exit_code")
+        if is_wire_int(code) and 0 <= code <= _EXIT_MAX:
+            return {"outcome": outcome, "exit_code": code}
+        return f"has {what}exit_code {code!r}, not an integer from 0 to {_EXIT_MAX}"
+    if outcome == "signaled":
+        sig = end.get("signal")
+        if is_wire_int(sig) and sig > 0:
+            return {"outcome": outcome, "signal": sig}
+        return f"has {what}signal {sig!r}, not a positive integer"
+    return f"has {what}outcome {outcome!r}, which the wrapper does not write"
+
+
+def _status_fields(status: Mapping[str, Any]) -> dict[str, Any] | str:
+    """The fields a `status.json` that names its attempt defines for its outcome, or why they
+    do not give one (DL-582). `exited` and `signaled` are a command's end (`_end_fields`).
+    `spawn_failed` has an `error`, any value, kept as the text it becomes. `terminated` has a
+    cause the wrapper writes (`runner_wrapper`'s own definitions), since dropping a cause would
+    turn an interruption into a natural end, and an `observed` that is a command's end, or null
+    for a stop before the launch; the spawn-record failure comes after the launch, so its
+    `observed` is never null."""
+    outcome = status.get("outcome")
+    if outcome in ("exited", "signaled"):
+        return _end_fields(status, "")
+    if outcome == "spawn_failed":
+        if "error" not in status:
+            return "has no error on a spawn_failed record"
+        return {"outcome": outcome, "error": status["error"]}
+    if outcome != "terminated":
+        return f"has outcome {outcome!r}, which the wrapper does not write"
+    cause = status.get("cause")
+    launched = _wrapper.is_spawn_record_cause(cause)
+    if cause not in _STOP_CAUSES and not launched:
+        return f"has cause {cause!r} on a terminated record, which the wrapper does not write"
+    if "observed" not in status:
+        return "has no observed end on a terminated record"
+    observed = status["observed"]
+    if observed is None:
+        if launched:
+            return "has a null observed end with a cause the wrapper writes after the launch"
+        return {"outcome": outcome, "cause": cause, "observed": None}
+    if not isinstance(observed, Mapping):
+        return f"has observed {observed!r}, not a command's end"
+    end = _end_fields(observed, "observed ")
+    if isinstance(end, str):
+        return end
+    return {"outcome": outcome, "cause": cause, "observed": end}
+
+
+def _spawn_fields(spawn: Mapping[str, Any]) -> dict[str, Any] | str:
+    """The process identity of a `spawn.json` that names its attempt, or why it is not one
+    (DL-582): every key the wrapper always writes there. Three positive integer pids, the
+    command leading its own group; two start tokens, each a string or null, opaque; the boot
+    id, a string, `unknown` included."""
+    for key in _SPAWN_PIDS:
+        if not (is_wire_int(spawn.get(key)) and spawn[key] > 0):
+            return f"has {key} {spawn.get(key)!r}, not a positive integer"
+    if spawn["command_pgid"] != spawn["command_pid"]:
+        return "has a command_pgid that is not its command_pid"
+    for key in _SPAWN_TOKENS:
+        if key not in spawn:
+            return f"has no {key}"
+        if not (spawn[key] is None or isinstance(spawn[key], str)):
+            return f"has {key} {spawn[key]!r}, not a string or null"
+    if not isinstance(spawn.get("boot_id"), str):
+        return f"has boot_id {spawn.get('boot_id')!r}, not a string"
+    return {key: spawn[key] for key in (*_SPAWN_PIDS, *_SPAWN_TOKENS, "boot_id")}
+
+
+def _is_spool_time(value: object) -> bool:
+    """Whether a spool time field reads as a time: an ISO 8601 string with a date, a time and
+    a zone, which `canon.naive_utc` turns into the journal's naive UTC. A date alone or a wall
+    time with no zone is not one. A valid instant in the future is."""
+    if not isinstance(value, str):
+        return False
+    try:
+        stamp = datetime.fromisoformat(value)
+        naive_utc(stamp)
+    except (ValueError, OverflowError):
+        return False
+    return stamp.utcoffset() is not None
 
 
 def outcome_from_status(status: dict[str, Any]) -> AdapterResult:
@@ -508,7 +730,6 @@ class LocalCommandAdapter:
             except OSError as exc:
                 launch.observer.spawn_failed(f"output preparation failed: {exc}")
                 return
-        run_id = str(spec["run_id"])
         try:
             # the marker is in the spec's `env`, for the command alone: the wrapper carries
             # none, so no scan for it finds a wrapper (DL-580)
@@ -547,7 +768,7 @@ class LocalCommandAdapter:
                 return
             if launch.aborted:
                 launch.abort()  # the stop came while the spec was on its way
-            await self._watch(run_dir, run_id, proc, launch)
+            await self._watch(run_dir, spec, proc, launch)
         except asyncio.CancelledError:
             # the engine is leaving: a wrapper killed by `release` is reaped at once; one that
             # holds its spec line ends its command at the closed lifeline, in a bounded wait
@@ -560,45 +781,58 @@ class LocalCommandAdapter:
             launch.release()
 
     async def _watch(
-        self, run_dir: Path, run_id: str, proc: asyncio.subprocess.Process, launch: Launch
+        self,
+        run_dir: Path,
+        spec: Mapping[str, Any],
+        proc: asyncio.subprocess.Process,
+        launch: Launch,
     ) -> None:
-        """Poll for `spawn.json` while the wrapper runs, then read its record."""
+        """Poll for `spawn.json` while the wrapper runs, then read its record: each poll and the
+        record are one read of the file (`read_spool_record`, DL-582). A `spawn.json` that does
+        not read is read again at the next poll; the wrapper writes it once, so one that still
+        does not read at the wrapper's exit is refused. A `status.json` that does not read is
+        refused and the attempt goes on as one whose wrapper left no record."""
         exited = asyncio.ensure_future(proc.wait())
-        spawn: dict[str, Any] | None = None
+        spawn: SpoolRecord | None = None
+
+        def read(name: str) -> SpoolRecord:
+            return read_spool_record(
+                run_dir,
+                name,
+                run_id=str(spec["run_id"]),
+                job=str(spec["job"]),
+                run_number=int(spec["run_number"]),
+            )
+
+        def post_spawn() -> SpoolRecord:
+            nonlocal spawn
+            seen = read(SPAWN_FILE)
+            if seen.record is not None:
+                spawn = seen
+                launch.observer.spawn_recorded(seen)
+            return seen
+
         while spawn is None and not exited.done():
-            spawn = spool_record(run_dir / "spawn.json", run_id)
-            if spawn is not None:
-                launch.observer.spawn_recorded(spawn)
-            else:
+            if post_spawn().record is None:
                 await asyncio.wait({exited}, timeout=SPOOL_POLL_S)
         await asyncio.wait({exited})
         if spawn is None:
-            spawn = spool_record(run_dir / "spawn.json", run_id)
-            if spawn is not None:
-                launch.observer.spawn_recorded(spawn)  # before the record, as the chart needs
-        status = spool_record(run_dir / "status.json", run_id)
-        if status is not None:
+            last = post_spawn()  # before the record, as the chart needs
+            if last.refused is not None:
+                launch.observer.record_refused(last)
+        status = read(STATUS_FILE)
+        if status.record is not None:
             launch.observer.status_recorded(status)
-        else:
-            launch.observer.wrapper_exited(spawn)
+            return
+        if status.refused is not None:
+            launch.observer.record_refused(status)
+        launch.observer.wrapper_exited(None if spawn is None else spawn.record)
 
 
 #: how often an observed attempt's spool is read for `spawn.json` while its wrapper runs
 SPOOL_POLL_S: Final = 0.05
 #: what a leaving engine waits for a wrapper beyond its grace, once the lifeline is closed
 SPOOL_EXIT_MARGIN_S: Final = 5.0
-
-
-def spool_record(path: Path, run_id: str) -> dict[str, Any] | None:
-    """One spool record of an observed attempt, or None while it is absent or unreadable. A
-    record that names another run id is a stranger's and refuses (DL-118)."""
-    doc = load_json(path)
-    if doc is not None and not spool_names_run(doc, run_id=run_id):
-        raise EngineError(
-            f"{path.parent}: {path.name} reports run_id {doc.get('run_id')!r} but this attempt"
-            f" is {run_id!r} -- refusing to act on a stranger's record (DL-118)"
-        )
-    return doc
 
 
 def default_log_paths(job: str, run_number: int, run_root: Path) -> tuple[Path, Path]:
@@ -1163,30 +1397,3 @@ class FileWatcherAdapter:
                 return 0
             first_poll_pending = False
             next_at = at + timedelta(seconds=interval)
-
-
-def spool_names_run(
-    doc: Mapping[str, Any] | None,
-    *,
-    job: str | None = None,
-    run_number: int | None = None,
-    run_id: str | None = None,
-) -> bool:
-    """DL-118's identity gate, one owner (DL-178y): does this spool document (`spawn.json`,
-    `status.json`, `watch.jsonl`'s start line, anything dict-shaped) name this run? False on an
-    absent document or a `job`, `run_number` or `run_id` mismatch, each checked only when the
-    caller supplies it. Callers keep their own posture on a False: raise loudly (a live path,
-    corruption or spoof) or degrade silently (offline reporting); this predicate answers only
-    "does it name the run".
-
-    `job`, `run_number` and `run_id` are keyword-only: a positional `spool_names_run(doc, run_id)`
-    would bind to `job`, the identity-check mistake this function exists to prevent."""
-    if doc is None:
-        return False
-    if job is not None and doc.get("job") != job:
-        return False
-    if run_number is not None and doc.get("run_number") != run_number:
-        return False
-    if run_id is not None and doc.get("run_id") != run_id:
-        return False
-    return True

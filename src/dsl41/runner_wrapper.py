@@ -323,6 +323,22 @@ class _Channel:
 LIFELINE_CAUSE: Final = "parent lost"
 #: the record's cause for a stop a `kill` line started (DL-575)
 KILL_CAUSE: Final = "kill requested"
+#: the record's cause when `spawn.json` could not be built or written, the OS error's text,
+#: which is opaque, in the braces (DL-502). The one definition of the form: the wrapper
+#: formats it, and the engine's spool decoder and its translation match what it derives
+#: (DL-582)
+SPAWN_RECORD_CAUSE: Final = "spawn record write failed ({}); killed"
+_SPAWN_RECORD_HEAD, _, _SPAWN_RECORD_TAIL = SPAWN_RECORD_CAUSE.partition("{}")
+_SPAWN_RECORD_FORM: Final = re.compile(
+    re.escape(_SPAWN_RECORD_HEAD) + ".*" + re.escape(_SPAWN_RECORD_TAIL), re.S
+)
+
+
+def is_spawn_record_cause(cause: object) -> bool:
+    """Whether `cause` is the spawn-record failure in the form `SPAWN_RECORD_CAUSE` writes."""
+    return isinstance(cause, str) and _SPAWN_RECORD_FORM.fullmatch(cause) is not None
+
+
 #: the seconds between the signals of a `kill` line (DL-462)
 KILL_RUNG_S: Final = 5.0
 #: how often a stop sequence looks at the command's group after the leader's exit: other
@@ -714,7 +730,7 @@ def main() -> int:
                     "version": SPOOL_VERSION,
                     **identity,
                     "outcome": "terminated",
-                    "cause": f"spawn record write failed ({exc}); killed",
+                    "cause": SPAWN_RECORD_CAUSE.format(exc),
                     "observed": kill_observed,
                     "ended_at": ended_at,
                 },

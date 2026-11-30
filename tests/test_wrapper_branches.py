@@ -37,7 +37,7 @@ from test_runner_lifecycle import (
 from wrapper_harness import line, run_wrapper, send, start_wrapper
 
 from dsl41 import runner_procid, runner_wrapper
-from dsl41.runner_attempts import SPAWN_RECORD_FAILED
+from dsl41.runner_wrapper import is_spawn_record_cause
 
 if not sys.platform.startswith(("linux", "darwin")):  # pragma: no cover
     pytest.skip("lifecycle tier is POSIX-only", allow_module_level=True)
@@ -826,7 +826,7 @@ def test_wrapper_kills_a_command_whose_spawn_record_cannot_be_built(
         assert not (run.run_dir / "spawn.json").exists()
         status = read_json(run.run_dir / "status.json")
         assert status["outcome"] == "terminated"
-        assert status["cause"].startswith(SPAWN_RECORD_FAILED)
+        assert is_spawn_record_cause(status["cause"])
         assert status["observed"] == {"outcome": "signaled", "signal": signal.SIGTERM}
         assert run.proc.stderr is not None
         assert b"spawn record failed" in run.proc.stderr.read()
@@ -852,7 +852,7 @@ def test_wrapper_records_the_exit_of_a_command_that_ended_before_a_spawn_record_
         assert run.finish() == 3
         status = read_json(run.run_dir / "status.json")
         assert status["outcome"] == "terminated"
-        assert status["cause"].startswith(SPAWN_RECORD_FAILED)
+        assert is_spawn_record_cause(status["cause"])
         assert status["observed"] == {"outcome": "exited", "exit_code": 0}
         assert not (run.run_dir / "spawn.json").exists()
     finally:
@@ -903,7 +903,7 @@ def test_wrapper_ends_the_leader_alone_when_the_group_kill_raises(
         assert run.finish() == 3
         status = read_json(run.run_dir / "status.json")
         assert status["outcome"] == "terminated"
-        assert status["cause"].startswith(SPAWN_RECORD_FAILED)
+        assert is_spawn_record_cause(status["cause"])
         assert status["observed"] == observed
     finally:
         run.close()
@@ -956,7 +956,7 @@ def test_wrapper_ends_its_command_when_the_diagnostic_cannot_be_written(
         assert run.finish() == 3
         status = read_json(run.run_dir / "status.json")
         assert status["outcome"] == "terminated"
-        assert status["cause"].startswith(SPAWN_RECORD_FAILED)
+        assert is_spawn_record_cause(status["cause"])
         assert not (run.run_dir / "spawn.json").is_file()
     finally:
         run.close()

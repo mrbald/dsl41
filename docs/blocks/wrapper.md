@@ -21,7 +21,7 @@ Bare section numbers below refer to [wrapper-protocol](../wrapper-protocol.md).
 - Output: `spawn.json`, then `status.json`, in `run_dir` ([wrapper-protocol §3](../wrapper-protocol.md#3-spool-format-frozen)). The outcome vocabulary is `WrapperOutcome`.
 - Exit code: a notification only, never the outcome ([wrapper-protocol §4](../wrapper-protocol.md#4-wrapper-behavior-frozen-semantics) step 6).
 - Spawner: `LocalCommandAdapter` holds the lifeline write end and builds the input with `_build_run_spec` in `runner_adapters.py`. Supervisor spawning and detached mode are outside the design (DL-424).
-- Readers: `load_json`, `spool_record` and `outcome_from_status` in `src/dsl41/runner_adapters.py`, and the attempt tier (`src/dsl41/runner_attempts.py`).
+- Readers: one spool reader, `read_spool_record` and its decoder `decode_spool_record` in `src/dsl41/runner_adapters.py`, which the adapter, the restart and the offline history use (§3, DL-582); `outcome_from_status` there and the attempt tier (`src/dsl41/runner_attempts.py`) read its readable records.
 - `DSL41_WRAPPER_TEST_PAUSE` names pause points for the kill-matrix tests. It is inert when unset.
 
 ## States
@@ -67,6 +67,7 @@ flowchart TD
 - Record before reap, with one stated exception: the path where the `spawn.json` write failed ([wrapper-protocol §3, status.json](../wrapper-protocol.md#statusjson--written-by-the-wrapper-before-reaping); DL-229 item 1).
 - Every record uses the durability liturgy on a local filesystem ([wrapper-protocol §3](../wrapper-protocol.md#3-spool-format-frozen); DL-41a item 4).
 - `status.json` is the sole data channel and appears at most once. Its absence gives an `unobservable` attempt outcome; the interruption rule chooses the follow-up (§3, status.json; DL-424, DL-426).
+- The engine reads each spool file once, through one reader; the restore drill keeps its own read as an independent witness of the format. A record it refuses is never taken for an absent one: while the engine runs a refused status reads as no record, and at a restart a readable status decides, else a refused record quarantines the attempt. A time field that is missing or not a timestamp is dropped and the outcome stands; a readable record carries only the fields its outcome defines (§3; DL-582).
 - The start-time tokens and the boot id in `spawn.json` are evidence; nothing signals a pid by them, and the engine signals no pid a record names (§3, spawn.json; DL-576, DL-580).
 - The `DSL41_RUN` tag is forensics only, never identity ([wrapper-protocol §3](../wrapper-protocol.md#3-spool-format-frozen)).
 - The command carries the attempt's `DSL41_COOKIE`, from the spec's `env`, and the wrapper carries none, so no scan for it finds a wrapper ([wrapper-protocol §3](../wrapper-protocol.md#dsl41_cookie-env-variable--the-process-cookie-an-addition), DL-580).
@@ -97,7 +98,8 @@ flowchart TD
 - Parent loss: `test_wrapper_graceful_sigterm_reaches_command_on_parent_loss`, `test_lifeline_write_end_leaks_nowhere`, `test_sigkill_engine_midrun_then_resume`, `test_wrapper_records_an_exit_it_saw_by_the_lifeline_at_the_next_read`, `test_wrapper_looks_again_before_the_ladder_when_the_lifeline_is_lost`, `test_wrapper_eof_ends_the_group_of_a_shell_that_dies_at_once`.
 - Inputs after the spec: `test_wrapper_signal_line_reaches_the_command_which_runs_on`, `test_wrapper_signal_line_reaches_the_leader_alone`, `test_wrapper_kill_line_sends_its_next_signal_five_seconds_later`, `test_wrapper_kill_line_then_eof_is_one_stop`, `test_wrapper_starts_no_command_for_a_stop_that_came_during_the_opens`.
 - The restart's reading of the spool: `test_a_record_a_live_wrapper_writes_after_the_observation_is_read_by_nobody`, `test_a_recorded_group_without_the_marker_is_not_signalled`, `test_a_wrapper_in_its_sequence_at_the_restart_is_not_signalled`, `test_the_spool_record_names_how_the_attempt_ended`, `test_a_crash_while_draining_is_reported_at_the_restart`.
-- Identity: `test_a_kill_refuses_a_spawn_record_naming_a_stranger`, `test_a_record_that_names_another_run_tuple_is_read_as_absent`, `test_the_marker_is_in_the_command_s_environment_and_not_the_wrapper_s`.
+- Identity: `test_a_spawn_record_naming_a_stranger_is_refused`, `test_a_record_that_names_another_run_tuple_is_quarantined`, `test_the_marker_is_in_the_command_s_environment_and_not_the_wrapper_s`.
+- The spool reader: `test_a_record_that_is_not_this_attempt_s_is_refused`, `test_a_status_whose_outcome_fields_are_not_sound_is_refused`, `test_a_spawn_with_a_damaged_process_identity_is_refused`, `test_the_spawn_record_cause_is_one_definition_the_wrapper_writes`, `test_a_time_field_that_fails_its_check_is_dropped_and_the_rest_reads`, `test_each_reader_opens_each_file_once`.
 - Write failures: `test_rc3_a_spawn_that_cannot_be_recorded_kills_what_it_started`, `test_rc3_a_status_that_cannot_be_written_never_reports_an_outcome`, `test_rc3_a_full_disk_at_spawn_leaves_no_record_and_exits_three`.
 - Outcome mapping: `test_m3_malformed_status_records_map_truthfully`.
 

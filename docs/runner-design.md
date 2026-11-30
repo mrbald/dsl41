@@ -743,6 +743,14 @@ carrying it twice, 50 ms apart, KILLs each one, and the attempt is
 nothing is looked for. Both cases are sabotage-grade and are reported
 truthfully, not guessed.
 
+The adapter reads the spool through the one spool reader
+([wrapper protocol §3](wrapper-protocol.md#3-spool-format-frozen), DL-582).
+A `status.json` it refuses is one line in the log, and the attempt then
+takes the lost wrapper's path above. A time field that is missing or not
+a timestamp is dropped with one line in the log, and the outcome stands:
+exit 0 with a damaged `ended_at` is judged by the job's success codes, and
+its end is the journal's time.
+
 ## 7. Journal and recovery (E1: prod grade)
 
 The durable engine record is `<run_root>/engine.db` (DL-424, DL-428).
@@ -1495,8 +1503,12 @@ with source=reconcile.
 A derived start stays pending work only while no later input ended its run
 and no later update removed or retyped its job (DL-551).
 
-A mismatched or unreadable attempt record, or a split FW log, is quarantined
-with its reason and the pids step 3 found carrying its marker (DL-433).
+A refused status, a refused `spawn.json` with no status
+([wrapper protocol §3](wrapper-protocol.md#3-spool-format-frozen)), or a split
+FW log, is quarantined with its reason, the command pid a readable
+`spawn.json` names, and the pids step 3 found carrying its marker (DL-433,
+DL-582). A readable status decides beside a refused `spawn.json`, whose start
+time and pid are then unknown, one line in the log.
 Quarantine forces a hold wherever the interruption rule would rerun or hold;
 the oracle's own end still stands. Missing records and failed process scans
 are not quarantine. A scan or a signal of step 3 that fails is one line in

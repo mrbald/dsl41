@@ -3554,18 +3554,20 @@ ADAPTER_ROWS: tuple[Row, ...] = (
         surface="adapter_outcome",
         member="Failed=malformed status record: outcome 'exited' with exit_code={}",
         klass=REFUSED,
-        cite="runner_adapters.outcome_from_status",
-        effect="an 'exited' record with no integer exit code is refused as a truthful"
-        " FAILURE, never mapped to something a downstream success could consume",
+        cite="runner_adapters.decode_spool_record, runner_adapters.outcome_from_status",
+        effect="an 'exited' record with no exit code from 0 to 255 is refused by the spool"
+        " reader and gives no outcome (DL-582); the mapping's truthful FAILURE stays the last"
+        " guard, never something a downstream success could consume",
         trigger="Failed=malformed status record: outcome 'exited' with exit_code={}",
     ),
     _row(
         surface="adapter_outcome",
         member="Failed=unrecognized status record outcome {}",
         klass=REFUSED,
-        cite="runner_adapters.outcome_from_status",
-        effect="a status record whose outcome the protocol does not define is refused,"
-        " never guessed",
+        cite="runner_adapters.decode_spool_record, runner_adapters.outcome_from_status",
+        effect="a status record whose outcome the protocol does not define is refused by the"
+        " spool reader and gives no outcome, never guessed (DL-582); the mapping's FAILURE"
+        " stays the last guard",
         trigger="Failed=unrecognized status record outcome {}",
     ),
     _row(
@@ -3603,8 +3605,9 @@ ADAPTER_ROWS: tuple[Row, ...] = (
         member="Terminated=<dynamic:outcome_from_status>",
         klass=SUPPORTED,
         cite="runner_adapters.outcome_from_status, DL-41a",
-        effect="a signalled or terminated status record carries its own cause text into"
-        " the TERMINATED verdict",
+        effect="a signaled status record carries its signal into the TERMINATED verdict; a"
+        " terminated record names a stop, which the interruption rule takes, or the"
+        " spawn-record failure, which ends as spawn_failed (DL-582)",
         trigger="Terminated=<dynamic:outcome_from_status>",
     ),
     _row(
@@ -4237,10 +4240,10 @@ WRAPPER_OUTCOME_ROWS: tuple[Row, ...] = (
         member="exited",
         facet="no-exit-code",
         klass=REFUSED,
-        cite="runner_adapters.outcome_from_status",
-        effect="an 'exited' record whose exit_code is not an integer is refused as a"
-        " truthful FAILURE, never mapped to anything a success-dependent downstream"
-        " could consume",
+        cite="runner_adapters.decode_spool_record, runner_adapters.outcome_from_status",
+        effect="an 'exited' record whose exit_code is not an integer from 0 to 255 is refused"
+        " by the spool reader and gives no outcome (DL-582), never anything a"
+        " success-dependent downstream could consume",
         trigger="wrapper=exited",
         quiet="wrapper=signaled",
     ),

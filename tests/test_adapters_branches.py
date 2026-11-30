@@ -30,7 +30,7 @@ from dsl41.runner_adapters import (
     AdapterContext,
     FileWatcherAdapter,
     job_log_paths,
-    load_json,
+    read_spool_record,
     read_watch_log,
 )
 from dsl41.runner_clock import EngineError
@@ -403,22 +403,24 @@ class _SignalClient:
 _NOT_READY = {"ok": False, "error": "not_ready"}
 
 
-# ------------------------------------------------------------- load_json
+# ------------------------------------------------------------- the spool decoder
 
 
-def test_load_json_reads_a_spool_version_it_does_not_implement_as_unreadable(
-    tmp_path: Path,
-) -> None:
-    """The `Wrapper-owned spool files` row is strict on versions: a version this
-    binary does not implement reads as None, the same as an unreadable file. The
-    version it implements, and an absent one, read through."""
+def test_the_spool_decoder_refuses_a_version_it_does_not_implement(tmp_path: Path) -> None:
+    """The `Wrapper-owned spool files` row is strict on versions: a version this binary does
+    not implement is refused, never read as absent (DL-151, DL-582). The version it
+    implements, and an absent one, read through."""
+    identity = {"run_id": "rid", "job": "j", "run_number": 1}
     path = tmp_path / "status.json"
-    path.write_text(json.dumps({"version": 2, "outcome": "exited", "exit_code": 0}))
-    assert load_json(path) is None
-    path.write_text(json.dumps({"version": 1, "outcome": "exited", "exit_code": 0}))
-    assert load_json(path) == {"version": 1, "outcome": "exited", "exit_code": 0}
-    path.write_text(json.dumps({"outcome": "exited", "exit_code": 0}))
-    assert load_json(path) == {"outcome": "exited", "exit_code": 0}
+    path.write_text(json.dumps({"version": 2, **identity, "outcome": "exited", "exit_code": 0}))
+    refused = read_spool_record(tmp_path, "status.json", **identity)
+    assert refused.record is None and refused.refused is not None and "DL-151" in refused.refused
+    record = {"version": 1, **identity, "outcome": "exited", "exit_code": 0}
+    path.write_text(json.dumps(record))
+    assert read_spool_record(tmp_path, "status.json", **identity).record == record
+    del record["version"]
+    path.write_text(json.dumps(record))
+    assert read_spool_record(tmp_path, "status.json", **identity).record == record
 
 
 def test_fw_exact_route_continues_sampled_log_with_a_literal_path(tmp_path: Path) -> None:

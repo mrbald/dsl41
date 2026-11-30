@@ -1162,6 +1162,11 @@ class Engine:
         if step.effect == FEED_STATUS:
             payload: dict[str, Any] = {"job": job, "run_number": run}
             payload |= status_payload(step.detail, where=f"the plan for {job}.{run}")
+            dropped = None if outcome.record is None else outcome.record.dropped
+            if dropped and "ended_at" in dropped:
+                # the outcome's end is the journal's time: a recovered feed that carries it names
+                # where it came from (DL-582)
+                payload["dropped"] = list(dropped)
             return {"step": "feed", "payload": payload}
         if step.effect == SET_ON_HOLD:
             # the interruption hold, one oracle transition (DL-424)
@@ -1243,6 +1248,7 @@ class Engine:
         # now; an attempt with no recorded end takes the frontier (DL-493, spec-restart §4).
         # The end rides on the input as evidence too (the history's duration)
         payload = dict(step["payload"])
+        source = payload.pop("dropped", None)
         wall = self.clock.now()
         now = self.now_present(remember=self.recovery is None, wall=wall)
         frontier = self.frontiers.at or self.resume_at or now
@@ -1255,6 +1261,8 @@ class Engine:
             if not self.clock.virtual and at > now:
                 at = self.now_present(wall=wall)
             payload["ended_at"] = plan.ended
+            if source is not None:
+                payload["dropped"] = source
         event = Event(at=at, kind="STATUS", payload=payload)
         if self.recovery is None:
             self._enqueue(event, source="adapter", step=(attempt, position))

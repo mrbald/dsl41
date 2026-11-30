@@ -43,7 +43,7 @@ from dsl41.ir import LoweringError, lower_catalog, lower_source
 from dsl41.oracle import Oracle
 from dsl41.oracle_schedule import TIMER_CHECKS
 from dsl41.oracle_state import Event, JobRuntime
-from dsl41.runner_adapters import FakeAdapter, load_json
+from dsl41.runner_adapters import FakeAdapter, decode_spool_record
 from dsl41.runner_admission import PROTOCOL_VERSION, addressed_key
 from dsl41.runner_clock import RealClock
 from dsl41.runner_control import REFUSED, ControlServer, command, outcome_of, read_for, revision_in
@@ -51,6 +51,7 @@ from dsl41.runner_journal import read_journal
 from dsl41.runner_startup import start_run
 
 T0 = datetime(2026, 7, 1, 9, 50)
+RUN = "5b0c3f0e-6a52-4d3e-9a0b-2f7d6c1e4a10"
 
 
 # ----------------------------------------------------------- 1. PR-08 golden vector
@@ -366,21 +367,21 @@ def test_pr10a_surrogate_refused_at_jil_ingress() -> None:
     assert "surrogate" in str(lowering_failure.value)
 
 
-def test_pr10a_surrogate_refused_at_spool_decode(tmp_path: Path) -> None:
-    """PR-10a, ingress 3: the spool. `load_json` already answers None for
-    anything it cannot trust; a record carrying a surrogate joins that path
-    rather than inventing a second one."""
-    good = tmp_path / "status.json"
-    good.write_bytes(b'{"outcome":"exited","exit_code":0}')
-    assert load_json(good) == {"outcome": "exited", "exit_code": 0}
-
-    bad = tmp_path / "bad.json"
-    bad.write_bytes(b'{"outcome":"exited","note":"\\ud800"}')
-    assert load_json(bad) is None
-
-    nested = tmp_path / "nested.json"
-    nested.write_bytes(b'{"env":{"K":["\\udfff"]}}')
-    assert load_json(nested) is None
+def test_pr10a_surrogate_refused_at_spool_decode() -> None:
+    """PR-10a, ingress 3: the spool. The spool decoder refuses what it cannot trust; a record
+    carrying a surrogate joins that refusal rather than inventing a second path (DL-582)."""
+    identity = {"run_id": RUN, "job": "j", "run_number": 1}
+    prefix = b'{"run_id":"%s","job":"j","run_number":1,' % RUN.encode()
+    good = decode_spool_record(
+        "status.json", prefix + b'"outcome":"exited","exit_code":0}', **identity
+    )
+    assert good.record == {**identity, "outcome": "exited", "exit_code": 0}
+    bad = decode_spool_record(
+        "status.json", prefix + b'"outcome":"exited","note":"\\ud800"}', **identity
+    )
+    assert bad.record is None and bad.refused is not None and "PR-10a" in bad.refused
+    nested = decode_spool_record("spawn.json", prefix + b'"env":{"K":["\\udfff"]}}', **identity)
+    assert nested.record is None and nested.refused is not None
 
 
 # ----------------------------------------------------------- 5. PR-11 floats

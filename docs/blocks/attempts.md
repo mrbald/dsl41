@@ -19,7 +19,7 @@ The wiring journals each outcome and its follow-up plan in one transaction, whic
 - `Processes` is what the attempt tier asks of the world: `stop` (ask the wrapper), `end_lost` (a wrapper that exited with no record) and `record_outcome`.
 - `EngineTier(effects, attempts)` keeps the one lifecycle instance. Its events: `replay_done`, `stop_requested`, `abort_deadline`; it posts `all_attempts_settled` itself.
 - `EngineEffects` journals the drain and the shutdown records, cancels the file watchers, arms the deadline and exits the process.
-- `exit_record_from_status` turns one `status.json` into the chart's exit record.
+- `exit_record_from_status` turns one readable `status.json` into the chart's exit record. The spool reader (`runner_adapters.read_spool_record`) has decoded it; the names of the time fields it dropped become the record's `dropped` (DL-582).
 - `oracle_input_for` says what an outcome feeds the oracle, through the adapter's own `outcome_from_status`.
 - `follow_up_plan` is the interruption rule: the plan committed with an outcome, as ordered steps.
 - An attempt's identity is the uuid4 `run_id` its `dispatch` record binds ([DL-118](../decision-log.md)). Its ordinal `n` names its spool, `runs/<job>.<run>/<n>/`, its display `<job>.<run>.<n>` and its `DSL41_ATTEMPT`; the run's log files stay one level up. A file watch's attempt one keeps the run's directory itself; a later one has `runs/<job>.<run>/<n>/` (DL-566).
@@ -61,7 +61,7 @@ The [chart lifecycles](../chart-lifecycles.md) view lists each target state with
 - Only the lifecycle's STOPPED writes a shutdown record, before the snapshot that covers it; a crash, or a failed write, exits 1 and leaves the record out.
 - An engine death ends every running attempt: the pipe closes, and each wrapper runs its closed-pipe sequence and records `parent lost`; a wrapper already in a KILLJOB's sequence keeps it and records `kill requested`. The restart waits for no wrapper (DL-433). Every open attempt has its instance in SPAWNING before the loop's first step. Then the start-up function ends what the engine that died left, before the engine serves (DL-580): on Linux two scans 50 ms apart find every process carrying the run root's cookie; each gets TERM; the grace polls every 50 ms, a sleep never longer than what is left of `grace_term_s`, ends early when two polls in a row find nothing, and at its end KILL goes to the union of its last two polls. One log line names the pids each signal was sent to. It asks nothing about attempts: an open attempt's command, a helper an ended attempt left and a process of an attempt the store does not know are ended alike. A wrapper carries no cookie and is never signalled. Off Linux nothing is done.
 - Each attempt without an outcome is observed once, as a step of the loop, before any time advance: its spool read once, `spawn_recorded`, the recorded first stop, then its record or `engine_died`. A wrapper found alive is not awaited, and a record it writes later cannot revise the journal's outcome or the follow-up; offline history can still read its end time (DL-580).
-- A restart quarantines an attempt whose records cannot be trusted (a spool record naming another run id than the dispatch bound, or a spool or record that cannot be read): one `unobservable` outcome with cause `quarantined`, the reason and the pids the start-up function found carrying its cookie as its note; the hold forced wherever the interruption rule would rerun or hold, `none` where the oracle ended the run or the job left the catalog.
+- A restart quarantines an attempt whose records cannot be trusted (a spool that cannot be listed, a status the spool reader refuses, or a refused `spawn.json` with no status; refused means another attempt's, an unsupported version, one that does not decode, or a defined field that is not sound). A readable status decides beside a refused `spawn.json`, whose start time and pid are then unknown. A quarantine is: one `unobservable` outcome with cause `quarantined`, the reason, the command pid a readable `spawn.json` names and the pids the start-up function found carrying its cookie as its note; the hold forced wherever the interruption rule would rerun or hold, `none` where the oracle ended the run or the job left the catalog.
 - Stated limit: a process that leaves the command's group gets no stop signal until the next engine start. A command stuck in the kernel past its KILL holds its attempt in STOPPING. A restart inside a wrapper's grace finds no status yet and ends the attempt with the engine; the follow-up is the same. Two engines started from copies of one run root on one host end each other's commands. The unit's cgroup is the stronger fence under systemd.
 - A gap in either chart is a statechart error, and the engine exits 7 ([statechart-engine §5](../statechart-engine.md#5-the-step-and-the-worklist)).
 
@@ -104,6 +104,11 @@ The [chart lifecycles](../chart-lifecycles.md) view lists each target state with
 - `test_an_engine_killed_with_commands_running_has_them_ended_at_the_next_start`
 - `test_a_wrapper_in_its_sequence_at_the_restart_is_not_signalled`
 - `test_the_start_up_function_asks_nothing_about_attempts`
+- `test_exit_0_with_a_damaged_end_is_a_success_at_a_restart`
+- `test_a_status_that_does_not_read_is_quarantined_at_a_restart`
+- `test_live_a_status_that_does_not_read_is_read_as_no_record`
+- `test_a_spawn_that_does_not_read_beside_a_readable_success_is_a_success_at_a_restart`
+- `test_an_interruption_with_a_damaged_end_has_an_unknown_end_at_a_restart`
 
 ## Open findings
 
