@@ -56,6 +56,13 @@ def _script(tmp_path: Path, name: str, body: str) -> str:
     return f"exec /bin/sh {path}"
 
 
+def _armed(tmp_path: Path, name: str) -> Path:
+    """The file a command's script touches once its trap is set: a stop sent after it is seen
+    reaches the trap, whatever the scheduler did (readiness from the command, never from
+    `spawn.json` or a timer)."""
+    return tmp_path / f"{name}.armed"
+
+
 def _start(
     run_root: Path,
     text: str,
@@ -400,13 +407,15 @@ def test_a_command_that_ignores_term_is_killed_after_the_grace(tmp_path: Path) -
     """The closed pipe: the wrapper sends TERM, waits `grace_term_s`, then KILL, and records
     the KILL inside its `terminated` record; the outcome is this attempt's stop (DL-576)."""
     run_root = tmp_path / "run"
-    command = _script(tmp_path, "stubborn", "trap '' TERM\nsleep 30\n")
+    armed = _armed(tmp_path, "stubborn")
+    command = _script(tmp_path, "stubborn", f"trap '' TERM\ntouch {armed}\nsleep 30\n")
 
     async def scenario() -> None:
         engine = _start(run_root, _jil({"j": command}))
         loop = asyncio.ensure_future(engine.run_until_quiescent(datetime.max))
         _start_jobs(engine, "j")
         await _spawned(run_root, "j")
+        await _until(armed.exists)
         await _until(lambda: engine.attempt_view("j") is not None)
         await engine.request_stop()
         await _finish(engine, loop)
@@ -425,13 +434,17 @@ def test_an_exit_during_the_stop_is_the_stop_s_and_reruns(tmp_path: Path) -> Non
     `natural`: its exit code would otherwise feed FAILURE and cascade. The history's exit code
     is the command's own, from `observed` (DL-576)."""
     run_root = tmp_path / "run"
-    command = _script(tmp_path, "trapper", "trap 'exit 3' TERM\nsleep 30 &\nwait $!\n")
+    armed = _armed(tmp_path, "trapper")
+    command = _script(
+        tmp_path, "trapper", f"trap 'exit 3' TERM\ntouch {armed}\nsleep 30 &\nwait $!\n"
+    )
 
     async def scenario() -> Engine:
         engine = _start(run_root, _jil({"j": command}))
         loop = asyncio.ensure_future(engine.run_until_quiescent(datetime.max))
         _start_jobs(engine, "j")
         await _spawned(run_root, "j")
+        await _until(armed.exists)
         await _until(lambda: engine.attempt_view("j") is not None)
         await engine.request_stop()
         await _finish(engine, loop)
@@ -452,9 +465,10 @@ def test_a_second_stop_moves_the_deadline_to_now_and_the_restart_reruns(tmp_path
     DSL41_RUN_NUMBER and DSL41_SCHEDULED_AT and DSL41_ATTEMPT 2."""
     run_root = tmp_path / "run"
     seen = tmp_path / "seen"
+    armed = _armed(tmp_path, "twice")
     body = (
         f'echo "$DSL41_JOB|$DSL41_RUN_NUMBER|$DSL41_SCHEDULED_AT|$DSL41_ATTEMPT" >> {seen}\n'
-        'if [ "$DSL41_ATTEMPT" = 1 ]; then trap "" TERM; sleep 30; fi\n'
+        f'if [ "$DSL41_ATTEMPT" = 1 ]; then trap "" TERM; touch {armed}; sleep 30; fi\n'
     )
     text = _jil({"j": _script(tmp_path, "twice", body)})
     slow = EngineSettings(grace_term_s=2.0, grace_kill_s=1.0)
@@ -465,6 +479,7 @@ def test_a_second_stop_moves_the_deadline_to_now_and_the_restart_reruns(tmp_path
         loop = asyncio.ensure_future(engine.run_until_quiescent(datetime.max))
         _start_jobs(engine, "j")
         await _spawned(run_root, "j")
+        await _until(armed.exists)  # attempt 1 wrote its line and ignores TERM
         await _until(lambda: engine.attempt_view("j") is not None)
         states.append(await engine.request_stop())
         states.append(await engine.request_stop())
@@ -478,6 +493,10 @@ def test_a_second_stop_moves_the_deadline_to_now_and_the_restart_reruns(tmp_path
     [dispatch] = _kinds(run_root, "dispatch")
     assert unclean["unsettled"] == [dispatch["attempt"]]
     assert _kinds(run_root, "outcome") == []  # unsettled: the restart settles it
+    # the teardown waited for the wrapper: its record is there before the restart, so the
+    # restart reads it, not a missing record inside the wrapper's grace (DL-580)
+    status = json.loads((run_root / "runs" / "j.1" / "1" / "status.json").read_text())
+    assert status["observed"] == {"outcome": "signaled", "signal": signal.SIGKILL}
 
     async def restart() -> Engine:
         engine = await _resume(run_root, text, settings=slow)
@@ -602,7 +621,10 @@ def test_a_run_the_oracle_ends_during_the_drain_is_not_replaced(tmp_path: Path) 
     command's late exit is the stop's, and the plan is `none`: the oracle's own end stands and
     nothing reruns. The run's minute-long `term_run_time` makes this the one slow scenario."""
     run_root = tmp_path / "run"
-    command = _script(tmp_path, "lingers", "trap 'sleep 65; exit 0' TERM\nsleep 120 &\nwait $!\n")
+    armed = _armed(tmp_path, "lingers")
+    command = _script(
+        tmp_path, "lingers", f"trap 'sleep 65; exit 0' TERM\ntouch {armed}\nsleep 120 &\nwait $!\n"
+    )
     text = _jil({"j": command}, "term_run_time: 1\n")
     slow = EngineSettings(grace_term_s=75.0, grace_kill_s=1.0)
 
@@ -611,6 +633,7 @@ def test_a_run_the_oracle_ends_during_the_drain_is_not_replaced(tmp_path: Path) 
         loop = asyncio.ensure_future(engine.run_until_quiescent(datetime.max))
         _start_jobs(engine, "j")
         await _spawned(run_root, "j")
+        await _until(armed.exists)
         await _until(lambda: engine.attempt_view("j") is not None)
         await engine.request_stop()
         async with asyncio.timeout(120):
@@ -767,7 +790,8 @@ def test_engine_stop_over_the_socket_drains_and_shows_the_attempt(
     from dsl41.runner_control import ControlClient, ControlServer
 
     run_root = short_root / "run"
-    command = _script(tmp_path, "stubborn", "trap '' TERM\nsleep 30\n")
+    armed = _armed(tmp_path, "stubborn")
+    command = _script(tmp_path, "stubborn", f"trap '' TERM\ntouch {armed}\nsleep 30\n")
     slow = EngineSettings(grace_term_s=1.0, grace_kill_s=1.0)
 
     async def scenario() -> tuple[dict[str, Any], dict[str, Any]]:
@@ -779,6 +803,7 @@ def test_engine_stop_over_the_socket_drains_and_shows_the_attempt(
         try:
             _start_jobs(engine, "j")
             await _spawned(run_root, "j")
+            await _until(armed.exists)
             await _until(lambda: engine.attempt_view("j") is not None)
             answer = await client.request({"cmd": "engine_stop", "v": 5})
             status = await client.request({"cmd": "status", "job": "j", "v": 5})
@@ -1094,7 +1119,10 @@ def test_an_exit_the_drain_caused_stays_stopped_across_a_crash(
     from dsl41.runner_stops import Observer
 
     run_root = tmp_path / "run"
-    trapper = _script(tmp_path, "trapper", "trap 'exit 3' TERM\nsleep 30 &\nwait $!\n")
+    armed = _armed(tmp_path, "trapper")
+    trapper = _script(
+        tmp_path, "trapper", f"trap 'exit 3' TERM\ntouch {armed}\nsleep 30 &\nwait $!\n"
+    )
     text = _jil({"j": trapper}) + _jil({"k": "true"}, "condition: f(j)\n")
 
     async def crash() -> None:
@@ -1102,6 +1130,7 @@ def test_an_exit_the_drain_caused_stays_stopped_across_a_crash(
         loop = asyncio.ensure_future(engine.run_until_quiescent(datetime.max))
         _start_jobs(engine, "j")
         await _spawned(run_root, "j")
+        await _until(armed.exists)
         await _until(lambda: engine.attempt_view("j") is not None)
         with monkeypatch.context() as blind:  # the engine never reads what the wrapper wrote
             blind.setattr(Observer, "status_recorded", lambda *_: None)
@@ -1223,7 +1252,10 @@ def test_an_unclean_shutdown_carries_each_attempt_s_stop_to_the_restart(
     from dsl41.runner_stops import Observer
 
     run_root = tmp_path / "run"
-    trapper = _script(tmp_path, "trapper", "trap 'exit 3' TERM\nsleep 30 &\nwait $!\n")
+    armed = _armed(tmp_path, "trapper")
+    trapper = _script(
+        tmp_path, "trapper", f"trap 'exit 3' TERM\ntouch {armed}\nsleep 30 &\nwait $!\n"
+    )
     text = _jil({"j": trapper}) + _jil({"k": "true"}, "condition: f(j)\n")
 
     async def unclean() -> Engine:
@@ -1231,6 +1263,7 @@ def test_an_unclean_shutdown_carries_each_attempt_s_stop_to_the_restart(
         loop = asyncio.ensure_future(engine.run_until_quiescent(datetime.max))
         _start_jobs(engine, "j")
         await _spawned(run_root, "j")
+        await _until(armed.exists)
         await _until(lambda: engine.attempt_view("j") is not None)
         with monkeypatch.context() as blind:  # the engine never reads what the wrapper wrote
             blind.setattr(Observer, "status_recorded", lambda *_: None)
@@ -1272,9 +1305,10 @@ def test_a_record_during_the_ladder_never_cancels_the_closing_kill(tmp_path: Pat
     `clean_shutdown` with the group gone (DL-575, DL-576)."""
     run_root = tmp_path / "run"
     childfile = tmp_path / "child.pid"
+    child_armed, leader_armed = _armed(tmp_path, "child"), _armed(tmp_path, "leader")
     body = (
-        f"(trap '' TERM; exec sleep 30) &\necho $! > {childfile}\n"
-        "trap 'sleep 0.03; exit 0' TERM\nwait\n"
+        f"(trap '' TERM; touch {child_armed}; exec sleep 30) &\necho $! > {childfile}\n"
+        f"trap 'sleep 0.03; exit 0' TERM\ntouch {leader_armed}\nwait\n"
     )
     command = _script(tmp_path, "leader", body)
 
@@ -1285,7 +1319,7 @@ def test_a_record_during_the_ladder_never_cancels_the_closing_kill(tmp_path: Pat
         await _spawned(run_root, "j")
         await _until(lambda: childfile.exists() and childfile.read_text().endswith("\n"))
         await _until(lambda: engine.attempt_view("j") is not None)
-        await asyncio.sleep(0.2)  # the child has trapped TERM
+        await _until(lambda: child_armed.exists() and leader_armed.exists())  # both trapped TERM
         await engine.request_stop()
         await _finish(engine, loop)
         return engine
@@ -1452,7 +1486,10 @@ def test_a_new_run_waits_for_the_stop_of_the_run_before(tmp_path: Path) -> None:
     from dsl41.runner_stops import STOP_IN_PROGRESS
 
     run_root = tmp_path / "run"
-    command = _script(tmp_path, "slow", "trap 'sleep 1; exit 0' TERM\nsleep 30 &\nwait $!\n")
+    armed = _armed(tmp_path, "slow")
+    command = _script(
+        tmp_path, "slow", f"trap 'sleep 1; exit 0' TERM\ntouch {armed}\nsleep 30 &\nwait $!\n"
+    )
     text = _jil({"j": command})
     slow = EngineSettings(grace_term_s=5.0, grace_kill_s=1.0)
 
@@ -1462,7 +1499,7 @@ def test_a_new_run_waits_for_the_stop_of_the_run_before(tmp_path: Path) -> None:
         _start_jobs(engine, "j")
         await _spawned(run_root, "j")
         await _until(lambda: engine.attempt_view("j") is not None)
-        await asyncio.sleep(0.2)  # the command has trapped TERM
+        await _until(armed.exists)  # the command has trapped TERM
         engine.inject(Event(at=engine.clock.now(), kind="KILLJOB", payload={"job": "j"}))
         await _until(lambda: engine.blocked("j") is not None)
         engine.inject(Event(at=engine.clock.now(), kind="STARTJOB", payload={"job": "j"}))
@@ -1511,7 +1548,10 @@ def test_a_restart_after_an_injected_inactive_waits_for_the_earlier_run_s_stop(
     from dsl41.runner_procid import group_may_have_live_member
 
     run_root = tmp_path / "run"
-    command = _script(tmp_path, "slow", "trap 'sleep 1; exit 0' TERM\nsleep 30 &\nwait $!\n")
+    armed = _armed(tmp_path, "slow")
+    command = _script(
+        tmp_path, "slow", f"trap 'sleep 1; exit 0' TERM\ntouch {armed}\nsleep 30 &\nwait $!\n"
+    )
     text = _jil({"j": command})
     slow = EngineSettings(grace_term_s=5.0, grace_kill_s=1.0)
 
@@ -1521,7 +1561,7 @@ def test_a_restart_after_an_injected_inactive_waits_for_the_earlier_run_s_stop(
         _start_jobs(engine, "j")
         await _spawned(run_root, "j")
         await _until(lambda: engine.attempt_view("j") is not None)
-        await asyncio.sleep(0.2)  # the command has trapped TERM
+        await _until(armed.exists)  # the command has trapped TERM
         spawn = json.loads((run_root / "runs" / "j.1" / "1" / "spawn.json").read_text())
         pgid = int(spawn["command_pgid"])
         now = engine.clock.now()
@@ -1567,7 +1607,12 @@ def test_a_stop_before_the_spawn_is_observed_keeps_the_next_run_back(
 
     run_root = tmp_path / "run"
     # the command takes a second to end on its stop's first signal, so run 2 waits visibly
-    command = _script(tmp_path, "slow", "trap 'sleep 1; exit 0' INT TERM\nsleep 30 &\nwait $!\n")
+    armed = _armed(tmp_path, "slow")
+    command = _script(
+        tmp_path,
+        "slow",
+        f"trap 'sleep 1; exit 0' INT TERM\ntouch {armed}\nsleep 30 &\nwait $!\n",
+    )
     text = _jil({"j": command})
     spool = run_root / "runs" / "j.1" / "1"
 
@@ -1578,6 +1623,7 @@ def test_a_stop_before_the_spawn_is_observed_keeps_the_next_run_back(
             blind.setattr(Observer, "spawn_recorded", lambda *_: None)  # not seen yet
             _start_jobs(engine, "j")
             await _spawned(run_root, "j")
+            await _until(armed.exists)  # the trap is set; the spawn is still not observed
             spawn = json.loads((spool / "spawn.json").read_text())
             run_id = str(spawn["run_id"])
             assert engine.attempts.state(run_id) == "SPAWNING"
