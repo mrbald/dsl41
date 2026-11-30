@@ -28906,3 +28906,16 @@ relitigate an entry; append a new one.
   is refused, so an idempotent job runs again. A key written twice keeps its last value. The
   store's row limit is not checked for an error text. A store that already holds a bad
   `ended_at` fails at its start until the stored-state checks land.
+- DL-583 The terminal UI's read and update are out until their answer is shown
+  (2026-11-30; operator ruling; clarifies DL-571 (1) "one read at a time" and (3) "none of
+  this viewer's out", and DL-570 (5); runner_tui.py; docs: none)
+  THE RULE. One `u`, one `r`, or one pane that waited for a settling read sends one
+  `reread`; one `y` sends one `update`. Each is out from its start until its answer, or its
+  failure, is shown: the read's in the pane if one is open, the update's outcome in the
+  console. Its connection closes first; only then is it not out, and the answer is shown
+  with no await between. A status answer or a change of the connection meanwhile starts no
+  read and offers no `a`. A failed read shows its error in the pane, which waits for `r`.
+  THE CAUSE. Both cleared their flag before the awaited close. A status answer then found no
+  read out and started another (a second preview, or a second read of the files, which
+  stages again), or offered `a` again while the update's outcome was not yet written.
+  UNCHANGED. The engine, the protocol, the banner, the console lines and the pane's text.

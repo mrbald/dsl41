@@ -7482,6 +7482,137 @@ def test_pilot_dl571_a_read_asked_while_the_last_one_settles_starts_after_it(
     asyncio.run(scenario())
 
 
+def _reads_started(app: RunnerApp) -> int:
+    """The reads whose worker has not finished; `_pane_read` starts one at once."""
+    return sum(1 for worker in app.workers if worker.group == "reread" and not worker.is_finished)
+
+
+@pytest.mark.parametrize("event", ["status", "connection"])
+@pytest.mark.parametrize("read", ["preview", "files", "files-failed"])
+def test_pilot_dl571_a_read_is_out_until_its_answer_is_in_the_pane(
+    short_root: Path, read: str, event: str
+) -> None:
+    """DL-583: one `u` sends one `reread`. The read is out from its start until its answer, or
+    its failure, is in the pane. A status answer, or a lost connection, that lands while the
+    read's connection closes starts no other read. The pane shows the first answer or the
+    error, and a failed read of the files is not followed by another: the pane waits for `r`."""
+
+    async def scenario() -> None:
+        async with _pane_app(short_root) as (app, pilot, replies, pane):
+            if read == "preview":
+                replies.status["staged_read"] = _staged()
+                await pilot.press("r")
+                await _wait_for_ui(pilot, lambda: app._status_seen.get("staged_read"))
+            if read == "files-failed":
+                pane.reread = ControlClientError("engine hung up", delivered=True)
+            closing, held = asyncio.Event(), asyncio.Event()
+            close = app._rereads.close
+
+            async def barrier() -> None:
+                closing.set()
+                await held.wait()
+                await close()
+
+            app._rereads.close = barrier  # type: ignore[method-assign]
+            await pilot.press("u")
+            await _wait_for_ui(pilot, closing.is_set)
+            screen = app.screen
+            assert isinstance(screen, UpdateScreen) and screen.answer is None
+            # the read was answered and its connection is closing: a status answer, or a
+            # lost connection, lands now
+            asked = app._status_asked
+            replies.disconnected = event == "connection"
+            app.action_refresh()
+            await _wait_for_ui(pilot, lambda: app._status_asked > asked and not app._refreshing)
+            assert app._connected is (event == "status")
+            assert _reads_started(app) == 1
+            held.set()
+            await _wait_for_ui(pilot, lambda: screen.answer is not None)
+            assert screen.answer == ("engine hung up" if read == "files-failed" else pane.reread)
+            replies.disconnected = False
+            asked = app._status_asked
+            app.action_refresh()
+            await _wait_for_ui(
+                pilot, lambda: app._status_asked > asked and not app._refreshing and app._connected
+            )
+            assert _reads_started(app) == 0 and len(pane.rereads) == 1
+            assert pane.rereads[0].get("read") == (_READ_NAME if read == "preview" else None)
+            assert screen.answer == ("engine hung up" if read == "files-failed" else pane.reread)
+
+    asyncio.run(scenario())
+
+
+async def _status_answered(app: RunnerApp, pilot) -> None:
+    """A status asked now and answered, or failed, with its pass done."""
+    asked = app._status_asked
+    app.action_refresh()
+    await _wait_for_ui(pilot, lambda: app._status_asked > asked and not app._refreshing)
+
+
+@pytest.mark.parametrize("event", ["status", "reconnect"])
+def test_pilot_dl571_an_update_is_out_until_its_outcome_is_in_the_console(
+    short_root: Path, event: str
+) -> None:
+    """DL-583: one `y` sends one `update`. The update is out from `y` until its outcome is in
+    the console. A status answer, or a lost connection and its return, that lands while the
+    update's connection closes offers no `a`: a pane opened then says the update is under way,
+    and `a` then `y` send nothing. The outcome is the first update's."""
+
+    async def scenario() -> None:
+        async with _pane_app(short_root) as (app, pilot, replies, pane):
+            await _open_pane(app, pilot, pane)
+            offered = f"a applies read {_READ_NAME}"
+            await _wait_for_ui(pilot, lambda: _pane_text(app, "offer") == offered)
+            closing, held = asyncio.Event(), asyncio.Event()
+            close = app._applies.close
+
+            async def barrier() -> None:
+                closing.set()
+                await held.wait()
+                await close()
+
+            app._applies.close = barrier  # type: ignore[method-assign]
+            await pilot.press("a")
+            await _wait_for_ui(pilot, lambda: isinstance(app.screen, ApplyConfirmScreen))
+            await pilot.press("y")
+            await _wait_for_ui(pilot, closing.is_set)
+            # the update was answered and its connection is closing: a status answer, or a
+            # lost connection and its return, lands now
+            if event == "reconnect":
+                replies.disconnected = True
+                await _status_answered(app, pilot)
+                assert app._connected is False
+                replies.disconnected = False
+            await _status_answered(app, pilot)
+            assert app._connected is True
+            screen = await _open_pane(app, pilot, pane)
+            assert _pane_text(app, "offer") == (
+                "a is not offered: this viewer's update is under way"
+            )
+            await pilot.press("a")
+            await pilot.press("y")
+            assert app.screen is screen
+            assert [w for w in app.workers if w.group == "apply" and not w.is_finished]
+            assert len([w for w in app.workers if w.group == "apply"]) == 1
+            # the engine drops the staged read in the step that applies it (DL-569)
+            del replies.status["staged_read"]
+            held.set()
+            applied = f"update {_READ_NAME} applied: catalog revision 2"
+            await _wait_for_ui(pilot, lambda: _console_has(app, applied))
+            assert not app._applying
+            await _status_answered(app, pilot)
+            gone = "a is not offered: the read changed: r reads again"
+            await _wait_for_ui(pilot, lambda: _pane_text(app, "offer") == gone)
+            assert not [w for w in app.workers if w.group == "apply" and not w.is_finished]
+            [request] = pane.updates
+            text = _console_text(app.query_one("#console", RichLog))
+            assert text.count(f"update{_READ_NAME}:sendingasrequest") == 1
+            assert f"sendingasrequest{request['request_id']}" in text
+            assert text.count(re.sub(r"\s+", "", applied)) == 1
+
+    asyncio.run(scenario())
+
+
 def test_pilot_bug96_details_read_while_a_dialog_opened_do_not_cover_it(
     short_root: Path,
 ) -> None:

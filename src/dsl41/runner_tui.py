@@ -3620,9 +3620,11 @@ class RunnerApp(App[None]):
             if read is None:
                 self._reread_settles = self._status_asked
         finally:
-            self._rereading, self._previewing = False, ""
             # closed after each read, so no connection is left for the teardown to wait on
             await self._rereads.close()
+            # the read is out until its answer is in the pane, below with no await between: a
+            # status answer or a change of the connection meanwhile starts no other read (DL-583)
+            self._rereading, self._previewing = False, ""
         if read is None:
             self._console_write(line)
         pane = self._update_pane()
@@ -3690,8 +3692,11 @@ class RunnerApp(App[None]):
         except ControlClientError as exc:
             answer = exc
         finally:
-            self._applying = False
             await self._applies.close()
+            # the update is out until its outcome is in the console, below with no await
+            # between: a status answer or a change of the connection meanwhile offers no `a`
+            # (DL-583)
+            self._applying = False
         # the CLI's request matches this one only where its actor is this viewer's: in the
         # terminal, not the served UI, whose person the perimeter names (DL-510, DL-571)
         check = (
