@@ -28919,3 +28919,41 @@ relitigate an entry; append a new one.
   read out and started another (a second preview, or a second read of the files, which
   stages again), or offered `a` again while the update's outcome was not yet written.
   UNCHANGED. The engine, the protocol, the banner, the console lines and the pane's text.
+- DL-584 An append is prepare, commit, install: a record that fails the folds or the replay's
+  and restart's readers the prepare runs is not committed
+  (2026-11-30; owner ruling, group-01 design A2; narrows BUG-115; runner_journal.py; docs:
+  runner-design §7)
+  THE RULE. (1) `Journal.append` has three parts, in this order, for one record or a batch. (2) The
+  prepare takes the records in order, each over what those before it in the batch leave, and
+  runs on each: its check (`check_record`, once), the open table's fold, the position's fold,
+  its wire projection and that line's encoded size, these readers of the replay and the restart
+  (an input as its `Attempt` and the event its kind names; a decision as its `ApplyResult`, with
+  its `fingerprint`, naming the index and request of an input before it in the same append; a
+  dispatch's run id; a segment's rev, instant, and `woken` and `seeded` names as text; an update
+  intent's stop entries with `attempt`, `job` and `run_number`), and its history index row. It
+  stages only the keys each record touches: no table copy, no second transaction. (3) A record
+  whose content fails one (a refusal by name, `ValueError`, `TypeError`, `LookupError` or
+  `AttributeError`) refuses the batch with `AppendRefused`, an `EngineError`: nothing is
+  written, the store's sequence does not move, and the open table, the position and the feeds
+  are as they were. Its text names the record, its place in the batch, the seq it would have
+  taken and the step; a refusal by name keeps its code. Any other exception leaves the append as
+  itself. Both set the failure latch, as any append fault does (DL-563); a `KeyboardInterrupt`
+  leaves with the latch clear, as before. (4) What a caller does is unchanged: the loop and a
+  restart's catch-up fail the engine, exit 1; the best-effort shutdown writers report their own
+  failed append. What changed: in `dsl41 run` and in `rehearse`, a content fault of a genesis
+  record (and in `dsl41 run`, of the start's preflight record) is a named refusal, exit 2 (was a
+  traceback, exit 1); `rehearse`'s preflight record keeps exit 1. (5) The commit is the store's
+  one transaction, unchanged. (6) The install assigns what the prepare computed, sets
+  `last_seq` and fans the wire records out with their sizes; nothing in it reads a record's
+  content, and a subscriber's statechart error stays exit 7. (7) `OpenTable.note` and
+  `Position.note`, the restart's fold, are the same fold, staged and installed one at a time.
+  THE REASON. The folds and the wire projection ran after the commit. A drop dated "yesterday"
+  and an input with no index committed seq 1 and then raised; an input with no `fingerprint`
+  committed and failed the replay. The record was durable, the engine stopped, and every later
+  start replayed it and stopped again. The record's check ran three times per record.
+  WHAT IT IS NOT. No change to what is stored, to the wire format, or to the spool, spec,
+  control or state version; no extra SQL or fsync; no limit on a record's size: a line over the
+  subscribers' budget commits and the feeds' overflow rule (DL-267) takes it. The prepare reads
+  the Python values; a writer that puts a tuple or a `datetime` where the store keeps a list or
+  a string is the typed writers' to prevent. A record already stored is read as before: a store
+  that holds a bad `ended_at` (BUG-115) waits for the stored-state checks.

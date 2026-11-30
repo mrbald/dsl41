@@ -599,6 +599,11 @@ def wire_record(record: Record) -> dict[str, Any] | None:
     carry. The projection is the one place a store kind meets a wire name (module docstring).
     A record of a kind this binary does not know is refused by name (`check_record`)."""
     check_record(record)
+    return _project(record)
+
+
+def _project(record: Record) -> dict[str, Any] | None:
+    """`wire_record` of a record whose check has passed."""
     body = dict(record.payload)
     kind = record.kind
     if kind == "input":
@@ -649,9 +654,44 @@ def wire_record(record: Record) -> dict[str, Any] | None:
 
 def _wire_size(wire: Mapping[str, Any]) -> int:
     """The bytes of `wire` as one stream line, as the control server encodes it."""
-    import json
-
     return len(json.dumps(wire, sort_keys=True).encode("utf-8")) + 1
+
+
+def _check_replay(record: Record, wire: dict[str, Any] | None, inputs: dict[Any, Any]) -> None:
+    """Run these readers of the replay and the restart on `record` before it is committed, so a
+    record one of them refuses is not (DL-584): an input as the attempt it admitted and the event
+    its kind names;
+    a decision as its result, with its fingerprint (the exact retry's lookup), naming the index
+    and request of an input before it in the batch (`inputs`: index -> request id), as an
+    attempt and its decision are one transaction; a dispatch as the run id it names; a segment
+    as the rev and the instant an update swaps at, and its `woken` and `seeded` names as text;
+    an update intent's stop entries as the restart's `admitted_of` reads them."""
+    body = record.payload
+    rec = None if wire is None else wire["rec"]
+    if wire is not None and rec in ("input", "advance"):
+        attempt = _attempt_of(wire)
+        assert attempt is not None  # an input or an advance is an attempt
+        attempt.event()
+        inputs[attempt.index] = attempt.request_id
+    elif wire is not None and rec == "decision":
+        result = _result_of(wire)
+        str(body["fingerprint"])
+        if inputs.get(result.index) != result.request_id:
+            raise ValueError(
+                f"decision {result.index} for request {result.request_id!r} follows no input of"
+                " that index and request in its transaction"
+            )
+    elif wire is not None and rec == "dispatch":
+        dispatched_runs([wire])
+    elif wire is not None and rec == "segment":
+        int(wire["rev"])
+        datetime.fromisoformat(wire["at"])
+        for key in ("woken", "seeded"):
+            if not all(isinstance(name, str) for name in wire.get(key, ())):
+                raise TypeError(f"segment {key} names are not all text")
+    elif record.kind == "config" and body.get("event") == "intent":
+        for entry in body.get("stop") or ():
+            entry["attempt"], str(entry["job"]), int(entry["run_number"])
 
 
 # ---------------------------------------------------------------- the open table
@@ -723,92 +763,11 @@ class OpenTable:
         self._ended: dict[str, str | None] = {}
 
     def note(self, seq: int, record: Record) -> None:
+        """Fold one record at `seq`, after its check: staged, then installed (DL-584)."""
         check_record(record)
-        body = record.payload
-        if record.kind == "dispatch":
-            _check_dispatch_seq(body, seq, self.dispatches.get(body["job"]), history=False)
-            self.dispatches[str(body["job"])] = {**body, "seq": seq}
-            attempt = OpenAttempt(
-                attempt=str(body["attempt"]),
-                job=str(body["job"]),
-                run_number=int(body["run_number"]),
-                ordinal=int(body.get("ordinal", 1)),
-                spool=body.get("spool"),
-                seq=seq,
-                started_at=str(body["started_at"]),
-                env=dict(body.get("env") or {}),
-                after=body.get("after"),
-                dispatch={**body, "seq": seq},
-            )
-            self.attempts[attempt.attempt] = attempt
-            if is_wire_int(body.get("discharges")):
-                self.pending.pop(body["discharges"], None)
-        elif record.kind == "outcome":
-            attempt_id = str(body["attempt"])
-            self.attempts.pop(attempt_id, None)
-            self._ended = {attempt_id: outcome_end(body)}
-        elif record.kind == "engine" and body.get("event") in _STOP_RECORDS:
-            self._note_stops(body)
-        elif record.kind == "dispatch_pending":
-            if body.get("event") == "pending":
-                self.pending[seq] = PendingDispatch(
-                    seq, str(body["job"]), int(body["run_number"]), str(body["scheduled_at"])
-                )
-            else:
-                self.pending.pop(int(body["pending"]), None)
-        elif record.kind == "follow_up":
-            self._note_follow_up(seq, body)
-        elif record.kind == "config":
-            self._note_config(seq, body)
-
-    def _note_config(self, seq: int, body: Mapping[str, Any]) -> None:
-        """An update's intent opens it and gives each attempt it stops the cause of its first
-        stop, as the intent names it (`update_stop` unless the attempt took another first), to
-        each one with no stop of its own yet; the application that names its token closes it."""
-        if body.get("event") == "intent":
-            self.update = {**body, "seq": seq}
-            for entry in body.get("stop") or ():
-                held = self.attempts.get(str(entry.get("attempt")))
-                if held is not None and held.stop is None:
-                    cause = str(entry.get("cause") or UPDATE_STOP)
-                    self.attempts[held.attempt] = replace(held, stop=cause)
-        elif self.update is not None and body.get("token") == self.update.get("token"):
-            self.update = None
-
-    def _note_stops(self, body: Mapping[str, Any]) -> None:
-        """The stop each unsettled attempt was taking. The first stop an attempt took is its
-        cause: the `draining` record fills only an attempt with none, its own `stops` naming the
-        causes it already knew and `engine_stop` the rest; a shutdown record's `stops`, the
-        engine's last word, replaces whatever is set (DL-426)."""
-        stops = {str(a): c for a, c in dict(body.get("stops") or {}).items() if c is not None}
-        draining = body.get("event") == "draining"
-        if draining:
-            unsettled = [str(a) for a in body.get("unsettled") or ()]
-            stops = {a: stops.get(a, "engine_stop") for a in unsettled}
-        for run_id, cause in stops.items():
-            held = self.attempts.get(run_id)
-            if held is not None and (held.stop is None or not draining):
-                self.attempts[run_id] = replace(held, stop=str(cause))
-
-    def _note_follow_up(self, seq: int, body: Mapping[str, Any]) -> None:
-        attempt = str(body["attempt"])
-        if body.get("event") == "plan":
-            steps = [dict(step) for step in body.get("steps") or ()]
-            if steps:
-                self.plans[attempt] = OpenPlan(
-                    seq,
-                    attempt,
-                    str(body["job"]),
-                    int(body["run_number"]),
-                    str(body["plan"]),
-                    steps,
-                    ended=self._ended.get(attempt),
-                )
-            return
-        plan = self.plans.get(attempt)
-        if plan is None:
-            return
-        del self.plans[attempt]
+        staged = _OpenStage(self)
+        staged.fold(seq, record)
+        staged.install()
 
     def floor(self) -> int | None:
         """The oldest seq a record the table refers to holds, or None when nothing is open. The
@@ -948,6 +907,142 @@ class OpenTable:
         return table
 
 
+class _Staged[K, V]:
+    """The keys of one table that a batch's records change, staged over the table in the order
+    they change, so each record reads the effect of those before it. The table itself is left
+    as it is until `install` replays the changes in that order (DL-584). A table's values are
+    never None, so None marks a removed key."""
+
+    def __init__(self, table: dict[K, V]) -> None:
+        self._table = table
+        self._changes: list[tuple[K, V | None]] = []
+        self._latest: dict[K, V | None] = {}
+
+    def get(self, key: K) -> V | None:
+        return self._latest[key] if key in self._latest else self._table.get(key)
+
+    def __setitem__(self, key: K, value: V | None) -> None:
+        self._latest[key] = value
+        self._changes.append((key, value))
+
+    def discard(self, key: K) -> None:
+        self[key] = None
+
+    def install(self) -> None:
+        for key, value in self._changes:
+            if value is None:
+                self._table.pop(key, None)
+            else:
+                self._table[key] = value
+
+
+class _OpenStage:
+    """What a batch's records change in an `OpenTable`, staged in seq order and installed after
+    the commit (DL-584). `fold` is the table's one fold; it raises on a record's content, and
+    `install` only assigns what `fold` computed."""
+
+    def __init__(self, table: OpenTable) -> None:
+        self.table = table
+        self.attempts = _Staged(table.attempts)
+        self.dispatches = _Staged(table.dispatches)
+        self.pending = _Staged(table.pending)
+        self.plans = _Staged(table.plans)
+        self.update = table.update
+        self._ended = table._ended
+
+    def install(self) -> None:
+        for staged in (self.attempts, self.dispatches, self.pending, self.plans):
+            staged.install()
+        self.table.update = self.update
+        self.table._ended = self._ended
+
+    def fold(self, seq: int, record: Record) -> None:
+        """The record at `seq`, whose check has passed, folded over what the records before it
+        left."""
+        body = record.payload
+        if record.kind == "dispatch":
+            _check_dispatch_seq(body, seq, self.dispatches.get(body["job"]), history=False)
+            self.dispatches[str(body["job"])] = {**body, "seq": seq}
+            attempt = OpenAttempt(
+                attempt=str(body["attempt"]),
+                job=str(body["job"]),
+                run_number=int(body["run_number"]),
+                ordinal=int(body.get("ordinal", 1)),
+                spool=body.get("spool"),
+                seq=seq,
+                started_at=str(body["started_at"]),
+                env=dict(body.get("env") or {}),
+                after=body.get("after"),
+                dispatch={**body, "seq": seq},
+            )
+            self.attempts[attempt.attempt] = attempt
+            if is_wire_int(body.get("discharges")):
+                self.pending.discard(body["discharges"])
+        elif record.kind == "outcome":
+            attempt_id = str(body["attempt"])
+            self.attempts.discard(attempt_id)
+            self._ended = {attempt_id: outcome_end(body)}
+        elif record.kind == "engine" and body.get("event") in _STOP_RECORDS:
+            self._note_stops(body)
+        elif record.kind == "dispatch_pending":
+            if body.get("event") == "pending":
+                self.pending[seq] = PendingDispatch(
+                    seq, str(body["job"]), int(body["run_number"]), str(body["scheduled_at"])
+                )
+            else:
+                self.pending.discard(int(body["pending"]))
+        elif record.kind == "follow_up":
+            self._note_follow_up(seq, body)
+        elif record.kind == "config":
+            self._note_config(seq, body)
+
+    def _note_config(self, seq: int, body: Mapping[str, Any]) -> None:
+        """An update's intent opens it and gives each attempt it stops the cause of its first
+        stop, as the intent names it (`update_stop` unless the attempt took another first), to
+        each one with no stop of its own yet; the application that names its token closes it."""
+        if body.get("event") == "intent":
+            self.update = {**body, "seq": seq}
+            for entry in body.get("stop") or ():
+                held = self.attempts.get(str(entry.get("attempt")))
+                if held is not None and held.stop is None:
+                    cause = str(entry.get("cause") or UPDATE_STOP)
+                    self.attempts[held.attempt] = replace(held, stop=cause)
+        elif self.update is not None and body.get("token") == self.update.get("token"):
+            self.update = None
+
+    def _note_stops(self, body: Mapping[str, Any]) -> None:
+        """The stop each unsettled attempt was taking. The first stop an attempt took is its
+        cause: the `draining` record fills only an attempt with none, its own `stops` naming the
+        causes it already knew and `engine_stop` the rest; a shutdown record's `stops`, the
+        engine's last word, replaces whatever is set (DL-426)."""
+        stops = {str(a): c for a, c in dict(body.get("stops") or {}).items() if c is not None}
+        draining = body.get("event") == "draining"
+        if draining:
+            unsettled = [str(a) for a in body.get("unsettled") or ()]
+            stops = {a: stops.get(a, "engine_stop") for a in unsettled}
+        for run_id, cause in stops.items():
+            held = self.attempts.get(run_id)
+            if held is not None and (held.stop is None or not draining):
+                self.attempts[run_id] = replace(held, stop=str(cause))
+
+    def _note_follow_up(self, seq: int, body: Mapping[str, Any]) -> None:
+        attempt = str(body["attempt"])
+        if body.get("event") == "plan":
+            steps = [dict(step) for step in body.get("steps") or ()]
+            if steps:
+                self.plans[attempt] = OpenPlan(
+                    seq,
+                    attempt,
+                    str(body["job"]),
+                    int(body["run_number"]),
+                    str(body["plan"]),
+                    steps,
+                    ended=self._ended.get(attempt),
+                )
+            return
+        self.plans.discard(attempt)
+
+
 # ---------------------------------------------------------------- the position
 
 
@@ -989,6 +1084,50 @@ class Position:
     ticks: set[tuple[str, str]] = field(default_factory=set)
 
     def note(self, record: Record) -> None:
+        """Fold one record: staged, then installed (DL-584)."""
+        staged = _PositionStage(self)
+        staged.fold(record)
+        staged.install()
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "last_at": None if self.last_at is None else self.last_at.isoformat(),
+            "frontier": None if self.frontier is None else self.frontier.isoformat(),
+            "ticks": [list(tick) for tick in sorted(self.ticks)],
+        }
+
+    @classmethod
+    def from_payload(cls, payload: Mapping[str, Any]) -> Position:
+        return cls(
+            last_at=_instant(payload.get("last_at")),
+            frontier=_instant(payload.get("frontier")),
+            ticks={(str(job), str(at)) for job, at in payload.get("ticks") or ()},
+        )
+
+
+class _PositionStage:
+    """What a batch's records change in a `Position`, staged in order and installed after the
+    commit (DL-584): the two instants, and the ticks at the frontier, which a frontier that
+    moves replaces and a tick at the frontier adds to."""
+
+    def __init__(self, position: Position) -> None:
+        self.position = position
+        self.last_at = position.last_at
+        self.frontier = position.frontier
+        #: whether the frontier moved: `ticks` then replaces the position's, else adds to them
+        self.moved = False
+        self.ticks: set[tuple[str, str]] = set()
+
+    def install(self) -> None:
+        position = self.position
+        position.last_at, position.frontier = self.last_at, self.frontier
+        if self.moved:
+            position.ticks = self.ticks
+        else:
+            position.ticks |= self.ticks
+
+    def fold(self, record: Record) -> None:
+        """The position's one fold, over what the records before it left."""
         body = record.payload
         kind = record.kind
         stamp: datetime | None = None
@@ -1009,25 +1148,10 @@ class Position:
         if not semantic:
             return
         if self.frontier is None or stamp > self.frontier:
-            self.frontier, self.ticks = stamp, set()
+            self.frontier, self.moved, self.ticks = stamp, True, set()
         if stamp == self.frontier and body.get("kind") == "STARTJOB":
             job = body["payload"]["job"]
             self.ticks.add((job, stamp.isoformat()))
-
-    def to_payload(self) -> dict[str, Any]:
-        return {
-            "last_at": None if self.last_at is None else self.last_at.isoformat(),
-            "frontier": None if self.frontier is None else self.frontier.isoformat(),
-            "ticks": [list(tick) for tick in sorted(self.ticks)],
-        }
-
-    @classmethod
-    def from_payload(cls, payload: Mapping[str, Any]) -> Position:
-        return cls(
-            last_at=_instant(payload.get("last_at")),
-            frontier=_instant(payload.get("frontier")),
-            ticks={(str(job), str(at)) for job, at in payload.get("ticks") or ()},
-        )
 
 
 # ---------------------------------------------------------------- the snapshot
@@ -1264,15 +1388,55 @@ def _gravity(fault: Exception) -> int:
     return 1 if isinstance(fault, TimeHalfStop) else 0
 
 
+#: What a check of a record's content raises (DL-584): a refusal by name, and the errors the
+#: folds and the readers raise on a value of the wrong shape (`CanonError` and pydantic's
+#: `ValidationError` are `ValueError`s; `KeyError` and `IndexError` are `LookupError`s). Any
+#: other exception, `MemoryError` or `OSError` among them, is not the record's fault and leaves
+#: the append unchanged.
+CONTENT_FAULTS: Final = (EngineError, ValueError, TypeError, LookupError, AttributeError)
+
+
+class AppendRefused(EngineError):
+    """A batch the journal refused before its commit (DL-584): one record's content failed a
+    step of the prepare. Nothing was written, the store's sequence did not move, and the
+    journal's open table, position and feeds are as they were. The text names the record, its
+    place in the batch, the seq it would have taken and the step, then the fault; a refusal by
+    name keeps its code. The cause is chained."""
+
+    def __init__(
+        self, record: Record, offset: int, count: int, seq: int, step: str, cause: Exception
+    ) -> None:
+        fault = str(cause) if isinstance(cause, EngineError) else f"{type(cause).__name__}: {cause}"
+        super().__init__(
+            f"append refused, nothing written: record {offset + 1} of {count}"
+            f" ({record.kind}, for seq {seq}) failed {step}: {fault}",
+            code=cause.code if isinstance(cause, EngineError) else None,
+        )
+        self.seq = seq
+        self.step = step
+
+
+@dataclass
+class _Prepared:
+    """One batch's prepare: the staged open table and position, each wire record with the
+    bytes of its stream line, and the history index's record rows, in seq order (DL-584)."""
+
+    open: _OpenStage
+    position: _PositionStage
+    wires: list[tuple[dict[str, Any], int]] = field(default_factory=list)
+    owners: list[RecordOwner] = field(default_factory=list)
+
+
 class Journal:
     """The one writer over an engine's store (module docstring).
 
     Every append re-proves the run root's lock first (S6b), when there is one: an engine that
     cannot prove it holds the root appends nothing, and a `dispatch` record precedes every
-    start, so fencing appends fences dispatch. After the commit the records are folded into the
-    open table and the position, and the ones the wire carries are fanned out to the live
-    subscribe feeds (DL-267). `last_seq` is the seq of the newest record this writer saw
-    committed: the subscribe seam."""
+    start, so fencing appends fences dispatch. An append is prepared, committed, then installed
+    (DL-584): everything that can fail on the records' content runs before the commit, and
+    after it the prepared changes go into the open table and the position, and the records the
+    wire carries are fanned out to the live subscribe feeds (DL-267). `last_seq` is the seq of
+    the newest record this writer saw committed: the subscribe seam."""
 
     def __init__(
         self,
@@ -1339,47 +1503,77 @@ class Journal:
         produced_by: int = 0,
         config: ConfigRow | None = None,
     ) -> int:
-        """Append `records` in one transaction; answer the last seq. A record this binary does
-        not know is refused before anything is written (`check_record`). `transitions` are the
+        """Append `records` in one transaction; answer the last seq. `transitions` are the
         trace entries the record at offset `produced_by` produced, the first by default,
         committed with it (DL-536). The history index's rows commit with them too, a run's
         opening under `rev`, the configuration rev in force (`index_rows`, DL-539). `config`
         is the next configuration row, committed in the same transaction (DL-560). A journal
         not yet `writable` refuses before anything is written (DL-553). Any other exception
-        out of it sets `failure` (DL-563)."""
+        out of it sets `failure` (DL-563).
+
+        Three parts, in this order (DL-584). The prepare (`_prepare`) runs every step that can
+        fail on the records' content, and a batch whose content fails one is refused with
+        `AppendRefused` before anything is written. The commit is the store's one transaction.
+        The install assigns what the prepare computed and publishes; nothing in it reads a
+        record's content again, so only a subscriber's statechart error can raise out of it."""
         if not self.writable:
             raise StoreError(
                 "the journal takes no record before this start has passed every refusal and"
                 " committed its history row (DL-553)"
             )
         with self.writing():
-            dispatches = dict(self.open.dispatches)
-            for seq, record in enumerate(records, start=self.next_seq()):
-                check_record(record)
-                if record.kind == "dispatch":
-                    _check_dispatch_seq(
-                        record.payload, seq, dispatches.get(record.payload["job"]), history=False
-                    )
-                    dispatches[record.payload["job"]] = dict(record.payload)
-            openings, owners = index_rows(records, transitions, rev)
+            prepared = self._prepare(records)
+            openings = run_openings(transitions, rev)
             self.prove()
             last = self.store.append(
                 *records,
                 transitions=[entry.model_dump() for entry in transitions],
                 openings=openings,
-                owners=owners,
+                owners=prepared.owners,
                 produced_by=produced_by,
                 config=config,
             )
-            first = last - len(records) + 1
+            prepared.open.install()
+            prepared.position.install()
             self.last_seq = last
-            for seq, record in enumerate(records, start=first):
-                self.open.note(seq, record)
-                self.position.note(record)
-                wire = wire_record(record)
-                if wire is not None:
-                    self._publish(wire, _wire_size(wire))
+            for wire, size in prepared.wires:
+                self._publish(wire, size)
             return last
+
+    def _prepare(self, records: Sequence[Record]) -> _Prepared:
+        """The prepare of one batch: each record in order, over the staged effect of those
+        before it, through its check, the open table's fold, the position's fold, its wire
+        projection and that line's encoded size, the readers of the replay and the restart
+        (`_check_replay`), and its history index row. The journal's own state is untouched. The
+        first content fault (`CONTENT_FAULTS`) refuses the batch, naming the record and the
+        step; any other exception leaves as it is (DL-584)."""
+        prepared = _Prepared(_OpenStage(self.open), _PositionStage(self.position))
+        first = self.next_seq()
+        inputs: dict[Any, Any] = {}
+        status: dict[Any, tuple[str, int | None]] = {}
+        for offset, record in enumerate(records):
+            seq = first + offset
+            step = "its check"
+            try:
+                check_record(record)
+                step = "the open table's fold"
+                prepared.open.fold(seq, record)
+                step = "the position's fold"
+                prepared.position.fold(record)
+                step = "its wire projection"
+                wire = _project(record)
+                if wire is not None:
+                    step = "its encoded size"
+                    prepared.wires.append((wire, _wire_size(wire)))
+                step = "the readers of the replay and the restart"
+                _check_replay(record, wire, inputs)
+                step = "its history index row"
+                owner = record_owner(offset, record, status)
+            except CONTENT_FAULTS as exc:
+                raise AppendRefused(record, offset, len(records), seq, step, exc) from exc
+            if owner is not None:
+                prepared.owners.append(owner)
+        return prepared
 
     def next_seq(self) -> int:
         """The seq the next appended record takes. One writer holds the store, so a done mark
@@ -1624,6 +1818,18 @@ def index_rows(
     index, to the same; one with no string job, and its decision, belong to no job and have no
     row. No other record is indexed. A numbered entry with no `rev` is refused,
     before anything is written."""
+    owners: list[RecordOwner] = []
+    status: dict[Any, tuple[str, int | None]] = {}
+    openings = run_openings(transitions, rev)
+    for offset, record in enumerate(records):
+        owner = record_owner(offset, record, status)
+        if owner is not None:
+            owners.append(owner)
+    return openings, owners
+
+
+def run_openings(transitions: Sequence[TraceEntry], rev: int | None) -> list[RunOpening]:
+    """The `job_runs` rows of one append's trace entries (`index_rows`)."""
     openings: list[RunOpening] = []
     for n, entry in enumerate(transitions):
         if entry.run_number is None or "->" not in entry.transition:
@@ -1634,24 +1840,28 @@ def index_rows(
                 " configuration rev in force (DL-539)"
             )
         openings.append(RunOpening(n, entry.job, entry.run_number, rev))
-    owners: list[RecordOwner] = []
-    status: dict[Any, tuple[str, int | None]] = {}
-    for offset, record in enumerate(records):
-        body = record.payload
-        if record.kind in ("dispatch", "outcome"):
-            owner = _job_run(body.get("job"), body.get("run_number"))
-        elif record.kind == "input" and body.get("kind") == "STATUS":
-            payload = body.get("payload") or {}
-            owner = _job_run(payload.get("job"), payload.get("run_number"))
-            if owner is not None:
-                status[body.get("index")] = owner
-        elif record.kind == "decision":
-            owner = status.get(body.get("index"))
-        else:
-            continue
+    return openings
+
+
+def record_owner(
+    offset: int, record: Record, status: dict[Any, tuple[str, int | None]]
+) -> RecordOwner | None:
+    """The `job_records` row of the record at `offset` of one append (`index_rows`), or None.
+    `status` holds the run each STATUS input of the append named, by its index, for its
+    decision."""
+    body = record.payload
+    if record.kind in ("dispatch", "outcome"):
+        owner = _job_run(body.get("job"), body.get("run_number"))
+    elif record.kind == "input" and body.get("kind") == "STATUS":
+        payload = body.get("payload") or {}
+        owner = _job_run(payload.get("job"), payload.get("run_number"))
         if owner is not None:
-            owners.append(RecordOwner(offset, *owner))
-    return openings, owners
+            status[body.get("index")] = owner
+    elif record.kind == "decision":
+        owner = status.get(body.get("index"))
+    else:
+        return None
+    return None if owner is None else RecordOwner(offset, *owner)
 
 
 def _job_run(job: object, run_number: object) -> tuple[str, int | None] | None:

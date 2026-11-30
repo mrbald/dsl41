@@ -784,6 +784,24 @@ wire shapes. The store sequence and admission index are different counters.
 An unknown store kind refuses by name. The event alphabet is also strict
 (DL-158); an unknown event cannot disappear from replay.
 
+**Prepare, commit, install** (DL-584). An append has three parts. The
+prepare takes the records in order, each over what the records before it in
+the batch leave: the record's check, the open table's fold, the position's
+fold, the wire projection and its encoded size, the history index row, and
+these readers of the replay and the restart: an input as its attempt and the
+event its kind names, a decision as its result with its fingerprint and the
+index and request of its input in the same append, a dispatch's run id, a
+segment's rev, instant and `woken` and `seeded` names, and an update intent's
+stop entries. A record whose content fails one refuses the whole batch
+(`AppendRefused`): nothing is written, the store's sequence does not move,
+and the open table, the position and the feeds are as they were. The
+refusal names the record, its place in the batch, the seq it would have
+taken and the step. It is an append fault and sets the failure latch
+(DL-563); any other exception leaves the append as it is. The commit is the
+store's one transaction. The install assigns what the prepare computed and
+fans the wire records out. Nothing in it reads a record's content; a
+subscriber's statechart error is the one fault it can meet.
+
 **Commit before effect.** The engine validates on a fork, applies to the live
 oracle, then commits input and decision before answering or dispatching effects.
 Each launch has its own durable `dispatch` before its task exists

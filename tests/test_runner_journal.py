@@ -134,7 +134,8 @@ def test_the_writer_refuses_a_record_this_binary_does_not_write(tmp_path: Path) 
     try:
         for record, message in refused:
             good = Record(T0, "engine", None, None, {"event": "started"})
-            with pytest.raises(EngineError, match=message):
+            # an append names the record, its seq and the step before the check's text (DL-584)
+            with pytest.raises(EngineError, match=message.removeprefix("^")):
                 journal.append(good, record)
         with pytest.raises(EngineError, match="engine record 'paused'"):
             journal.engine("paused", T0)
@@ -1226,7 +1227,7 @@ def test_plan_step_count_is_checked_at_write_read_and_snapshot(
             steps = record.payload["steps"] * count
             bad = replace(record, payload={**record.payload, "plan": plan, "steps": steps})
             before = journal.last_seq
-            with pytest.raises(EngineError, match=message):
+            with pytest.raises(EngineError, match=message.removeprefix("^")):
                 journal.append(bad)
             assert journal.last_seq == before
             with pytest.raises(EngineError, match=message):
