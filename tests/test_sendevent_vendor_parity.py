@@ -36,6 +36,14 @@ _GLOBALS_ESTATE = (
     "condition: v(G) = go | n(Z)\n"
 )
 
+#: G is declared and no job reads it, so a set or a delete of G starts nothing and the
+#: engine is quiet whenever a test stops it
+_QUIET_GLOBALS_ESTATE = (
+    "insert_global: G\nvalue: go\n\n"
+    "insert_job: Z\njob_type: c\ncommand: true\nmachine: localhost\n"
+    "condition: v(NEVER) = 1\n"
+)
+
 
 def _cli(*arguments: str) -> Any:
     return CliRunner().invoke(app, list(arguments))
@@ -184,12 +192,14 @@ def test_sem08_set_global_delete_removes_the_global_through_a_restart(short_root
 
 
 def test_sem08_a_deleted_globals_revision_never_matches_again(short_root: Path) -> None:
-    """SEM-08: a revision read before a delete never matches the global again. G is read at
-    revision 1 and deleted. After a restart from the shutdown snapshot it is still absent at
-    0, so `--expect 0` creates it, at revision 2; a request pinned to the revision read
-    before the delete is rejected, before and after a second restart. A replay of the journal
-    from genesis, which checks each decision's revisions, ends in the snapshot's rows."""
-    path = _estate(short_root, _GLOBALS_ESTATE)
+    """SEM-08: a positive revision read before a delete never matches the global again. G is
+    read at revision 1 and deleted. After a restart from the shutdown snapshot it is still
+    absent at 0, so `--expect 0` creates it, at revision 2; a request pinned to the revision
+    read before the delete is rejected, before and after a second restart. A replay of the
+    journal from genesis, which checks each decision's revisions, ends in the snapshot's
+    rows. No job reads G, so every stop finds the engine quiet and each revisions map is
+    exact."""
+    path = _estate(short_root, _QUIET_GLOBALS_ESTATE)
     socket = short_root / "run" / "control.sock"
     with cli_engine(path):
         assert _global(socket, "G")["state_rev"] == 1
@@ -220,8 +230,8 @@ def test_sem08_a_deleted_globals_revision_never_matches_again(short_root: Path) 
 def test_sem08_spaces_around_the_name_and_the_value_are_dropped(short_root: Path) -> None:
     """SEM-08: the vendor ignores leading and trailing spaces in `-G`, so the client drops
     them around the name and the value; a space inside the value is kept. `G= DELETE `
-    deletes."""
-    path = _estate(short_root, _GLOBALS_ESTATE)
+    deletes. No job reads G, so the stop finds the engine quiet."""
+    path = _estate(short_root, _QUIET_GLOBALS_ESTATE)
     socket = short_root / "run" / "control.sock"
     with cli_engine(path):
         _send(socket, "SET_GLOBAL", "-G", " X = x ")
