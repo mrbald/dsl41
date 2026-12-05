@@ -28,7 +28,7 @@ Under DL-448, reader-docs procedure and presentation defaults are SHOULD
 recommendations. This includes one reader or task per page, separate slices,
 brief and fact-sheet artifacts, their sequence, and checklist form. The
 responsible role may adapt them to the task and briefly record a material
-departure in the existing task or PR record; form alone needs no owner escalation.
+departure in the existing task record; form alone needs no owner escalation.
 Binding contracts, truthful source evidence, public hygiene, citation and anchor
 integrity, generated state-machine views, required independent review and gates,
 and publication authority remain requirements.
@@ -60,7 +60,7 @@ For repository documents, reuse the existing page that owns the reader's task (D
 Put action items in `TODO.md`. Put adopted rules and rationale in the decision log.
 Keep transient review, assessment and handoff reports outside checkouts.
 Create a page only for a distinct reader or task that no existing page serves.
-Give the reason in the task or PR record and add a navigation link.
+Give the reason in the task record and add a navigation link.
 This reuse and placement rule is binding; DL-448’s form discretion does not apply.
 
 ## 2. The reader gets what they need
@@ -125,7 +125,7 @@ This reuse and placement rule is binding; DL-448’s form discretion does not ap
   never from memory (the `reader-docs` and `spec-review` procedures).
 - A specification under `docs/` carries a `spec-review` stamp, and the gate
   reports when it is due again. A reader page, a card and a page under
-  `examples/` carry no stamp; their review is the pull request.
+  `examples/` carry no stamp; their review is the reviewer's pass.
 
 ## 6. Visuals
 

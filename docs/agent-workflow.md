@@ -7,19 +7,22 @@ Read the [shared contract](../CLAUDE.md) and the task's design contracts.
 This page leaves document-writing rules to [writing.md](writing.md) and
 CLI/TUI evidence limits to [cli-tui-qualification.md](cli-tui-qualification.md).
 Use [integration testing](integration-testing.md) to select, run and extend v2 regression coverage.
-The builder follows a settled approach. The engineer chooses the method for
-settled behavior. Neither role changes scope or policy.
-Read the [approved operating model](agents/operating-model.md) for authority, role limits and owner escalations.
+The builder builds from a design file that leaves nothing open. The engineer
+builds when the method is still open and returns a plan first. Neither changes a
+statement or an internal rule of the design file; if one is wrong, report it.
+Read [who decides what](agents/operating-model.md) for authority, role limits and owner escalations.
 
 ## Your task
 
 - Work in the assigned branch and worktree, within the brief's allowed paths.
   One writer owns each slice. Report missing requirements or needed rulings to
   the operator; do not dispatch a reviewer or another model yourself.
-- For a release item, plan first: before editing, return a plan of what changes
-  where, the tests and any contract or format change; build only after the
-  reviewer accepts it. Do only the one release item the brief quotes; report
-  anything else you notice instead of doing it (DL-458).
+- The builder builds straight from the design file. The engineer plans first:
+  before editing, it returns a plan of what changes where, the tests and any
+  contract or format change, and builds only after its reviewer accepts it.
+  For release work, do only the one release item the design file quotes; report anything else you
+  notice instead of doing it (DL-458). You may choose wording inside a ruling
+  unless the ruling fixes it.
 - Implement the brief and run the checks below. Report judgment calls, unmet
   requirements, changed paths, and exact check results to the operator.
   Read the finished changed sections whole before handoff. Reconcile affected
@@ -46,7 +49,7 @@ Read the [approved operating model](agents/operating-model.md) for authority, ro
   chart rows for what reaches a writer.
 - Identify the candidate by commit or file hash. The operator arranges review.
   Address all open findings in each rework round and return them to their raisers.
-  Wait for the operator's go-ahead if a round limit or shape note is due.
+  Stop and wait for the operator when a third round is due; the owner decides.
 - Do not commit, stage or push. The operator commits once the gates pass and
   independent review is accepted, and owns publication and the merge train.
 - After rewriting a document, run `uv run python scripts/doc_deps.py`, inspect
@@ -107,10 +110,10 @@ Commit attribution follows [Git workflow](agents/coordination.md#git-workflow).
 
 The implementer owns the checks and records their commands and results.
 The reviewer checks that evidence and the diff against the contract.
-The operator follows [coordination](agents/coordination.md#route-a-ruling) for
-disagreements. Before an operator check, consult
-[rule 35](agents/operating-model.md#limits-on-the-operator) and record the
-assignment or invalidated result that calls for the run. Attach its output to
+A disagreement on meaning goes to the owner through the operator, as
+[coordination](agents/coordination.md#bring-an-item-to-the-owner) says. Before an
+operator check, consult [the operator's limits](agents/operating-model.md#what-each-role-does-and-does-not-do)
+and record the assignment or invalidated result that calls for the run. Attach its output to
 the candidate's evidence for the reviewer. Repeat an affected check after a
 relevant edit.
 
@@ -122,8 +125,8 @@ it can be diagnosed as infrastructure. Route unexplained failures through
 [coordination](agents/coordination.md#workflow-rules).
 
 For performance work, record the baseline measurement and go-or-stop decision
-before building (rule 23). For a concurrency fix, construct the failing ordering
-and prove the fix handles it (rule 24). Use a deterministic check for the defect
+before building. For a concurrency fix, construct the failing ordering
+and prove the fix handles it. Use a deterministic check for the defect
 class; consecutive green runs are not an acceptance gate.
 
 A docs-only change touches only `README.md`, `CLAUDE.md`, `TODO.md`, `docs/**/*.md`,
@@ -254,7 +257,8 @@ in Chromium, WebKit and Firefox. A skipped suite is not validation.
 ## Handoff and rework
 
 Keep detailed evidence in the assigned scratch files. Send the operator the
-candidate identity, diffstat, judgment calls, unmet requirements and check results.
+candidate identity, diffstat, judgment calls, unmet requirements, check results
+and the path of the gate log.
 Do not describe a skipped or blocked check as passing.
 
 Resume the same implementation context for rework. Do not confirm acceptance of

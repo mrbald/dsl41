@@ -22,7 +22,7 @@ public hygiene, citation and anchor integrity, generated state-machine views,
 required independent review, gates or commit/merge authority. For a frozen
 contract, use `spec-review`; this skill cannot change its meaning. Where both
 procedures apply, `spec-review` governs section numbers, citation tokens and
-history. Role bindings and dispatch remain with the operator.
+history. Dispatch remains with the operator; the owner keeps the role bindings outside the repo.
 
 ## Audience and facts
 
@@ -50,7 +50,8 @@ Put warnings before the affected action, expose limits, and link the governing
 contract rather than copying its rule tables. Keep state-machine rows generated.
 
 The engineer may draft reader documentation; one page per run SHOULD be the
-usual scope. The boss rules on voice and the reviewer checks the diff. Separate
+usual scope. The reviewer checks the voice against writing.md and the diff; a
+dispute goes to the owner. On meaning, the designer proposes and the owner approves. Separate
 reader sections can serve a mixed audience when they make the task easier.
 
 If code and documented rules disagree, trace the applicable decision and report
@@ -71,10 +72,10 @@ as its intended reader and say whether the task can be completed. Review depth
 should match the change; a small correction need not reconstruct an unchanged
 page's entire fact sheet.
 
-Instruction-policy changes and restatements of frozen-contract use are semantic
-class under [review.md](../../../docs/agents/review.md#required-passes).
-Its required passes, finding dispositions and round limits remain binding.
-This skill grants no exemption from independent review or boss voice acceptance.
+Instruction-policy changes and restatements of frozen-contract use are reviewed
+under [review.md](../../../docs/agents/review.md#required-passes).
+Its required passes, answers and round limits remain binding.
+This skill grants no exemption from independent review or the owner's approval of meaning.
 
 ## Deliver
 

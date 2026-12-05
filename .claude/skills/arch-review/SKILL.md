@@ -1,6 +1,6 @@
 ---
 name: arch-review
-description: Review dsl41 for unnecessary conceptual complexity when the user requests an architecture review or scripts/arch_check.py reports one due. Covers concepts and ownership beyond the mechanical gate. Does not stamp or publish a review until the boss accepts it.
+description: Review dsl41 for unnecessary conceptual complexity when the user requests an architecture review or scripts/arch_check.py reports one due. Covers concepts and ownership beyond the mechanical gate. Does not stamp or publish a review until it is accepted. A reviewer from another vendor checks it against these steps, then the owner accepts it.
 ---
 
 # Architecture review (DL-75)
@@ -60,11 +60,13 @@ re-found every review.
 
 ## Close it out
 
-The review itself is read-only. Give its findings to the boss before recording
+The review itself is read-only. A reviewer from another vendor than the one that
+ran the review checks it against this skill's steps; then give its findings to the
+owner, who accepts the review and approves what to act on, before recording
 completion. A partial review or a review of only a proposal does not reset the
 architecture baseline.
 
-After the boss accepts a complete review, stamp the reviewed commit so the gate
+After the owner accepts a complete review, stamp the reviewed commit so the gate
 measures drift from it. First check for an existing stamp:
 
 ```sh

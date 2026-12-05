@@ -98,8 +98,8 @@ The [semantic switch registry](runner-design.md#8a-semantic-switches)
 also includes documented alternatives and deliberate dsl41 defaults.
 Record the complete effective configuration, timezone map and calendar
 inputs. Exercise each relevant switch value. Do not invent a switch for
-Q6, Q13, Q14 or Q17. A live-probe result needs a boss ruling before it
-changes an expectation.
+Q6, Q13, Q14 or Q17. A live-probe result needs a ruling before it
+changes an expectation: the designer proposes and the owner approves.
 
 ## 3. Choose the lane that exercises the boundary
 
@@ -196,7 +196,8 @@ belong to a lane that does not run them.
    runs, and records a fix and owner for failures. The operator
    verifies the schedule actor's native failure notifications and receipt when
    a workflow is first scheduled.
-   The boss resolves semantic disputes, exceptions and tolerance changes. Preserve a
+   Semantic disputes, exceptions and tolerance changes go to the owner: the
+   designer proposes and the owner approves. Preserve a
    failed run; a green rerun does not explain it.
 
 Missing prerequisites and failed builds must fail a scheduled rehearsal.
@@ -215,7 +216,7 @@ Track these states separately for each assertion and target tuple:
 | Implemented | A reachable test or scenario with an independently pinned expectation; comparator-only rows identify that limit |
 | Scheduled | A workflow trigger and selected lane actually include that assertion; record the candidate workflow and selected assertion |
 | Executed | A run ID or retained local record identifies the exact candidate, inputs, environment, selected assertion and exit; a skip is not execution |
-| Qualified | The boss accepts the executed evidence for a named release, environment and scope; the owner approves a tag/release |
+| Qualified | A reviewer checks the executed evidence for a named release, environment and scope; the owner approves a tag/release |
 
 An inventory disposition describes preservation, not qualification.
 `kept` preserves the check at its old path, `ported` names a tested v2 replacement,

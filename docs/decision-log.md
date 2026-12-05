@@ -24099,6 +24099,7 @@ relitigate an entry; append a new one.
   use both vendors" means, for review, Opus and Astra in the semantic class. DL-262's REVISIT is
   not discharged: these counts do not compare reviewers per slice on one population. DL-262's
   round cap and `xhigh`/`high` round efforts stand.
+  SUPERSEDED BY DL-587: one review by another vendor; the owner keeps the seat table.
 - DL-396 A detached launch names how it gets its supervisor: attach or spawn (2026-10-25;
   src/dsl41/runner_adapters.py, runner_startup.py, cli_run.py, cli_estate.py, cli_common.py;
   examples/nightbank/deploy/dsl41-launch; docs/deployment-runbook.md, supervisor-protocol.md,
@@ -24382,6 +24383,7 @@ relitigate an entry; append a new one.
   review is the pull request); reproducing the standard's text (it
   is ISO's; the principles are enough); one index page per document kind (the reader's
   question is "which track", not "which kind").
+  SUPERSEDED IN PART BY DL-587: the reviewer checks voice; meaning is the owner's.
 - DL-406 docs/writing.md states the project's own reader rules and names no standard;
   eight rules are added (2026-10-26; owner ruling; docs/writing.md,
   .claude/skills/reader-docs/SKILL.md)
@@ -25252,6 +25254,7 @@ relitigate an entry; append a new one.
   stated-limit option counts the raiser's review rounds; the owner hand-off gains the shape note
   before it and the fresh review after it. REJECTED: a higher cap (more rounds of the same shape); a
   cap per change that ends review while fixes are unread.
+  SUPERSEDED BY DL-587: a third round stops the change for the owner.
 - DL-431 The process cookie and the leak rule: a process left behind when the command exits is a
   leak, terminated by default (2026-10-31; owner, after 2b wiring's nine rework rounds on
   identity; 2c). THE GAP. DL-429 proves only the leader: a dead leader with live members is held;
@@ -25512,6 +25515,7 @@ relitigate an entry; append a new one.
   the owner approves tagging or releasing. During the transition, the stricter of the model
   and the guides applies, standing owner instructions keep applying, and summarized guides
   and decisions retain their exact terms. A later slice reconciles the guides.
+  SUPERSEDED BY DL-587: the operating model of owner, designer and operator.
 
 - DL-441 Rehearsals run on code PRs and nightly with isolated local lanes
   (2026-11-02; owner ruling; .github/workflows/ci.yml, workflow-examples.yml,
@@ -25557,6 +25561,7 @@ relitigate an entry; append a new one.
   operator rebase the next branch after the tip merges. It retires the train's automatic
   decision-log tail-append and derived-index conflict resolution in production. No earlier
   decision-log entry is superseded in full; DL-415's other requirements and rules 33-35 stand.
+  SUPERSEDED IN PART BY DL-587: a conflict the implementer cannot resolve goes to the owner.
 
 - DL-443 Genesis requires absence of surviving runtime evidence
   (2026-11-02; boss ruling on incomplete restore; G-restore; cli_run.py)
@@ -25710,6 +25715,7 @@ relitigate an entry; append a new one.
   Review should establish a useful, accurate document without unnecessary ceremony.
   THE BOUNDARY. This is a standing reader-docs policy, not a waiver of runtime contracts
   or a release authorization. Frozen-contract review keeps its separate requirements.
+  SUPERSEDED IN PART BY DL-587: voice and meaning as DL-587 states.
 - DL-457 Repairs after a failed gate count as rework; only the owner expands scope (2026-11-04;
   owner ruling; docs/agents/operating-model.md, docs/agents/coordination.md, docs/agents/review.md)
   THE GAP. A failed required gate was repaired in pass after pass outside DL-430's counts,
@@ -25736,6 +25742,7 @@ relitigate an entry; append a new one.
   DL-430's shape note, fresh final review, owner hand-offs and stated limits are otherwise
   unchanged. Local edit-test loops before hand-in are not rework. No budget or dispatch
   approval is added.
+  SUPERSEDED IN PART BY DL-587: no repair-plan review; only the owner sets scope.
 - DL-458 Release work follows owner items one by one; release items are planned first
   (2026-11-04; owner ruling; docs/agents/operating-model.md, docs/agents/coordination.md,
   docs/agents/review.md, docs/agent-workflow.md, TODO.md)
@@ -25753,6 +25760,7 @@ relitigate an entry; append a new one.
   THE BOUNDARY. DL-457's rework counts and shape note are unchanged. Known-bugs lines and
   other maintenance work keep their existing rules. Merged preparation code stays and is
   wired item by item.
+  SUPERSEDED IN PART BY DL-587: the builder needs no plan; one design file per item.
 - DL-459 Job control socket environment (2026-11-04; owner ruling;
   runner.py, runner_environment.py, cli_run.py, cli_control.py, wrapper-protocol.md)
   THE RULE. Every job receives DSL41_SOCKET as the absolute path of its engine's control
@@ -26561,6 +26569,7 @@ relitigate an entry; append a new one.
   which L025 refuses; its brief had asked for probes over readings. Tests on hand-built
   state had kept an unreached refusal tree and a provisional verdict alive until FEAT-9's
   first two slices removed them.
+  SUPERSEDED IN PART BY DL-587: the designer states the reading in the design file.
 - DL-492 The engine's shell, site profile, default stream mode and a job's `ulimit` take
   effect on the launch (2026-11-12; owner "keep the path and activate it with tests",
   operator rulings; closes FEAT-30; narrows DL-466 and DL-460; runner_adapters.py,
@@ -29032,3 +29041,39 @@ relitigate an entry; append a new one.
   WHAT IT IS NOT. No reply from the wrapper, no additional wrapper record, no state, no timer.
   Not the group: a negative number is refused. No three-second spacing, no SENDSIGFAIL alarm.
   A rehearsal refuses it. The TUI console does not offer it. Q19a-c hold the open vendor facts.
+- DL-587 An owner, a designer and an operator replace the boss and the advisor; one review by
+  another vendor answers each statement of a design file (2026-12-05; owner approval;
+  docs/agents/operating-model.md, design.md, review.md, coordination.md;
+  docs/agent-workflow.md; CLAUDE.md; .claude/skills/)
+  THE RULE. The roles are owner, designer, operator, builder, engineer and reviewer. The
+  designer writes one design file with the owner: what the change must do, the statements a
+  reviewer tries to prove false, the internal rules the build keeps, the paths that may change,
+  and who builds. The owner approves it in words. In the cases operating-model.md lists, a
+  reviewer of another vendor attacks the design first. The operator starts from the approved
+  file, dispatches, passes paths, checks facts, commits and merges; it makes no rulings and
+  writes no code. The builder builds a design that leaves nothing open; the engineer returns a
+  plan first, which its reviewer checks. A plan or code is checked by a reviewer whose model
+  comes from a vendor other than its maker's. The reviewer answers each statement and rule:
+  proven false, not proven false, or could not check. Could not check blocks the merge, and so
+  does a marked note until the owner decides. A round is each return to the builder or the
+  engineer after hand-in, for a finding or a failed gate; a third round stops for the owner,
+  who approves further rounds one at a time. A pass is accepted when its reviewer's answers
+  are all not proven false. Where an older entry sends a ruling to the boss or the advisor,
+  the designer proposes and the owner approves. Guides and skills name roles; the owner keeps
+  the seat table outside the repo. With no reviewer of the other vendor, the work waits.
+  GIVEN UP. A plan review before every release-item build: the builder builds a settled item
+  without one. A second code review of every semantic change: the design's reviewer also reads
+  the code in cases 1 to 5 and 7 when the builder built it, and only the design in case 6.
+  Other rules of the old model that the new page and guides do not carry are dropped; the old
+  text stays in git at a7bc3fe.
+  THE REASON. The boss both defined done and accepted the passes, and the operator both
+  applied the rules and judged their spirit. A maker does not judge its work, and a decider does
+  not do the work. The statements give each review the same target.
+  REJECTED. A boss seat held by a model: its rulings reached the owner anyway. Keeping the
+  advisor: a hard ruling goes to the owner on the designer's proposal.
+  SUPERSEDES. DL-395, DL-430 and DL-440 whole. In part: DL-186 and DL-262 (the boss, review
+  by class, the advisor), DL-405 and DL-448 (voice rulings, the named reviewer), DL-442 (the
+  boss), DL-457 (the repair-plan review, the boss on scope), DL-458 (the plan first, the boss
+  spec), DL-491 (the operator's reading before dispatch). DL-206's gates, DL-470, DL-513,
+  DL-515, DL-517 and the rest of DL-457 and DL-458 stand.
+  REVISIT. Two weeks after the merge, from the pull-request records.

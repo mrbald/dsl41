@@ -8,19 +8,20 @@ Do not re-derive settled decisions.
 
 Every dispatch brief starts with `Role: <role>` from the table below.
 Use the assigned role, not the model name. An interactive session without an
-assigned role starts as operator. The owner or boss may assign a different role.
-Read this shared file, your role guide, and the contracts needed for the task.
+assigned role starts as operator. The owner may assign a different role.
+Read this shared file, [who decides what](docs/agents/operating-model.md), your
+role guide, and the contracts needed for the task.
 Other role guides are loaded only when the task needs them.
 
 | Role | Read next |
 | --- | --- |
-| operator or boss | [Coordination](docs/agents/coordination.md) |
+| designer | [Write a design file](docs/agents/design.md) |
+| operator | [Coordination](docs/agents/coordination.md) |
 | builder or engineer | [Implementation and verification](docs/agent-workflow.md) |
 | reviewer | [Independent review](docs/agents/review.md) |
-| advisor | [Bounded advice](docs/agents/advice.md) |
 
-The coordination guide owns the role-to-model table and the standing delegation
-policy. Builders, engineers, reviewers and advisors do not dispatch other agents
+The owner keeps the seat table, which model and stand-in fill each role, outside
+the repo. Builders, engineers and reviewers do not dispatch other agents
 unless their brief assigns that duty. Role routing does not waive task contracts,
 required verification or independent acceptance.
 

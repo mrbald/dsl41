@@ -57,7 +57,7 @@ implementation. A site may adapt and repackage them for its Python runtime requi
 
 **Maintainer**: contribute code or documents, or run an agent that does.
 
-1. [CLAUDE.md](CLAUDE.md) - role and task routes; [docs/agent-workflow.md](docs/agent-workflow.md) - setup, required checks and implementation handoff; [role guides](docs/agents/coordination.md) - coordination and links to the builder, reviewer and advisor duties
+1. [CLAUDE.md](CLAUDE.md) - role and task routes; [docs/agent-workflow.md](docs/agent-workflow.md) - setup, required checks and implementation handoff; [role guides](docs/agents/operating-model.md) - who decides what, and the designer, operator, builder and reviewer guides
 2. [docs/writing.md](docs/writing.md) - reader rules; [docs/cli-tui-qualification.md](docs/cli-tui-qualification.md) - source, installed and display evidence and its limits; listing checks does not establish a passing qualification run
 3. [docs/live-instance-runbook.md](docs/live-instance-runbook.md) - probe a live AutoSys instance to settle an open semantic question
 4. [docs/citation-index.md](docs/citation-index.md) - resolve reference tokens, including excluded namespaces, or register a namespace

@@ -1,6 +1,6 @@
 ---
 name: spec-review
-description: Rewrite one specification under docs/ so it states the present design only, in plain dry English, and reconcile it with the code. Use when the user asks for a spec review or scripts/arch_check.py reports one due. Takes the document path. Does not stamp a document until the boss accepts the pass.
+description: Rewrite one specification under docs/ so it states the present design only, in plain dry English, and reconcile it with the code. Use when the user asks for a spec review or scripts/arch_check.py reports one due. Takes the document path. Does not stamp a document until the pass is accepted. A reviewer from another vendor checks it against these steps, then the owner accepts it.
 ---
 
 # Specification review (DL-225)
@@ -90,10 +90,12 @@ Then a fresh adversarial review of the new text against the code, by the
 reviewer seat, which writes its findings to a scratch file and reports a
 ranked table. It hunts, in this order: false claims against the code,
 present facts dropped, history that survived, broken links or section
-references. A frozen contract is semantic class under `docs/agents/review.md`
-"Required passes", which sets additional passes and fallbacks. Rule on
-every finding before commit; follow `docs/agents/review.md` "Review rounds"
-for the caps and escalation.
+references. `docs/agents/review.md` "Required passes" sets who reviews. A
+finding proven false is fixed before commit. A disagreement between code and
+document is a ruling: the designer proposes and the owner approves. Follow
+`docs/agents/review.md` "Review rounds" for the round count and escalation.
+The pass is accepted when a reviewer from another vendor than the one that ran
+it has checked it against this skill's steps and the owner accepts it.
 
 ## Step 5: delivery and stamp
 
@@ -101,9 +103,9 @@ One document per PR, on a branch named `spec/<stem>`. The PR body carries
 the reconciliation findings. Merge through
 [coordination's Git workflow](../../../docs/agents/coordination.md#git-workflow).
 A pass that changes nothing has no PR: report the fact sheet's result and the
-reconciliation findings, and stamp once the boss accepts.
+reconciliation findings, and stamp once the pass is accepted.
 
-After the boss accepts the pass, and the PR if there is one is merged,
+After the pass is accepted, and the PR if there is one is merged,
 stamp `main`. Never stamp a branch commit: the gate measures drift from
 the stamp, and a branch commit is not on main's line. First bring main up
 to date and check for an existing stamp:

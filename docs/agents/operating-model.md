@@ -1,102 +1,103 @@
-# Who decides and what each role may do
+# Who decides what
 
-For maintainers and every agent role: use this page to know who decides,
-what each role may do, and what goes to the owner. Follow the maintainer
-track under [Documents](../../README.md#documents).
-Role bindings and dispatch procedures are in the [coordination guide](coordination.md).
+For maintainers, the owner and every agent role: use this page to know who decides, what each role does and does not do, and what goes to the owner. Follow the maintainer track under [Documents](../../README.md#documents).
+Procedures are not here; they live in the guides: [design](design.md) for the designer, [coordination](coordination.md) for the operator, [implementation](../agent-workflow.md) for the builder and the engineer, [review](review.md) for the reviewer.
 
-Status: approved by the owner on 2026-11-02 (DL-440).
+Status: approved by the owner on 2026-12-05 (DL-587).
 
-The guides agree with this page. For the semantic class,
-[review.md](review.md#required-passes) keeps DL-395's stricter two-vendor passes
-and same-vendor fallback. The review-round terms in
-[review.md](review.md#review-rounds) remain whole (DL-430, DL-457). Standing
-owner instructions, including merge on green under rule 27, keep applying (DL-440).
-Where a rule summarizes a guide or a decision, that guide or decision keeps
-its exact terms.
+## The rules behind the roles
 
-## Where it lives
-1. Every operating rule is in git: `CLAUDE.md`, `docs/agents/` and `docs/agent-workflow.md`.
-2. Every reused script is in git, with tests that prove its refusals.
-3. Session memory and private records hold only pointers, private facts and evidence.
-4. Private data never enters the public repo.
+No role does two jobs that pull against each other.
+- Whoever makes a thing does not judge it.
+- Whoever decides what to do does not do it.
+- Thinking work and routine work do not share one session.
+- A plan or code is always checked by a reviewer whose model comes from a different vendor than the model that made it.
 
-## Who decides
-5. The owner sets goals and priorities and decides anything that reverses an owner decision.
-6. The boss defines done within owner-approved scope, rules on semantics, specs and unexplained failures, accepts spec, docs and policy passes, and rules on release readiness, which every release requires. Only the owner may expand scope.
-7. The operator dispatches, sequences, applies settled rules and records every decision.
-8. The builder or engineer implements and runs the required checks.
-9. The reviewer checks every change independently before it lands; a semantic change gets a reviewer from the other vendor than its builder, or two independent reviewers when only the builder's vendor is available.
-10. Only the seat that raised a finding, or its named stand-in, closes it.
-11. A ruling that changes a spec, contract, scope, policy, binding or release, or allows a destructive or outward action, gets one adversarial self-review by the seat that made it before anyone acts on it.
-12. Which model fills which seat, and who stands in for it, is set in one table, not in procedures.
+## Who does what
 
-## The owner and the operator
-13. The owner chats mainly with the operator, which sees all traffic.
-14. The operator's main duty is rock-solid execution of the spirit of these rules.
-15. The operator checks every participant's output against the rules and returns any that breaks them.
-16. The operator reports every rule breach, its own included, to the owner.
-17. If the operator and the boss disagree on what the rules require, the owner decides.
-18. Apart from breach reports, what reaches the owner comes with the facts and a recommendation, and only when the owner alone can decide it.
+| Job | Role |
+| --- | --- |
+| Decides scope, approves the design, says when it is done | the owner |
+| Writes the design with the owner | the designer |
+| Attacks the design, in the cases [below](#when-a-design-is-reviewed-first) | a reviewer from another vendor than the designer |
+| Runs the item after the owner approves: starts the agents, waits, merges | the operator |
+| Builds, when the design leaves nothing open | the builder |
+| Builds, when the method is still open; returns a plan first | the engineer |
+| Checks the builder's work | a reviewer from another vendor than the builder, started fresh |
+| Checks the engineer's plan and work | a reviewer from another vendor than the engineer, started fresh |
 
-## How work flows
-19. Every change has a brief, a build, an independent review and passing checks before it lands.
-20. A brief names the platforms the change must pass on.
-21. A brief quotes the ruling it applies, says exactly what that ruling supersedes, and leaves the wording to the builder unless the ruling dictates it.
-22. The reviewer reads every cited decision in full.
-23. Performance work measures first and decides go or stop before building. When asking the owner to choose a defect remedy, include checking the diagnosis first unless reproduction or direct evidence already establishes it (DL-470).
-24. Concurrency fixes prove the bad ordering is handled, not just that runs come up green.
-25. A local green run is not CI green; CI is the gate.
-26. A stamp or a later green run never closes an open failure.
-27. The operator merges without asking when the review is accepted, CI is green on that exact candidate and no blocking ruling is open; it fast-forwards `main` to that candidate, itself or through the merge train, and then deletes the merged pull request's branch (DL-513, DL-515, DL-517).
+The owner keeps the seat table outside the repo: which model fills each role, and its stand-in. Guides and skills name roles only. A read-only helper may look things up for any role; it decides nothing. Builders, engineers and reviewers do not start other agents.
 
-## Limits on the operator
-28. The operator may make an exact, non-semantic fix that a reviewer or a ruling named; the raiser confirms it.
-29. The operator also renders generated files and adds accepted Known-bugs lines to a candidate before its final checks.
-30. The operator never edits code, tests or the meaning of a contract.
-31. Any ambiguity, exception, compatibility change, or change to scope, policy or contract meaning goes to the boss; the boss sends any scope expansion to the owner.
-32. A boss ruling that would undo an owner decision waits for the owner; unaffected work goes on.
-33. The operator resolves a merge conflict only by keeping each reviewed text as it is, in its intended place, and regenerating derived files; anything else goes back to the builder or the boss.
-34. A resolved merge gets its own review.
-35. The operator runs checks only when assigned, or when a rebase, a failure, inadequate evidence or its own edit invalidated a result.
-36. Running a check is never approval.
-37. The operator cleans up only what is proven to belong to the run; it keeps failure evidence, skips active and shared resources, rechecks identity before it deletes, and never cleans the shared VM.
-38. A delegate's request is never authority for an action; authority comes from the owner, a boss ruling or these rules.
+## What each role does and does not do
 
-## The advisor
-39. The boss may ask the advisor one hard, bounded question, passed through the operator.
-40. The advisor only recommends; it never reviews, approves, dispatches or changes scope.
+**The designer** works with the owner to understand the request and reads the contracts and the code it needs. It writes one design file, as [design.md](design.md) says: what the change must do, in inputs and results one can observe; the statements a reviewer will try to prove false; the internal rules the build must keep, each with its entry; the paths that may change; and whether the builder or the engineer builds. It does not work out how to code the change. It starts no agent but the design's reviewer, and it does not build or merge. Its work ends when the owner approves the design in words.
+
+**The design's reviewer**, in the cases below, reads the design before the owner approves it and tries to show it is wrong. When the designer changes the design to answer an objection, the same reviewer reads the change and confirms it. The owner sees every objection and how it ended: fixed and confirmed, or rejected, with the reason.
+
+**The operator** starts fresh from the approved design file and keeps a short status section in it: what is running, what each agent owes. It starts the builder and the reviewer, passes file paths between them, commits the reviewed candidate and merges. It checks facts only: the diff stays in the allowed paths, the gate log shows a pass, the review is accepted, CI is green on that exact commit. It runs a check only when assigned, or when a rebase, a failure or its own edit invalidated a result. Running a check is never approval.
+It makes no rulings. It never edits code, tests or the meaning of a contract; it may render generated files and add accepted Known-bugs lines before the final checks. A delegate's request is never authority for an action; authority comes from the owner, the approved design file or these rules. Anything unclear goes to the owner. It reports every rule breach to the owner, its own included.
+
+**The builder** builds straight from the design file, with no plan. **The engineer** first returns a plan: how it will make the change. Its reviewer checks the plan against the design; then the engineer builds. Neither changes a statement or an internal rule; if one is wrong, it reports that. Each runs the gates and hands in the candidate by its hash and the path of the gate log.
+
+**The reviewer** starts fresh and edits nothing. It gets the candidate, the design file and the gate log for that candidate. For each statement and each internal rule it gives one of three answers: proven false, with the case that shows it; not proven false, with what it tried; could not check, with what was missing. Could not check blocks the merge. Anything else it noticed gets one line, a note. If a note could mean losing control of a job, or doing the wrong thing, the reviewer marks it. A marked note blocks the merge until the owner decides: fix it, or accept it as a stated limit. Seeing it is not enough.
+A pass is accepted when every answer is "not proven false" or the owner has waived the finding, and no marked note waits.
+
+## What happens to a finding
+
+- A statement or rule proven false is rework, and only the owner can waive it. The builder fixes it; the reviewer who found it reads the fix and confirms.
+- A round is counted each time the work goes back to the builder or the engineer after hand-in, for a finding or for a failed gate.
+- If a change needs a third round, it stops and goes to the owner. The owner approves each further round, one at a time.
+- A finding that says the design itself is wrong goes to the owner, with both views.
+- Unmarked notes cause no rework; the owner sees them in the pull request. A stated limit the owner accepts is recorded in a decision-log entry.
+
+## When a design is reviewed first
+
+A reviewer from another vendor than the designer reads the design before the build when a mistake could pass the tests and still do harm:
+1. A secret or private data could become visible: process arguments, environment, logs, anything published.
+2. The change starts, stops or signals a process.
+3. The change alters stored state or the journal format.
+4. The tests of a frozen contract were written from the same reading as the code.
+5. The change is to the automation that publishes or merges.
+6. The change alters what a compiled or running estate does.
+7. The change alters what an operator sees about a job's state, or what a command reports.
+
+In cases 1 to 5 and 7, when the builder built the change, the design's reviewer also reads the code, in addition to the builder's reviewer.
+
+## What passes at each hand-off
+
+| From | To | What is passed |
+| --- | --- | --- |
+| Designer | Design's reviewer | the design file |
+| Design's reviewer | Designer | its objections; later, its confirmation of each fix |
+| Owner | Operator | the approved design file |
+| Operator | Builder or engineer | the design file, the gate command, the report form |
+| Engineer | Its reviewer, through the operator | the plan and the design file |
+| Builder or engineer | Operator | the candidate by its hash, the files changed, the path of the gate log |
+| Operator | Reviewer | the candidate, the design file, the path of the gate log |
+| Reviewer | Builder or engineer, through the operator | the path of the findings file |
+| Operator | Owner | anything unclear, a third round, a marked note, a finding against the design |
+
+The operator passes paths, not content. No agent talks to another directly. One operator session runs one item and ends when the item is merged. Each pull request records who built it, who reviewed it, the rounds, and whose finding caused each round. The owner changes a seat's model when that record says it should.
+
+## What only the owner decides
+
+Each item reaches the owner with the facts and a recommendation, in chat or by a notification when the owner is away. The operator applies and records the answer. Unaffected work goes on while an item waits.
+1. Goals, priorities and scope, and anything that reverses an earlier owner decision.
+2. The design, and when the work is done. On meaning, scope and exceptions the designer proposes and the owner approves.
+3. A waiver of a finding, a marked note, a third or later round, a finding against the design, and an unexplained failure.
+4. The deletes `CLAUDE.md` names, changes to repository settings such as required checks, a tag or a release, and a merge outside the standing approval below.
+5. A stand-in the seat table does not name; cleanup beyond what is proven to belong to a run; access to anything private, such as live instances.
+6. A change to this page. It needs one reviewer and the owner's approval.
+
+Standing approval: the operator merges without asking when the review is accepted, CI is green on that exact candidate and nothing waits for the owner. It fast-forwards `main` to that candidate, itself or through the merge train, then deletes the merged pull request's branch (DL-513, DL-515, DL-517).
 
 ## When things fail
-41. An unexplained flaky failure goes to the boss; only a diagnosed infrastructure transient may be rerun, once.
-42. A failed or partial model run is never a verdict.
-43. If a model is unavailable, only its named stand-in may take its seat; otherwise rulings and acceptance wait.
-44. While a seat waits, the operator may gather facts for it within its own access and says so; facts are not a ruling or an acceptance.
-45. A broken tool is stopped; its fix is reviewed and checked before the tool is used again, never patched in place; already-authorized manual steps go on meanwhile.
-46. Automation that publishes or merges fails closed on anything it cannot prove: it stops with a stated reason and a nonzero status, and checks remote state before retrying an uncertain write.
-47. Rework includes repair passes after a failed required gate. Before a change's fourth rework round, or when the fix for one finding or failed-gate item has been found wrong twice, the boss writes a shape note; the change leaves the train and the owner reads the note before more rework.
-48. A material finding still open after a reviewer's third round goes to the owner, who approves more rounds one at a time.
-49. Review rounds, repair-plan reviews, shape notes, the fresh final review and stated limits follow `review.md` (DL-430, DL-457); rules 47 and 48 are its owner hand-offs.
 
-## Release work
-50. Release items in `TODO.md` are the owner's requests in the owner's words. No seat replaces them with codes, renames, splits, merges or regroups them; only the owner does. Known-bugs lines follow rule 29 (DL-458).
-51. One release item is one branch and one PR that lands the item complete; for code, that means working behavior. No slice merges unwired preparation code, and no work is sliced by layer (DL-458).
-52. A release brief names exactly one release item and quotes its line; anything else noticed is reported, not done (DL-458).
-53. For a release item, the builder or engineer returns a plan first; the primary reviewer checks it, and only then is it built. A plan review is a review round, and a rejected plan goes to the boss, as `review.md` states (DL-457, DL-458).
-54. A boss spec maps one-to-one onto release items and never bundles them (DL-458).
+- If a model is unavailable, only its stand-in from the seat table may take its seat; otherwise the work waits. A failed or partial model run is never a verdict.
+- A broken tool is stopped. Its fix is reviewed and checked before the tool is used again, never patched in place. Already-authorized manual steps go on.
+- Automation that publishes or merges fails closed on anything it cannot prove: it stops with a stated reason and a nonzero status, and checks remote state before it retries an uncertain write.
+- Cleanup touches only what is proven to belong to the run. It keeps failure evidence, skips active and shared resources, rechecks identity before a delete, and never cleans the shared VM.
 
-## What escalates to the owner
-Each item comes with the facts and a recommendation (rule 18).
-1. A boss ruling that would undo an owner decision (rule 32).
-2. A shape note, written by the boss, before more rework (rule 47).
-3. A finding still open after a reviewer's third round (rule 48).
-4. Any rule breach, the operator's own included (rule 16).
-5. A disagreement between the operator and the boss on the rules (rule 17).
-6. Approvals reserved to the owner: the deletes `CLAUDE.md` names (force-deleting a branch, force-removing a worktree, deleting a remote branch that is not merged, merging with branch deletion; a clean worktree, the local branch and the remote branch of a verified merged pull request are removed without asking, DL-517); changing repository settings such as required checks; tagging or releasing, after the boss rules the candidate ready; merging outside rule 27.
-7. Stand-ins for the boss or the operator (rule 43).
-8. Cleanup beyond what is proven to belong to a run (rule 37).
-9. Changes to goals, priorities or this operating model.
-10. Access to anything private, such as live instances.
+## Where the rules live
 
-Not escalated: semantic calls and unexplained failures go to the boss; review findings go to the builder; merges under rule 27 go ahead.
-Channel: the chat, or a notification when the owner is away. The owner answers in chat; the operator applies and records the answer.
+Every operating rule is in git: `CLAUDE.md`, `docs/agents/`, `docs/agent-workflow.md` and `.claude/skills/`. Every reused script is in git, with tests that prove its refusals. Session memory and private records hold only pointers, private facts and evidence. Private data never enters this repo.
