@@ -1,6 +1,6 @@
 #!/bin/sh
 # Run one Codex peer pass over BRIEF and keep its thread id and last message.
-# Usage: scripts/peer.sh MODEL BRIEF OUT SECONDS [--resume THREAD] [--effort LEVEL]
+# Usage: scripts/peer.sh MODEL BRIEF OUT SECONDS --effort LEVEL [--resume THREAD]
 #        [--sandbox MODE]
 # Writes OUT.jsonl, OUT.err, OUT.thread and OUT.md. Run from inside a git repo.
 # MODE is a Codex sandbox mode, or `containers`: workspace writes plus network, so podman,
@@ -15,7 +15,7 @@
 #      message.
 set -u
 
-usage='usage: scripts/peer.sh MODEL BRIEF OUT SECONDS [--resume THREAD] [--effort LEVEL] [--sandbox MODE]'
+usage='usage: scripts/peer.sh MODEL BRIEF OUT SECONDS --effort LEVEL [--resume THREAD] [--sandbox MODE]'
 
 [ $# -ge 4 ] || { echo "$usage" >&2; exit 64; }
 MODEL=$1
@@ -38,9 +38,9 @@ while [ $# -gt 0 ]; do
     shift 2
 done
 
-if [ -z "$EFFORT" ]; then
-    if [ -n "$RESUME" ]; then EFFORT=high; else EFFORT=xhigh; fi
-fi
+# DL-588: every call, first or resumed, states the effort of its seat; the wrapper has no
+# default effort.
+[ -n "$EFFORT" ] || { echo "peer.sh: give --effort LEVEL; there is no default." >&2; exit 64; }
 
 case "$SECONDS_LIMIT" in
 '' | *[!0-9]*) echo "peer.sh: SECONDS must be a whole number." >&2; exit 64 ;;

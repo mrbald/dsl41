@@ -590,7 +590,7 @@ class Train:
         detail = (
             f"implementer: cd {shlex.quote(str(path))}; git fetch {shlex.quote(self.remote)}; "
             f"git rebase --autostash {shlex.quote(f'{self.remote}/{self.base}')}; "
-            "resolve or escalate to the boss; run git diff --check and, for Markdown, "
+            "resolve or report to the operator; run git diff --check and, for Markdown, "
             "uv run pytest -q tests/test_docs_hygiene.py; inspect git diff --name-only "
             "--diff-filter=U at each conflicting commit, resolve and git add -- each resolved path; "
             "git diff --cached --check; git rebase --continue; repeat for every conflict. "

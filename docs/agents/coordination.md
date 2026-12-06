@@ -306,7 +306,7 @@ Record the selection and any returned-identity gap, as Client setup says.
 Brief it for targeted probes of the change under review.
 It runs no full test suite unless the brief asks.
 For rework, pass `--resume THREAD` using the thread ID written by the wrapper.
-Keep passing the bound effort explicitly; the wrapper's defaults are not role bindings.
+Keep passing the bound effort explicitly; the wrapper refuses a call without `--effort`.
 Keep existing permission controls. Do not bypass them to make a peer run succeed.
 
 For a Codex builder or engineer, put the complete brief in a scratch file:

@@ -80,14 +80,14 @@ def test_extract_takes_the_resumed_thread_when_the_stream_names_none(tmp_path: P
 
 
 def test_peer_refuses_too_few_arguments(tmp_path: Path) -> None:
-    done = peer(tmp_path, "m", "brief")
+    done = peer(tmp_path, "m", "--effort", "high")
     assert done.returncode == 64 and "usage:" in done.stderr
 
 
 def test_peer_refuses_a_brief_without_the_no_other_model_line(tmp_path: Path) -> None:
     brief = tmp_path / "brief.md"
     brief.write_text("Review the diff.\n", encoding="utf-8")
-    done = peer(tmp_path, "m", str(brief), str(tmp_path / "out"), "60")
+    done = peer(tmp_path, "m", str(brief), str(tmp_path / "out"), "60", "--effort", "high")
     assert done.returncode == 64 and "call no other model" in done.stderr
 
 
@@ -97,15 +97,23 @@ def test_peer_refuses_outside_a_git_repo(tmp_path: Path) -> None:
     work = tmp_path / "plain"
     work.mkdir()
     env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(tmp_path)}
-    done = peer(work, "m", str(brief), str(tmp_path / "out"), "60", env=env)
+    done = peer(work, "m", str(brief), str(tmp_path / "out"), "60", "--effort", "high", env=env)
     assert done.returncode == 65 and "git repo" in done.stderr
 
 
 def test_peer_refuses_a_zero_time_limit(tmp_path: Path) -> None:
     brief = tmp_path / "brief.md"
     brief.write_text(GOOD_BRIEF, encoding="utf-8")
-    done = peer(tmp_path, "m", str(brief), str(tmp_path / "out"), "0")
+    done = peer(tmp_path, "m", str(brief), str(tmp_path / "out"), "0", "--effort", "high")
     assert done.returncode == 64 and "above zero" in done.stderr
+
+
+def test_peer_refuses_an_unknown_sandbox_mode(tmp_path: Path) -> None:
+    brief = tmp_path / "brief.md"
+    brief.write_text(GOOD_BRIEF, encoding="utf-8")
+    out = str(tmp_path / "out")
+    done = peer(tmp_path, "m", str(brief), out, "60", "--effort", "high", "--sandbox", "open")
+    assert done.returncode == 64 and "unknown sandbox mode open" in done.stderr
 
 
 STARTED = 'echo \'{"type":"thread.started","thread_id":"t-9"}\'\n'
@@ -138,7 +146,7 @@ def test_peer_exits_71_when_codex_fails_after_an_agent_message(tmp_path: Path) -
     """An alarm kills Codex with 142; the interim message is kept but marked incomplete."""
     repo, brief, env = stub_codex(tmp_path, STARTED + SAID_OK + "exit 142\n")
     out = tmp_path / "out"
-    done = peer(repo, "gpt-x", str(brief), str(out), "60", env=env)
+    done = peer(repo, "gpt-x", str(brief), str(out), "60", "--effort", "high", env=env)
     assert done.returncode == 71
     assert "codex exited 142" in done.stderr and "incomplete" in done.stderr
     assert (tmp_path / "out.md").read_text(encoding="utf-8") == "ok\n"
@@ -147,7 +155,7 @@ def test_peer_exits_71_when_codex_fails_after_an_agent_message(tmp_path: Path) -
 def test_peer_removes_an_earlier_round_message(tmp_path: Path) -> None:
     repo, brief, env = stub_codex(tmp_path, STARTED)
     (tmp_path / "out.md").write_text("an earlier round\n", encoding="utf-8")
-    done = peer(repo, "gpt-x", str(brief), str(tmp_path / "out"), "60", env=env)
+    done = peer(repo, "gpt-x", str(brief), str(tmp_path / "out"), "60", "--effort", "high", env=env)
     assert done.returncode == 70
     assert not (tmp_path / "out.md").exists()
 
@@ -157,7 +165,7 @@ def test_peer_runs_codex_with_the_documented_arguments(tmp_path: Path) -> None:
     repo, brief, env = stub_codex(tmp_path, STARTED + SAID_OK)
     seen = Path(env["SEEN"])
     out = tmp_path / "out"
-    done = peer(repo, "gpt-x", str(brief), str(out), "60", env=env)
+    done = peer(repo, "gpt-x", str(brief), str(out), "60", "--effort", "xhigh", env=env)
     assert done.returncode == 0, done.stderr
     assert done.stdout.splitlines() == ["t-9", f"{out}.md"]
     assert seen.read_text(encoding="utf-8").splitlines() == [
@@ -171,7 +179,9 @@ def test_peer_runs_codex_with_the_documented_arguments(tmp_path: Path) -> None:
         'model_reasoning_effort="xhigh"',
         "-",
     ]
-    resumed = peer(repo, "gpt-x", str(brief), str(out), "60", "--resume", "t-9", env=env)
+    resumed = peer(
+        repo, "gpt-x", str(brief), str(out), "60", "--resume", "t-9", "--effort", "high", env=env
+    )
     assert resumed.returncode == 0, resumed.stderr
     assert seen.read_text(encoding="utf-8").splitlines() == [
         "exec",
@@ -200,7 +210,18 @@ def test_peer_containers_mode_uses_the_workspace_profile_with_network(tmp_path: 
         "-c",
         'default_permissions="containers"',
     ]
-    done = peer(repo, "gpt-x", str(brief), str(out), "60", "--sandbox", "containers", env=env)
+    done = peer(
+        repo,
+        "gpt-x",
+        str(brief),
+        str(out),
+        "60",
+        "--effort",
+        "xhigh",
+        "--sandbox",
+        "containers",
+        env=env,
+    )
     assert done.returncode == 0, done.stderr
     assert seen.read_text(encoding="utf-8").splitlines() == [
         "exec",
@@ -220,6 +241,8 @@ def test_peer_containers_mode_uses_the_workspace_profile_with_network(tmp_path: 
         "60",
         "--resume",
         "t-9",
+        "--effort",
+        "high",
         "--sandbox",
         "containers",
         env=env,
@@ -237,3 +260,16 @@ def test_peer_containers_mode_uses_the_workspace_profile_with_network(tmp_path: 
         *profile,
         "-",
     ]
+
+
+def test_peer_refuses_a_call_without_an_effort(tmp_path: Path) -> None:
+    """DL-588: a call without an effort, first or resumed, is refused before Codex starts."""
+    repo, brief, env = stub_codex(tmp_path, STARTED + SAID_OK)
+    seen = Path(env["SEEN"])
+    out = str(tmp_path / "out")
+    done = peer(repo, "gpt-x", str(brief), out, "60", env=env)
+    assert done.returncode == 64 and "--effort" in done.stderr
+    assert not seen.exists()
+    resumed = peer(repo, "gpt-x", str(brief), out, "60", "--resume", "t-9", env=env)
+    assert resumed.returncode == 64 and "--effort" in resumed.stderr
+    assert not seen.exists()

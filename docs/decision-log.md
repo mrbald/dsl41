@@ -11381,6 +11381,7 @@ relitigate an entry; append a new one.
   Evidence, loading limits, paired pilot results, and verification are in
   docs/agent-harness-review.md. No global configuration or compiler source
   changes are part of this decision.
+  SUPERSEDED IN PART BY DL-587: no boss; the owner keeps the seat table.
 - DL-187 operator TUI review follow-up (2026-09-08; the reconciled operator
   UX review, two independent reviewers, ten findings; amends DL-46 items 5,
   6, and 10). (1) Verb keys live on the jobs table, not the app: s, f, k,
@@ -17644,6 +17645,7 @@ relitigate an entry; append a new one.
   REVISIT. After the next tranche, compare the reviewers' findings per
   slice. If one reviewer rarely adds a finding the other missed, narrow
   the semantic class.
+  SUPERSEDED IN PART BY DL-587: one review by another vendor; no advisor.
 - DL-263 Anchor and claim reads are strict (2026-10-04; boundary.py,
   protocol-evolution.md, tests/test_boundary.py)
   THE GAP. DL-168 made the closed-artifact readers strict in the JSON
@@ -29077,3 +29079,21 @@ relitigate an entry; append a new one.
   spec), DL-491 (the operator's reading before dispatch). DL-206's gates, DL-470, DL-513,
   DL-515, DL-517 and the rest of DL-457 and DL-458 stand.
   REVISIT. Two weeks after the merge, from the pull-request records.
+- DL-588 `scripts/peer.sh` refuses a call without `--effort`; the merge train's conflict message
+  names the operator; the project client defaults follow the seats (2026-12-06; owner approval;
+  follows DL-587; scripts/peer.sh, scripts/merge_train.py, .claude/settings.json,
+  .codex/config.toml; docs/agents/coordination.md)
+  THE RULE. `scripts/peer.sh` has no default effort. A call without `--effort LEVEL`, a first
+  call or one with `--resume`, exits 64 before it starts Codex, and its message names
+  `--effort`. With `--effort`, Codex gets the same arguments as before, and every other refusal
+  keeps its exit status and message, except that the usage line shows `--effort LEVEL` as
+  required. On a rebase conflict the merge train tells the implementer to resolve the conflict
+  or report it to the operator. The project client defaults are effort medium in
+  `.claude/settings.json` and effort high in `.codex/config.toml`; their model lines stay.
+  DL-186 and DL-262 now end with the superseded-in-part marks that DL-587 names.
+  THE REASON. Under DL-587 each seat has its own effort. A default in the wrapper ran a seat at
+  an effort nobody chose for it, and a client default that matched no seat did the same. The
+  boss is gone; a conflict the implementer cannot resolve reaches the owner through the
+  operator (DL-442 as marked by DL-587).
+  WHAT IT IS NOT. No other change to the wrapper or the train's procedure. The seat table stays
+  outside the repo.
