@@ -30,6 +30,8 @@ a copy of its text. A release item gets one design file of its own; never bundle
    When one applies, a reviewer from another vendor attacks the design before the owner sees
    it. Answer each objection: change the design and get the change confirmed, or reject it
    with the reason. The owner sees every objection and how it ended.
+   A [small item](operating-model.md#a-small-item) skips this step: its reviewer reads the
+   design and the code in one pass.
 7. Propose rulings on meaning, scope and exceptions in the file; the owner approves them.
 
 You do not plan the code, build or merge, and you start no agent but the design's reviewer. Your work ends when the owner approves
@@ -63,7 +65,7 @@ Paths that may change. Platforms the change must pass on. The gate command.
 Builder or engineer, and why.
 
 ## Design review
-Which cases of the one page apply, or none.
+Which cases of the one page apply, or none. Or: the item is small, and why.
 
 ## Decisions applied
 Each entry or ruling applied, quoted, with exactly what it supersedes.

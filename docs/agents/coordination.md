@@ -12,7 +12,8 @@ to [agent-workflow.md](../agent-workflow.md).
 ## Run an item
 
 Start fresh from the approved design file. Keep its status section current: what is
-running and what each agent owes. The owner keeps the seat table, which model and
+running and what each agent owes. For a [small item](operating-model.md#a-small-item)
+the session that wrote the design may run it. The owner keeps the seat table, which model and
 stand-in fill each role, outside the repo; take every binding from it.
 The implementer is the builder or the engineer, as the design file names. They are
 alternatives, never stages, and work in the slice worktree.

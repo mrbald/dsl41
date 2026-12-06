@@ -3,7 +3,7 @@
 For maintainers, the owner and every agent role: use this page to know who decides, what each role does and does not do, and what goes to the owner. Follow the maintainer track under [Documents](../../README.md#documents).
 Procedures are not here; they live in the guides: [design](design.md) for the designer, [coordination](coordination.md) for the operator, [implementation](../agent-workflow.md) for the builder and the engineer, [review](review.md) for the reviewer.
 
-Status: approved by the owner on 2026-12-05 (DL-587).
+Status: approved by the owner on 2026-12-05 (DL-587); the small item on 2026-12-06 (DL-589).
 
 ## The rules behind the roles
 
@@ -62,6 +62,14 @@ A reviewer from another vendor than the designer reads the design before the bui
 7. The change alters what an operator sees about a job's state, or what a command reports.
 
 In cases 1 to 5 and 7, when the builder built the change, the design's reviewer also reads the code, in addition to the builder's reviewer.
+
+## A small item
+
+An item is small when its design leaves nothing open and a wrong design would cost a short rework. The designer says so in the design file, with the reason. For a small item two steps fold:
+- The session that wrote the design may run the item as operator. It still writes no code and does not judge the work.
+- No reviewer attacks the design first. The candidate's reviewer reads the design and the code in one pass.
+
+The owner's word to go ahead approves the design. Everything else stands: the builder or engineer builds, a reviewer from another vendor answers each statement and rule, the gates pass, and CI is green on the exact candidate.
 
 ## What passes at each hand-off
 

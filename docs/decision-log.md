@@ -29079,6 +29079,7 @@ relitigate an entry; append a new one.
   spec), DL-491 (the operator's reading before dispatch). DL-206's gates, DL-470, DL-513,
   DL-515, DL-517 and the rest of DL-457 and DL-458 stand.
   REVISIT. Two weeks after the merge, from the pull-request records.
+  NARROWED BY DL-589: a small item folds the design review and the operator's fresh start.
 - DL-588 `scripts/peer.sh` refuses a call without `--effort`; the merge train's conflict message
   names the operator; the project client defaults follow the seats (2026-12-06; owner approval;
   follows DL-587; scripts/peer.sh, scripts/merge_train.py, .claude/settings.json,
@@ -29097,3 +29098,18 @@ relitigate an entry; append a new one.
   operator (DL-442 as marked by DL-587).
   WHAT IT IS NOT. No other change to the wrapper or the train's procedure. The seat table stays
   outside the repo.
+- DL-589 A small item folds two steps: its designer's session may run it, and one reviewer reads
+  the design and the code in one pass (2026-12-06; owner approval; narrows DL-587;
+  docs/agents/operating-model.md, design.md, coordination.md)
+  THE RULE. An item is small when its design leaves nothing open and a wrong design would cost
+  a short rework. The designer says so in the design file, with the reason. The session that
+  wrote the design may then run the item as operator; it still writes no code and does not
+  judge the work. No reviewer attacks the design first: the candidate's reviewer reads the
+  design and the code in one pass. The owner's word to go ahead approves the design.
+  THE EVIDENCE. DL-588 ran this way: nine small edits, one design file, one session as designer
+  and operator, one reviewer of another vendor for design and code. Every statement was
+  answered, the gates passed on the exact candidate, and nothing was missed that a fresh
+  operator or an earlier design review would have caught.
+  WHAT STAYS. A reviewer from another vendor answers each statement and rule. The maker does
+  not judge. The gates and CI on the exact candidate. Every other item keeps DL-587 whole.
+  REVISIT. With DL-587, from the pull-request records.
