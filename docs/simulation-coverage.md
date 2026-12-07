@@ -148,7 +148,7 @@ nothing.
 | job_attr:condition#queued-no-recheck | supported | DL-50, DL-257, oracle.Oracle._queued_recheck | - |  |  |  | none | Qr6 decided: the owner's default with a switch. A job admitted out of QUE_WAIT does not re-evaluate its condition, the vendor's EvaluateQueuedJobStarts=0; the vendor default is 1, which re-evaluates the starting conditions other than the day's date check (DL-250). queued-recheck selects 1 or 2 (DL-257) |
 | job_attr:date_conditions | supported | SEM-30 | - |  |  |  | generic | the master switch: the time cluster is honoured only when it is truthy |
 | job_attr:days_of_week | supported | SEM-30, SEM-31 | - |  |  |  | generic | the days a schedule tick may fall on, as two-letter tokens or `all` |
-| job_attr:days_of_week#absent | provisional | SEM-30, runner_scheduler | E10 | yes |  |  | none | a schedule with no days_of_week is read as every day |
+| job_attr:days_of_week#absent | provisional | SEM-30, job_timer | E10 | yes |  |  | none | a schedule with no days_of_week is read as every day |
 | job_attr:description | passthrough | DL-466 | - |  |  |  | generic | descriptive metadata stays quiet on every record kind |
 | job_attr:elevated | passthrough | dossier ss5, DL-32 | - |  |  |  | generic | no privilege elevation happens; the child runs as the invoking user; known-unsupported warns (DL-466) |
 | job_attr:envvars | refused | runner_preflight._execution_input_preflight, DL-240 | - |  |  |  | generic | carried verbatim; never applied; real execution refuses it at preflight; rehearse and compile are unaffected; inert on a BOX (SEM-10) |
@@ -792,9 +792,9 @@ nothing.
 | literal_alt:SlaSpec.kind=absolute | supported | SEM-34, oracle.Oracle._slot_deadline | - |  |  |  | generic | an absolute must_*_times, 00:00-71:59, arms its alarm timer at the slot's must time (DL-253) |
 | literal_alt:SlaSpec.kind=relative | supported | SEM-34, oracle.Oracle._slot_deadline | - |  |  |  | generic | a relative `+n` must_*_times is what arms the alarm timer |
 | literal_alt:StatusAtom.kind=status | supported | SEM-02, ir-design ss3 | - |  |  |  | generic | the discriminator of a job-status atom |
-| literal_alt:_SchedulePlan.source=calendar | supported | DL-58 | - |  |  |  | generic | the ticks are calendar row times, 00:00 for a generated day, converted at fold=0 whatever dst-start-times says |
-| literal_alt:_SchedulePlan.source=start_mins | supported | SEM-32, DL-260 | - |  |  |  | generic | the ticks are the job's start_mins in every hour, converted under dst-start-times |
-| literal_alt:_SchedulePlan.source=start_times | supported | SEM-32, DL-260 | - |  |  |  | generic | the ticks are the job's start_times, converted under dst-start-times |
+| literal_alt:TimerSpec.source=calendar | supported | DL-58 | - |  |  |  | generic | the ticks are calendar row times, 00:00 for a generated day, converted at fold=0 whatever dst-start-times says |
+| literal_alt:TimerSpec.source=start_mins | supported | SEM-32, DL-260 | - |  |  |  | generic | the ticks are the job's start_mins in every hour, converted under dst-start-times |
+| literal_alt:TimerSpec.source=start_times | supported | SEM-32, DL-260 | - |  |  |  | generic | the ticks are the job's start_times, converted under dst-start-times |
 
 ### runtime
 
@@ -811,7 +811,7 @@ nothing.
 | runtime:missed-tick-skip | provisional | runner_startup, runner_scheduler.Scheduler.pop_due | E9 | yes |  |  | none | a tick whose instant passed while the engine was down is journaled and dropped, never fired late |
 | runtime:preflight-date-basis-utc | supported | DL-212, runner_preflight._preflight_local_day | - |  |  |  | none | the calendar probes read the run anchor on the scheduler's own ladder: the JOB's local day, else the run-level base timezone, else UTC. Preflight and the engine name the same day |
 | runtime:preflight-no-start-skips-probe | supported | DL-213, runner_preflight.preflight | - |  |  |  | none | a preflight called with no run anchor takes now as the anchor, so the exhaustion and dormancy probes run on every call; a caller that wants a fixed answer passes a fixed anchor. The probe is day-granular: a last eligible day equal to the anchor's day passes even when its start times have passed |
-| runtime:scan-horizon | supported | autocal._SCAN_YEARS, runner_scheduler._EXTENDED_SCAN_DAYS | - |  |  | 60 years | none | a calendar that generates nothing within 60 years reads as exhausted; dormancy is proven within that bound only |
+| runtime:scan-horizon | supported | autocal._SCAN_YEARS, job_timer._EXTENDED_SCAN_DAYS | - |  |  | 60 years | none | a calendar that generates nothing within 60 years reads as exhausted; dormancy is proven within that bound only |
 | runtime:send-signal-box | provisional | runner_stops.EngineStops.signal_refusal, DL-586 | Q19c | yes | Q19 |  | none | SEND_SIGNAL to a box is refused (not_a_command); the vendor names command jobs only |
 | runtime:send-signal-not-running | provisional | runner_stops.EngineStops.signal_refusal, DL-586 | Q19b | yes | Q19 |  | none | SEND_SIGNAL to a job with no running attempt is refused (job_not_running) and records nothing; no vendor sentence gives the answer |
 | runtime:sla-offset-broadcast | supported | SEM-34, DL-248, ir._Lowerer._sla_attr, oracle.Oracle._sla_offset | - |  |  |  | none | one relative offset broadcasts to every start slot: the vendor's relative syntax is a single +minutes applied after each start time |

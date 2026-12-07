@@ -821,7 +821,7 @@ def test_serve_wires_every_adapter_window_from_the_profile_and_the_settings(
         _SOLO_JIL + 'date_conditions: 1\ndays_of_week: all\nstart_times: "03:00"\n'
         "timezone: Zurich\n"
     )
-    profile = RuntimeProfile(default_tz="Europe/Zurich", fw_default_interval_us=23_000_000)
+    profile = RuntimeProfile(default_tz="UTC", fw_default_interval_us=23_000_000)
     captured: dict[str, Any] = {}
 
     def _capture(catalog_arg: Any, root: Path, **kwargs: Any) -> Any:
@@ -842,9 +842,10 @@ def test_serve_wires_every_adapter_window_from_the_profile_and_the_settings(
     assert code == 2
     assert captured["adapters"]["CMD"].grace_seconds == 7.0
     assert captured["adapters"]["FW"].default_interval_s == 23
-    assert captured["scheduler"].default_tz == "Europe/Zurich"
+    assert captured["scheduler"].default_tz == "UTC"
     assert captured["settings"].grace_term_s == 7.0
-    assert str(captured["scheduler"]._plans["j1"].tz) == "Europe/Zurich"
+    captured["scheduler"].reset(datetime(2026, 7, 1))
+    assert captured["scheduler"].next_tick("j1") == datetime(2026, 7, 1, 1)
     # the override was for one run: engine.toml keeps the default
     assert load_settings(tmp_path / "root").grace_term_s == GRACE_TERM_S
 

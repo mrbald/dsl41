@@ -1,15 +1,7 @@
 """Scheduler + preflight tests (phase 11c).
 
-Normative spec: docs/runner-design.md ss5 (scheduler), ss8 (preflight), and
-the runner_scheduler.py / runner_preflight.py 11c docstring blocks (DL-45
-pins the decisions). House style follows test_runner.py: T0-style fixed
-datetimes, JIL text fixtures inline, async scenarios driven by one
-`asyncio.run(...)` per test.
-
-Every expected outcome here was verified empirically against the real
-Scheduler/Engine/preflight before the assertion was written (CLAUDE.md:
-fidelity is tested, not asserted) -- see the final report for anything that
-surprised us or contradicted the design doc.
+Runner design §5 specifies scheduler behavior and §8 specifies preflight.
+DL-45 and DL-590 cover the split between scheduler, oracle and recurrence.
 """
 
 from __future__ import annotations
@@ -115,7 +107,7 @@ def test_all_keyword_matches_weekends_too() -> None:
 
 def test_absent_days_of_week_defaults_to_every_day() -> None:
     """PENDING: E10 -- absent days_of_week means every day, same as 'all',
-    including weekends (runner_scheduler.py Scheduler docstring)."""
+    including weekends (job_timer.py)."""
     text = (
         "insert_job: absent_job\njob_type: c\ncommand: x\nmachine: m1\n"
         'date_conditions: 1\nstart_times: "08:00"\n'
@@ -175,7 +167,7 @@ _FOLD0 = resolve_switches({"dst-start-times": "fold0"})
 
 
 def test_dst_spring_forward_nonexistent_time_sorts_after_a_later_local_tick() -> None:
-    """(ss5 _occurrence docstring), under dst-start-times=fold0 (DL-260):
+    """With dst-start-times=fold0 (runner-design §5, DL-260):
     2026-03-08 is America/New_York's spring-forward day -- 02:30 local
     never happens. PEP 495 fold=0 reads it at its pre-transition (EST,
     UTC-5) offset, landing at 07:30 UTC -- LATER than the very same day's

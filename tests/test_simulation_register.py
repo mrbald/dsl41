@@ -375,6 +375,7 @@ LITERAL_ALT_MODULES = (
     "runner_preflight",
     "runner_adapters",
     "runner_scheduler",
+    "job_timer",
     "timezones",
     "autocal",
 )
@@ -1481,6 +1482,7 @@ CITED_MODULES = (
     "conditions",
     "ir",
     "job_chart",
+    "job_timer",
     "oracle",
     "oracle_facts",
     "oracle_schedule",

@@ -404,8 +404,8 @@ not an error. When this is already true at start, preflight WARNs (§8).
 The runner interprets **extended** calendars (DL-57). `autocal.py`
 implements the SEM-36..39 doc-freeze: candidate generation from the
 date-condition keyword grammar, the O/S/N/W/P disposition pipeline, and
-uniform blind `adjust`. The scheduler consumes it through a windowed
-membership cache. The interpreter refuses loudly only what it genuinely
+uniform blind `adjust`. Each job timer reads it through a windowed membership cache.
+The interpreter refuses loudly only what it genuinely
 cannot interpret: unknown and doc-defective tokens, missing holcal/cyccal
 dependencies, and degenerate walks. Open composition corners run on
 pinned deterministic defaults (DL-59). Nonzero adjust with an N/W/P
@@ -416,8 +416,9 @@ DL-58). Cycle-bound calendars exhaust to dormancy exactly like
 explicit date lists. Unbounded rules scan to a 60-year dormancy ceiling
 (a leap-day-weekday conjunction can legally gap ~40 years). Materializing
 a refused calendar to a standard one is the workaround.
-The scheduler runs identically over the virtual clock, so rehearse mode
-uses real calendar arithmetic.
+The scheduler holds the next tick and any replacement backlog for each job. A job's
+`JobTimer` calculates occurrences from a detached, immutable `TimerSpec` (DL-590).
+Rehearsal uses the same timer through the scheduler.
 
 ## 6. Adapters
 
@@ -2341,10 +2342,10 @@ the split cannot decay into a second name for one file.
   answers and the append-only set a rejected decision stores (DL-272). It
   imports nothing from dsl41 and sits below `runner_clock.py`, at the
   bottom of the import graph.
-- `runner_scheduler.py`: the §5 scheduler, turning its ticks into UTC
-  instants through `timezones.py` (SEM-35 name resolution and the one
-  naive-UTC ↔ local conversion, phase-free and shared with the oracle,
-  DL-163).
+- `job_timer.py`: the §5 recurrence calculation from a detached trigger (DL-590). It
+  shares SEM-35 time-zone resolution and naive-UTC conversion with the oracle
+  through `timezones.py` (DL-163).
+- `runner_scheduler.py`: the §5 pending ticks, replacement backlog and STARTJOB events.
 - `runner_adapters.py`: the §6/§6a adapter contract and every adapter.
 - `runner_journal.py`: the §7 store records, wire projection and replay (DL-428).
 - `runner_preflight.py`: the §8 rules.
@@ -2495,7 +2496,7 @@ its rule, with the entry or section that holds it.
   detects; other shapes keep fold=0 under both values, which is unverified,
   and the register carries it. Calendar row times (E11) keep fold=0 too.
   One half stays open [?], behind its `# PENDING: E10` marker in
-  `runner_scheduler.py`: absent `days_of_week` = every day.
+  `job_timer.py`: absent `days_of_week` = every day.
 - **E11** — a `run_calendar` job with neither `start_times` nor
   `start_mins` is a valid vendor shape (DL-56, DL-58). It fires at the
   calendar row's own time of day, and at 00:00 when neither the row nor the

@@ -25,15 +25,11 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel
 
-from dsl41.autocal import (
-    CalendarRuleError,
-    CompiledCalendar,
-    compile_calendar,
-    standard_days,
-)
+from dsl41.autocal import CalendarRuleError, CompiledCalendar
 from dsl41.capacity import RES_TYPES, resource_type
 from dsl41.conditions import And, Cond, Paren, StatusAtom
 from dsl41.ir import CatalogIR, ExecSpec, JobIR, MachineIR, unquote_jil_value
+from dsl41.job_timer import eligible_weekdays, read_day_source
 from dsl41.oracle import Oracle
 from dsl41.runtime_policy import (
     LIMIT_RESOURCES,
@@ -45,7 +41,6 @@ from dsl41.runtime_policy import (
 )
 from dsl41.runner_config import MachinePolicy as _MachinePolicy
 from dsl41.oracle_state import OracleError
-from dsl41.runner_scheduler import _DAY_CODES
 from dsl41.semantics import SemanticSwitches
 from dsl41.timezones import city_candidates, map_entry, resolve_timezone, to_local
 
@@ -496,11 +491,8 @@ def _calendar_preflight(
         # extended calendars compile through autocal (DL-57); what SEM-36..39 cannot express
         # refuses with the interpreter's reason
         try:
-            resolved[role] = (
-                compile_calendar(calendar, catalog, semantics)
-                if calendar.kind == "extended"
-                else standard_days(calendar)
-            )
+            source = read_day_source(calendar, catalog, semantics)
+            resolved[role] = frozenset(source) if isinstance(source, dict) else source
         except CalendarRuleError as exc:
             err(f"{role} {ref!r}: {exc}")
     if sched.run_calendar is not None and "run_calendar" in resolved:
@@ -545,18 +537,14 @@ def _calendar_preflight(
     ):
         # a standard exclude set cannot cover a weekly source, an extended one can (DL-57)
         local_day = _preflight_local_day(sched.timezone, start, tz_aliases, default_tz)
-        tokens = (
-            frozenset(_DAY_CODES)
-            if (sched.days_of_week is None or "all" in sched.days_of_week)
-            else frozenset(sched.days_of_week)
-        )
+        weekdays = eligible_weekdays(sched.days_of_week)
         try:
             covered = exclude_only.days_between(local_day, local_day + timedelta(days=731))
         except CalendarRuleError as exc:
             err(str(exc))
         else:
             if all(
-                _DAY_CODES[day.weekday()] not in tokens or day in covered
+                day.weekday() not in weekdays or day in covered
                 for day in (local_day + timedelta(days=i) for i in range(732))
             ):
                 warn(

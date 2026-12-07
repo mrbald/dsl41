@@ -13,7 +13,9 @@ from datetime import date, datetime, timedelta
 
 import pytest
 
+from dsl41.autocal import CalendarRuleError
 from dsl41.ir import lower_source
+from dsl41.job_timer import JobTimer, JobTimerError, TimerSpec
 from dsl41.runner_clock import EngineError
 from dsl41.runner_scheduler import Scheduler
 
@@ -42,8 +44,25 @@ def test_dl057_a_calendar_that_fails_to_generate_is_an_engine_error_naming_it() 
     EngineError carrying the calendar's own message, not as the autocal
     exception (preflight reports the same failure as an ERROR item first)."""
     catalog = lower_source(_walk_calendar_text("run_calendar: walkcap\n"))
-    with pytest.raises(EngineError, match=r"extended calendar 'walkcap'.*no valid day"):
+    spec = TimerSpec.capture(catalog, "j")
+    assert spec is not None
+    timer = JobTimer(spec)
+    for inclusive in (False, True):
+        with pytest.raises(JobTimerError, match=r"extended calendar 'walkcap'.*no valid day"):
+            timer.next(START, inclusive=inclusive)
+    with pytest.raises(EngineError, match=r"extended calendar 'walkcap'.*no valid day") as error:
         Scheduler(catalog, start=START)
+    assert type(error.value.__cause__) is CalendarRuleError
+
+
+def test_extended_calendar_name_preserves_lookup_error_provenance() -> None:
+    text = _walk_calendar_text("run_calendar: walkcap\n")
+    original = TimerSpec.capture(lower_source(text), "j")
+    renamed = TimerSpec.capture(lower_source(text.replace("walkcap", "renamed")), "j")
+    assert original is not None and renamed is not None
+    assert original != renamed
+    with pytest.raises(JobTimerError, match="extended calendar 'renamed'"):
+        JobTimer(renamed).next(START)
 
 
 def test_dl057_the_same_catalog_on_a_weekday_list_schedules_its_first_tick() -> None:

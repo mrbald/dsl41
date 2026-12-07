@@ -800,9 +800,8 @@ Runner:
 - `src/dsl41/runner_ledger.py`: one engine per run root: the flock held
   for the process lifetime, its holder note, and the state-machine
   version a store and its snapshots carry.
-- `src/dsl41/runner_scheduler.py`: the calendar scheduler: standard day
-  sets and windowed extended-calendar generators, turned into UTC instants
-  through `timezones.py`.
+- `src/dsl41/job_timer.py`: a job's recurrence from detached trigger inputs (DL-590).
+- `src/dsl41/runner_scheduler.py`: pending ticks, update backlogs and due STARTJOB events.
 - `src/dsl41/runtime_policy.py`: revisioned execution settings, parsing and policy refusals.
 - `src/dsl41/runner_preflight.py`: the ERROR/WARN item model and its
   rules: job type, machine resolution, owner, calendars, timezones,

@@ -258,9 +258,9 @@ def scheduled_ticks(
     horizon: datetime,
     reading: Interpretation = Interpretation(),
 ) -> dict[str, int]:
-    """Per-job tick counts in [start, horizon] from a FRESH Scheduler, switches
-    included: reset(start) is tick-at-start inclusive and run_until_quiescent
-    is at-or-before-horizon inclusive, so the windows match by construction."""
+    """Per-job tick counts in [start, horizon] from a fresh Scheduler and its job timers.
+    Reset includes the start and pop_due includes the horizon. The scheduler queries
+    the successor of each counted tick, including one at the horizon."""
     sched = Scheduler(
         catalog,
         start=start,

@@ -9,8 +9,7 @@ With it, a resume neither fires a tick twice nor loses one without a record.
 
 ## Fate
 
-`Scheduler` and `autocal.py` carry over unchanged and need none of the storage capabilities.
-They compute ticks from the catalog and an anchor and import no storage module.
+`Scheduler`, `JobTimer` and `autocal.py` compute ticks without importing a storage module.
 The frontier needs one writer, enforced by `leader.lock` ([DL-100](../decision-log.md), [DL-424](../decision-log.md)).
 Its guarantees of no double fire and no duplicate drop (DL-166, DL-174) assume that one writer adjudicates a store's ticks.
 Two engines that both ran the resume sweep in `runner_startup.py` would each append a `drop` for the same tick, or each admit it.
@@ -65,7 +64,8 @@ flowchart TD
 
 ## Owning modules
 
-- `src/dsl41/runner_scheduler.py`: schedule plans, ticks, dormancy.
+- `src/dsl41/job_timer.py`: recurrence from a detached trigger (DL-590).
+- `src/dsl41/runner_scheduler.py`: pending ticks, replacement backlogs and due events.
 - `src/dsl41/runner.py`: tick admission in the engine loop.
 - `src/dsl41/runner_clock.py`: the real and virtual clocks.
 - `src/dsl41/runner_startup.py`: the resume sweep.

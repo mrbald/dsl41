@@ -29113,3 +29113,12 @@ relitigate an entry; append a new one.
   WHAT STAYS. A reviewer from another vendor answers each statement and rule. The maker does
   not judge. The gates and CI on the exact candidate. Every other item keeps DL-587 whole.
   REVISIT. With DL-587, from the pull-request records.
+- DL-590 A job timer derives recurrence from a detached trigger (2026-12-07; owner approval;
+  job_timer.py, runner_scheduler.py, runner_preflight.py; runner-design §5)
+  THE RULE. A TimerSpec captures the normalized recurrence inputs for one job, including
+  its calendar dependencies and zone. A JobTimer derives occurrences from that immutable
+  value. The scheduler owns pending ticks and replacement backlogs. Preflight shares the
+  calendar reader and keeps its day-based diagnostics. Rehearsal reads ticks through the
+  scheduler.
+  THE REASON. A caller can query the trigger at different instants without advancing the
+  scheduler's pending ticks.

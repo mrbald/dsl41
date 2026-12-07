@@ -46,8 +46,8 @@ docs/runner-design.md ss14):
   runner_journal - the engine's record over its store: the record kinds, the
                writer, the wire projection, the open table, the snapshot and
                replay
-  runner_scheduler - the ss5 calendar scheduler, turning its ticks into UTC
-               instants through the shared timezone module
+  job_timer - recurrence from a detached trigger (runner-design ss5, DL-590)
+  runner_scheduler - pending ticks, replacement backlogs and due STARTJOB events
   timezones - SEM-35 name resolution and the one scheduling naive-UTC <-> local
                conversion; phase-free, imports nothing from dsl41 (DL-163)
   runner_preflight - the ss8 ERROR/WARN item model and its rules

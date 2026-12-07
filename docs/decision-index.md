@@ -588,3 +588,4 @@ This file is generated from the decision log; regenerate it with `uv run python 
 | DL-587 | An owner, a designer and an operator replace the boss and the advisor; one review by another vendor answers each statement of a design file | [docs/agents/operating-model.md](agents/operating-model.md) |
 | DL-588 | `scripts/peer.sh` refuses a call without `--effort`; the merge train's conflict message names the operator; the project client defaults follow the seats |  |
 | DL-589 | A small item folds two steps: its designer's session may run it, and one reviewer reads the design and the code in one pass | [docs/agents/operating-model.md](agents/operating-model.md) |
+| DL-590 | A job timer derives recurrence from a detached trigger | [README.md](../README.md), [docs/blocks/scheduler.md](blocks/scheduler.md), [docs/runner-design.md](runner-design.md) |
