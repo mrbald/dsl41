@@ -13,11 +13,13 @@ from datetime import date, datetime, timedelta
 
 import pytest
 
-from dsl41.autocal import CalendarRuleError
+from dsl41.autocal import CalendarRuleError, CompiledCalendar, ReplacementWalkExhausted
 from dsl41.ir import lower_source
-from dsl41.job_timer import JobTimer, JobTimerError, TimerSpec
+from dsl41.job_timer import CalendarEvaluationRefused, JobTimer, JobTimerError, TimerSpec
 from dsl41.runner_clock import EngineError
-from dsl41.runner_scheduler import Scheduler
+from dsl41.runner_preflight import preflight
+from recurrence_scan import RecurrenceScan
+from dsl41.rehearse_check import scheduled_ticks
 
 START = datetime(2026, 6, 1, 0, 0)
 
@@ -48,11 +50,32 @@ def test_dl057_a_calendar_that_fails_to_generate_is_an_engine_error_naming_it() 
     assert spec is not None
     timer = JobTimer(spec)
     for inclusive in (False, True):
-        with pytest.raises(JobTimerError, match=r"extended calendar 'walkcap'.*no valid day"):
+        with pytest.raises(
+            CalendarEvaluationRefused, match=r"extended calendar 'walkcap'.*no valid day"
+        ) as refused:
             timer.next(START, inclusive=inclusive)
+        assert type(refused.value.__cause__) is ReplacementWalkExhausted
     with pytest.raises(EngineError, match=r"extended calendar 'walkcap'.*no valid day") as error:
-        Scheduler(catalog, start=START)
-    assert type(error.value.__cause__) is CalendarRuleError
+        scheduled_ticks(catalog, start=START, horizon=START)
+    assert type(error.value.__cause__) is ReplacementWalkExhausted
+    assert any(
+        item.code == "calendar" and "found no valid day" in item.message
+        for item in preflight(catalog, execution=False, start=START)
+        if item.severity == "ERROR"
+    )
+
+
+def test_standalone_cadence_preserves_calendar_diagnostic(monkeypatch) -> None:
+    catalog = lower_source(_walk_calendar_text("run_calendar: walkcap\n"))
+    fault = CalendarRuleError("unexpected calendar interpreter error")
+
+    def broken_calendar(self, lo, hi):
+        raise fault
+
+    monkeypatch.setattr(CompiledCalendar, "days_between", broken_calendar)
+    with pytest.raises(CalendarRuleError, match="unexpected calendar interpreter error") as error:
+        scheduled_ticks(catalog, start=START, horizon=START)
+    assert error.value is fault
 
 
 def test_extended_calendar_name_preserves_lookup_error_provenance() -> None:
@@ -69,4 +92,4 @@ def test_dl057_the_same_catalog_on_a_weekday_list_schedules_its_first_tick() -> 
     """Twin: the walk calendar is defined but unused, and the job runs every
     day, so it schedules its tick on the start date."""
     catalog = lower_source(_walk_calendar_text("days_of_week: all\n"))
-    assert Scheduler(catalog, start=START).next_occurrence() == datetime(2026, 6, 1, 8, 0)
+    assert RecurrenceScan(catalog, start=START).next_occurrence() == datetime(2026, 6, 1, 8, 0)

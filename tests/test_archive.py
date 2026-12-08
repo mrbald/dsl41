@@ -867,7 +867,7 @@ def test_a_layout_this_build_does_not_write_is_refused_naming_both_versions(
         await _round(engine)
         assert engine.archive_view()["reason"] == (
             f"{run_root / 'archive.db'}: archive layout layout_version {layout}; this build"
-            " writes dsl41-archive-content-1 only"
+            " writes dsl41-archive-content-2 only"
         )
         await _close(engine)
 
@@ -971,7 +971,7 @@ def test_a_file_that_is_not_an_archive_is_refused_and_left_as_it_is(tmp_path: Pa
             db.commit()
         await _round(engine)
         assert engine.archive_view()["reason"].endswith(
-            "archive layout 'something else'; this build writes dsl41-archive-content-1 only"
+            "archive layout 'something else'; this build writes dsl41-archive-content-2 only"
         )
         await _drain(engine)
         assert _store(engine).first_seq() == 1
@@ -2422,7 +2422,7 @@ def test_c12_the_earlier_layouts_are_refused_by_name(tmp_path: Path) -> None:
     with pytest.raises(runner_archive.ArchiveStopped) as refused:
         Archive(path, _ROOT, lambda: T0)
     assert str(refused.value) == (
-        f"{path}: archive layout layout_version 1; this build writes dsl41-archive-content-1 only"
+        f"{path}: archive layout layout_version 1; this build writes dsl41-archive-content-2 only"
     )
 
 

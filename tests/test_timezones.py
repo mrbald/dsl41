@@ -108,7 +108,7 @@ def test_city_alias_grouping_keeps_stored_tokens_and_hashes(
     """DL-477: resolving either inventory leaves configuration bytes and hashes unchanged."""
     from dsl41.ir import lower_source
     from dsl41.runner_config import Configuration, RuntimeProfile
-    from dsl41.runner_scheduler import Scheduler
+    from recurrence_scan import RecurrenceScan
 
     catalog = lower_source(
         "insert_job: J\njob_type: c\ncommand: true\nmachine: localhost\n"
@@ -120,7 +120,7 @@ def test_city_alias_grouping_keeps_stored_tokens_and_hashes(
         if not legacy:
             fixed_zone_names.pop("America/Indianapolis")
             timezones._zone_tables.cache_clear()
-        scheduler = Scheduler(catalog, start=datetime(2026, 7, 1), default_tz="Indianapolis")
+        scheduler = RecurrenceScan(catalog, start=datetime(2026, 7, 1), default_tz="Indianapolis")
         assert scheduler.next_occurrence() == datetime(2026, 7, 1, 12)
         assert (row.to_bytes(), row.digest(), row.catalog_hash, row.runtime_hash) == before
     schedule = catalog.jobs["J"].schedule

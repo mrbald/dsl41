@@ -72,6 +72,7 @@ Issues = "https://github.com/mrbald/dsl41/issues"
 
 [project.scripts]
 dsl41 = "dsl41.cli:app"
+dsl41-cold = "dsl41.cold_upgrade.cli:main"
 dsl41-status-hook = "dsl41.status_hook:main"
 
 [build-system]
@@ -238,6 +239,7 @@ include = [
     # the run root's file retention (DL-557)
     "src/dsl41/runner_retention.py",
     "src/dsl41/job_timer.py",
+    "src/dsl41/job_schedule.py",
     "src/dsl41/runner_scheduler.py",
     "src/dsl41/runner_startup.py",
     "src/dsl41/runner_stops.py",

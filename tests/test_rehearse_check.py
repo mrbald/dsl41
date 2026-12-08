@@ -1026,8 +1026,8 @@ def test_cli_check_cadence_format_json_carries_legacy_shape_and_cadence_check(
         "trace",
         "jobs",
         "cadence_check",
-        "schedule_fired_while_running",
-        "schedule_fired_while_queued",
+        "schedule_settlements",
+        "schedule_open_busy",
     }
     assert doc["jobs"]["cs_a"] == {"runs": 2, "final_status": "SUCCESS"}  # legacy shape, unchanged
     cc = doc["cadence_check"]
@@ -1154,8 +1154,8 @@ def test_cli_deferred_scheduler_refusal_has_no_origin_and_is_not_listed(
         assert "start_source" not in refused
         assert (refused["run_number"], refused["refused_status"]) == (0, "RUNNING")
         assert refused["cause"] == cause
-        assert doc["schedule_fired_while_running"] == {}
-        assert doc["schedule_fired_while_queued"] == {}
+        assert doc["schedule_settlements"] == []
+        assert doc["schedule_open_busy"] == {}
     else:
         assert f"2026-11-11T10:00:00 window START_REFUSED [{cause}]" in result.output
         assert "-- schedule fired while running --" not in result.output
@@ -1218,14 +1218,13 @@ def test_cli_box_member_tick_and_operator_force_keep_their_own_origins(
         assert (refused["run_number"], refused["refused_status"]) == (1, "SUCCESS")
         assert "box" in refused["cause"]
         assert any(t["job"] == "bx" and t["transition"] == "RUNNING->SUCCESS" for t in doc["trace"])
-        assert doc["schedule_fired_while_running"] == doc["schedule_fired_while_queued"] == {}
+        assert doc["schedule_settlements"] == [] and doc["schedule_open_busy"] == {}
         return
     assert [(t["start_source"], t["run_number"], t["refused_status"]) for t in refusals] == [
         ("control", 1, "RUNNING"),
-        ("scheduler", 1, "RUNNING"),
     ]
     assert "FORCE_STARTJOB event (control)" in refusals[0]["cause"]
-    assert doc["schedule_fired_while_running"] == {"member": 1}
+    assert doc["schedule_open_busy"] == {"member": 1}
 
 
 @pytest.mark.parametrize("source", ["scheduler", "control", None])
@@ -1268,7 +1267,7 @@ def test_cli_bounded_loop_refusal_has_no_start_facts_and_is_not_counted(tmp_path
         "re-trigger loop inside one instant"
     )
     assert set(refused) == {"at", "job", "transition", "cause"}
-    assert doc["schedule_fired_while_running"] == doc["schedule_fired_while_queued"] == {}
+    assert doc["schedule_settlements"] == [] and doc["schedule_open_busy"] == {}
 
 
 def test_scheduler_refusal_counter_requires_origin_and_run_facts() -> None:
@@ -1344,38 +1343,23 @@ def test_cli_rehearsal_schedule_refusal_lists(
         args.append("--check-cadence")
     result = cli_runner.invoke(app, args)
     assert result.exit_code == 0, result.output
-    running = {} if case == "empty" else {"a": 2}
-    queued = {"b": 2} if case == "queued" else {}
-    if case == "mixed":
-        running["b"] = 2
+    busy = {} if case == "empty" else {"a": 2, "b": 2}
     if fmt == "json":
         doc = json.loads(result.output)
-        assert doc["schedule_fired_while_running"] == running
-        assert doc["schedule_fired_while_queued"] == queued
-        refusals = [t for t in doc["trace"] if t["transition"] == "START_REFUSED"]
-        assert len(refusals) == sum(running.values()) + sum(queued.values())
-        for entry in doc["trace"]:
-            assert None not in entry.values()
-            if entry["transition"] == "START_REFUSED":
-                assert entry["start_source"] == "scheduler"
-                assert entry["run_number"] == (0 if entry["job"] in queued else 1)
+        assert doc["schedule_settlements"] == []
+        assert doc["schedule_open_busy"] == busy
+        assert not [item for item in doc["trace"] if item["transition"] == "START_REFUSED"]
+        assert all(None not in item.values() for item in doc["trace"])
         if cadence:
-            for job in doc["cadence_check"]["jobs"].values():
-                assert job["deviation"] is False
+            assert not any(row["deviation"] for row in doc["cadence_check"]["jobs"].values())
     else:
-        for title, counts in (("running", running), ("queued", queued)):
-            heading = f"-- schedule fired while {title} --"
-            if counts:
-                section = (
-                    heading
-                    + "\n"
-                    + "\n".join(f"{job} count={count}" for job, count in counts.items())
-                )
-                assert section in result.output
-                if cadence:
-                    assert result.output.index(heading) > result.output.index("cadence check")
-            else:
-                assert heading not in result.output
+        heading = "-- schedule accounting --"
+        if busy:
+            assert heading + "\na open busy count=2\nb open busy count=2" in result.output
+            if cadence:
+                assert result.output.index(heading) > result.output.index("cadence check")
+        else:
+            assert heading not in result.output
 
 
 #: the one-job catalog whose jobs the report rows are built over
@@ -1397,7 +1381,7 @@ def test_rehearsal_trace_without_facts_preserves_legacy_json_bytes(at: str, lega
     entry = TraceEntry(
         at=datetime.fromisoformat(at), job="a", transition="START_REFUSED", cause="opaque"
     )
-    [actual] = _rehearsal_doc([entry], _CATALOG_A.jobs)["trace"]
+    [actual] = _rehearsal_doc([entry], _CATALOG_A.jobs, [], {})["trace"]
     expected = {"at": legacy_at, "job": "a", "transition": "START_REFUSED", "cause": "opaque"}
     assert json.dumps(actual).encode() == json.dumps(expected).encode()
     assert list(actual) == ["at", "job", "transition", "cause"]
@@ -1425,8 +1409,10 @@ def test_rehearsal_report_excludes_operator_and_non_live_scheduler_refusals() ->
             ),
         ],
         _CATALOG_A.jobs,
+        [],
+        {},
     )
-    assert doc["schedule_fired_while_running"] == doc["schedule_fired_while_queued"] == {}
+    assert doc["schedule_settlements"] == [] and doc["schedule_open_busy"] == {}
     assert set(doc["trace"][-1]) == {"at", "job", "transition", "cause"}
 
 

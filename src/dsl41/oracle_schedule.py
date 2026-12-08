@@ -87,10 +87,7 @@ class OracleSchedule(OracleReads):
                 # have completed by next_open), so filtering on current status would hide a
                 # timer that can still act (DL-46). Two stalenesses are permanent: a box restart
                 # (DL-246), and a scan continuation whose job has started since (DL-257).
-                if self._deferral_is_stale(ev) is None and not (
-                    DEFERRED_RESCAN_KEY in ev.payload
-                    and self._rescan_superseded(job, ev.payload[DEFERRED_RESCAN_KEY])
-                ):
+                if self._live_postponed_start(job, ev):
                     live.append((due, job, "run_window"))
                 continue
             rt = self.store.job.get(job)
@@ -237,6 +234,23 @@ class OracleSchedule(OracleReads):
             return
         self._schedule_timer(next_open, Event(at=next_open, kind="TIMER", payload=payload))
         self._record(job_ir.name, "RUN_WINDOW_DEFER", f"{note} ({cause})")
+
+    def _live_postponed_start(self, job: str, ev: Event) -> bool:
+        return self._deferral_is_stale(ev) is None and not (
+            DEFERRED_RESCAN_KEY in ev.payload
+            and self._rescan_superseded(job, ev.payload[DEFERRED_RESCAN_KEY])
+        )
+
+    def _cancel_postponed_starts(self, job: str) -> bool:
+        tokens = {
+            token
+            for _, token, ev in self.store.timers()
+            if ev.job() == job
+            and DEFERRED_TIMER_KEY in ev.payload
+            and self._live_postponed_start(job, ev)
+        }
+        self.store.cancel_job_timers(job, tokens)
+        return bool(tokens)
 
     def _deferral_is_stale(self, ev: Event) -> str | None:
         """The refusal reason for a deferred start that does not belong to its job's box run

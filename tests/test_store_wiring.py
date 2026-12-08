@@ -174,9 +174,25 @@ def test_the_backfill_projects_every_section_5_record_name(tmp_path: Path) -> No
         store.append(record)
     wires = read_backfill(store, since=0, upto=store.last_seq()).records
     named = {wire["rec"] for wire in wires}
-    assert named == set(_SECTION_5)
+    assert named == set(_SECTION_5) - {"drop"}
     for wire in wires:
-        assert set(wire) == _SECTION_5[wire["rec"]], wire
+        added = set()
+        if wire.get("schedule", {}).get("action") == "resume":
+            assert wire["rec"] == "advance" and wire["source"] == "scheduler"
+            added.update(("schedule", "source"))
+        if "schedule_settlements" in wire:
+            assert wire["rec"] == "decision"
+            [interval] = wire["schedule_settlements"]
+            assert (interval["job"], interval["reason"], interval["count"]) == ("t", "downtime", 1)
+            added.add("schedule_settlements")
+        if "protected_runs" in wire:
+            assert wire["rec"] == "input" and wire["kind"] == "STATUS"
+            [protected] = wire["protected_runs"]
+            assert protected["job"] == wire["payload"]["job"]
+            assert protected["run_number"] == wire["payload"]["run_number"]
+            assert protected["phase"] == "terminal"
+            added.add("protected_runs")
+        assert set(wire) == _SECTION_5[wire["rec"]] | added, wire
     stored = {record.kind for _, record in read_records(run_root)}
     assert {"outcome", "follow_up", "engine", "config"} <= stored
     for kind in ("outcome", "follow_up", "engine"):
@@ -1092,7 +1108,7 @@ def _latest_snapshot_data(run_root: Path) -> bytes:
     return stored.data
 
 
-def test_startup_records_engine_started_after_steps_6_and_7_and_then_the_drops(
+def test_startup_records_resume_before_catchup_and_started_after_it(
     tmp_path: Path,
 ) -> None:
     """spec-restart §6's order: the observation's outcome and plan, its replacement dispatch
@@ -1128,12 +1144,29 @@ def test_startup_records_engine_started_after_steps_6_and_7_and_then_the_drops(
     asyncio.run(restart())
     after = [(kind, body.get("event")) for _, kind, body in rows(run_root)[before:]]
     assert after == [
+        ("input", None),
+        ("decision", None),
         ("outcome", None),
         ("follow_up", "plan"),
         ("dispatch", None),
         ("follow_up", "done"),
         ("engine", "started"),
-        ("drop", None),
+    ]
+    _, input_kind, resume = rows(run_root)[before]
+    _, decision_kind, result = rows(run_root)[before + 1]
+    assert (input_kind, decision_kind, resume["schedule"]["action"]) == (
+        "input",
+        "decision",
+        "resume",
+    )
+    assert result["schedule_settlements"] == [
+        {
+            "job": "t",
+            "reason": "downtime",
+            "count": 1,
+            "first": "2026-07-01T08:30:00",
+            "last": "2026-07-01T08:30:00",
+        },
     ]
 
 

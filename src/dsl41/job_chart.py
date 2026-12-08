@@ -200,6 +200,8 @@ def start_verdict(ctx: Context) -> StartVerdict:
     attempt: StartAttempt = ctx.event.payload
     data: JobData = ctx.data
     active = ctx.active
+    if attempt.halted:
+        return "ignored"
     if attempt.decided:
         if _inside_window(attempt) or _live_or_queued(active):
             return "ignored"
@@ -426,7 +428,7 @@ def readmit_verdict(ctx: Context) -> ReadmitVerdict:
     active = ctx.active
     if scan.box == "idle":
         return "keep" if scan.keep_stopped else "cancel"
-    if "hold_on" in active or not scan.admissible:
+    if scan.halted or "hold_on" in active or not scan.admissible:
         return "keep"
     return "leave" if scan.recheck_fails else "admit"
 

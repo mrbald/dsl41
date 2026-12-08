@@ -2,95 +2,64 @@
 
 ## Purpose
 
-This block turns each scheduled job's calendar into STARTJOB inputs at its ticks.
-The oracle owns no calendar ([runner-design §5](../runner-design.md#5-scheduler--the-calendar-the-oracle-deliberately-lacks)).
-It also keeps the [scheduler frontier](../glossary.md#scheduler-frontier): the evidence of which ticks the store already admitted or dropped.
-With it, a resume neither fires a tick twice nor loses one without a record.
+For maintainers tracing a scheduled start. The job owns its settled boundary
+and pending occurrence. The engine supplies time observations and delivers due
+work in order (DL-591).
 
 ## Fate
 
-`Scheduler`, `JobTimer` and `autocal.py` compute ticks without importing a storage module.
-The frontier needs one writer, enforced by `leader.lock` ([DL-100](../decision-log.md), [DL-424](../decision-log.md)).
-Its guarantees of no double fire and no duplicate drop (DL-166, DL-174) assume that one writer adjudicates a store's ticks.
-Two engines that both ran the resume sweep in `runner_startup.py` would each append a `drop` for the same tick, or each admit it.
-The engine holds the `leader.lock` flock for its lifetime.
-`Journal.append` in `runner_journal.py` re-proves the lock before each append; [the leadership policy](policies.md#leadership) states the fence.
-`SqliteStore` relies on that single writer ([DL-424](../decision-log.md)).
-`Position` in `runner_journal.py` reads the frontier off record kinds and stamps, in seq order, and a snapshot carries it.
+A committed pending occurrence survives snapshot and replay. A valid exhausted
+calendar leaves its job dormant. `leader.lock` fences the single writer (DL-424).
+The v29 frontier and decided set are conversion inputs. V30 stores job boundaries
+and the durable admission position.
 
 ## Interface
 
-- `Scheduler(catalog, start=, default_tz=, tz_aliases=, semantics=)` in `runner_scheduler.py`: `next_occurrence()`, `pop_due(upto)`, `reset(start)`, `upcoming()`. `pop_due` returns STARTJOB events stamped at their ticks.
-- Engine, in `runner.py`: the loop wakes at the earliest of the oracle's timers, the next tick, the clock's sleepers and the queue head ([runner-design §4](../runner-design.md#4-engine-loop--single-writer)). A due tick is enqueued with `source="scheduler"`.
-- Resume, in `runner_startup.py`: re-anchor at the frontier `Position` holds, sweep the ticks up to now, and record each missed one with `journal.drop` at startup step 8.
-- Clocks, in `runner_clock.py`: the `Clock` protocol, `RealClock` on naive UTC, and `VirtualClock` ([runner-design §9](../runner-design.md#9-time-domains-e2)).
-- Calendars: `compile_calendar`, `CompiledCalendar` and `standard_rows` from `autocal.py`. Start instants: `start_time_instants` and `start_mins_instants` from `timezones.py`.
-- Oracle timers: `Oracle.next_timer_due()` and `Oracle.advance(now)` ([runner-design §3](../runner-design.md#3-architecture--functional-core-imperative-shell)).
+- `JobTimer` reads a detached `TimerSpec` and returns the next instant or a count
+  with its first and last slot (DL-590).
+- The engine selects a queued input, an oracle timer, a clock sleeper, or an
+  eligible committed occurrence. Equal schedule due instants sort by job name.
+- Startup captures the RESUME logical stamp, ordinary admission bound and
+  downtime floor. Rehearsal uses the same writer with a virtual clock.
+- `timers`, `status`, and `explain` read committed pending occurrences.
 
 ## States
 
-The frontier is a calculation, not a declared machine; [the policies](policies.md#scheduler-frontier) say why.
-The flowchart shows how one job's ticks are computed:
-
-```mermaid
-flowchart TD
-    anchor(["anchor at genesis, or at the frontier on resume"]) --> resumed{"a resume?"}
-    resumed -->|"yes"| sweep["sweep the ticks up to now: skip or drop each"]
-    resumed -->|"no"| next
-    sweep --> next["compute the next tick at or after the anchor"]
-    next -->|"no eligible day left"| dormant(["dormant"])
-    next -->|"the tick is due"| admit["journal its STARTJOB as an input"]
-    admit --> next
-```
+See the generated [job lifecycle](../job-chart-lifecycle.md). The schedule is a
+separate part of the carried job state.
 
 ## Invariants
 
-- The scheduler fires at the tick without checking conditions; arm-and-wait and `run_window` stay in the oracle ([runner-design §5](../runner-design.md#5-scheduler--the-calendar-the-oracle-deliberately-lacks), [DL-45](../decision-log.md)).
-- A tick is an input: stamped at the tick and journaled before it is fed ([DL-45](../decision-log.md)).
-- A stalled live engine fires its backlog. Ticks missed across downtime are dropped and journaled, never fired late (E9 in [runner-design §15](../runner-design.md#15-open-questions-e-series)).
-- The resume anchor is inclusive. The sweep skips a tick the store already adjudicated ([DL-166](../decision-log.md), [DL-174](../decision-log.md)).
-- The store records and snapshot carry the frontier ([runner-design §7](../runner-design.md#7-journal-and-recovery-e1-prod-grade)).
-- Calendar days are read on the job's local day. An exhausted calendar makes the job dormant, not an error ([DL-56](../decision-log.md), [DL-57](../decision-log.md)).
-- A job without a `timezone` uses the base zone ([DL-155](../decision-log.md)). Start times on a DST change follow `dst-start-times`, and the engine refuses a scheduler on another value ([DL-260](../decision-log.md)).
-- Feeding timers through `advance` gives the same trace as feeding them through `feed` ([runner-design §3](../runner-design.md#3-architecture--functional-core-imperative-shell)).
+- One current pending occurrence per idle eligible job. A busy job settles its
+  slots when it leaves the busy period. A fault suspends future schedule work.
+- Selection consumes nothing. Native admission and replay match the same durable
+  identity. The original due instant can differ from admission time.
+- A live stall and downtime have separate accounting. The committed RESUME floor
+  settles downtime and the same restart cannot count it twice.
+- A native edit settles through the swap instant under the old recurrence. A
+  replacement recurrence starts strictly after the swap.
 
 ## Failure and recovery
 
-- An unresolvable timezone or a calendar that cannot be read raises `EngineError` when the scheduler is built. Preflight refuses both before a run ([runner-design §8](../runner-design.md#8-preflight--refuse-loudly-run-honestly)).
-- An extended calendar the interpreter cannot read is refused loudly. Materializing it to a standard calendar is the workaround ([DL-57](../decision-log.md)).
-- After a crash, resume re-derives from the frontier and drops what it missed, once per tick ([DL-174](../decision-log.md)). A crash between two same-instant ticks leaves one unjournaled; the inclusive anchor finds it and drops it ([DL-45](../decision-log.md), [DL-166](../decision-log.md)).
-- Seal cutoff and drain rules are outside the design ([DL-424](../decision-log.md)); DL-274 defines the excluded drain-fault rule.
-- Open: whether the vendor fires or skips a tick missed during an outage (E9), and absent `days_of_week` read as every day (E10) ([runner-design §15](../runner-design.md#15-open-questions-e-series)).
+The engine restores stored tokens and bounds without calendar lookahead. An
+accepted scheduling rule's typed fault belongs to the job (DL-592). Unknown
+failures with uncertain state abort with their original cause.
 
 ## Owning modules
 
-- `src/dsl41/job_timer.py`: recurrence from a detached trigger (DL-590).
-- `src/dsl41/runner_scheduler.py`: pending ticks, replacement backlogs and due events.
-- `src/dsl41/runner.py`: tick admission in the engine loop.
-- `src/dsl41/runner_clock.py`: the real and virtual clocks.
-- `src/dsl41/runner_startup.py`: the resume sweep.
-- `src/dsl41/runner_journal.py`: `Position`, the scheduler frontier.
-- `src/dsl41/autocal.py`: extended calendar interpretation.
+- `job_timer.py` and `autocal.py` compute recurrence.
+- `job_schedule.py`, `oracle.py`, `oracle_state.py`, and `oracle_writers.py` own
+  job schedule state and decisions.
+- `runner.py`, `runner_startup.py`, and `runner_journal.py` own delivery, recorded
+  clock observations and durable storage.
 
 ## Tests
 
-The calendar rules are pinned by the `test_sem36_*` to `test_sem39_*` families. A sample of the rest:
-
-- `test_days_of_week_filters_to_weekdays_only`
-- `test_multiple_jobs_due_at_once_sorted_by_tick_then_job`
-- `test_backlog_fires_every_intermediate_tick_stamped_at_its_own_time`
-- `test_first_tick_counts_at_the_anchor_and_consuming_it_advances`
-- `test_exhausted_run_calendar_leaves_the_job_dormant`
-- `test_scheduler_run_calendar_without_start_times_fires_at_row_times`
-- `test_scheduler_honors_extended_calendar_rules`
-- `test_default_tz_applies_to_jobs_without_their_own_timezone`
-- `test_sem32_dst_spring_missing_hour_start_time_runs_in_the_first_minute_of_0300`
-- `test_sem32_dst_the_engine_refuses_a_scheduler_on_another_switch_value`
-- `test_resume_real_domain_missed_ticks_are_dropped_and_journaled`
-- `test_resume_virtual_scheduler_ticks_never_refire`
-- `test_dl45_a_same_instant_sibling_lost_to_the_crash_is_dropped_not_forgotten`
-- `test_dl174_a_tick_at_a_drop_frontier_is_dropped_once_across_three_resumes`
-- `test_hypothesis_feed_only_vs_advance_interleaved_traces_identical`
+`test_job_timer.py` checks recurrence. `test_job_schedule_checkpoint.py` checks
+admission and replay. `test_job_schedule_edits.py` checks edits and waiting
+members. `test_schedule_recovery.py` checks fault and restart behavior.
+`test_hypothesis_feed_only_vs_advance_interleaved_traces_identical` checks the
+ordering of the separate oracle deadline timers.
 
 ## Open findings
 

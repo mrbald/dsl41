@@ -47,8 +47,16 @@ def test_the_stored_codes_are_registry_codes_and_never_an_unknown_outcome() -> N
     them `unknown`."""
     assert STORED_CODES <= CODES
     assert not STORED_CODES & UNKNOWN_OUTCOME_CODES
-    # precondition_failed, stale_completion, engine_apply_faulted, engine_draining
-    assert len(STORED_CODES) == 4
+    assert STORED_CODES == {
+        "precondition_failed",
+        "schedule_halted",
+        "schedule_fault_unresolved",
+        "schedule_not_halted",
+        "stale_completion",
+        "stale_occurrence",
+        "engine_apply_faulted",
+        "engine_draining",
+    }
 
 
 def _is_true(node: ast.AST | None) -> bool:

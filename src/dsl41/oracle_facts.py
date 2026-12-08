@@ -150,6 +150,10 @@ class StartFacts:
         return cast(bool, self._known["armed"])
 
     @property
+    def halted(self) -> bool:
+        return self._oracle._runtime(self._job).schedule_halt is not None
+
+    @property
     def box(self) -> BoxGate:
         """The member's gate on its box's run (SEM-10, SEM-20)."""
         if "box" not in self._known:
@@ -370,6 +374,10 @@ class ReadmitFacts:
     def known(self, name: str) -> Any:
         """A fact if it was computed, else None."""
         return self._known.get(name)
+
+    @property
+    def halted(self) -> bool:
+        return self._oracle._runtime(self._job).schedule_halt is not None
 
     @property
     def box(self) -> Literal["none", "running", "idle"]:

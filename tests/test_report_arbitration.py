@@ -661,10 +661,10 @@ STEP_AWAITS = {
         # the turn before an owed prune step, where nothing is due, like the idle wait (DL-543)
         ("asyncio.sleep(0)", None),
         ("self._admit_and_apply(pending)", None),  # an input step
+        ("self._admit_and_apply(resume)", None),  # the startup observation step
         # the turn after the synchronous prune step, before the loop chooses again (DL-543)
         ("asyncio.sleep(0)", None),
         ("self._control(pending)", None),  # a control, update or catch-up step
-        ("self.clock.wait_until(work.at)", "self.clock.virtual"),  # a tick, before its starts
         ("self._admit_and_apply(_Pending(at=work.at, request_id=None))", None),  # a timer step
         (  # the idle wait
             "self.clock.wait_until(work.at if work.at is not None else datetime.max,"

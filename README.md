@@ -801,7 +801,8 @@ Runner:
   for the process lifetime, its holder note, and the state-machine
   version a store and its snapshots carry.
 - `src/dsl41/job_timer.py`: a job's recurrence from detached trigger inputs (DL-590).
-- `src/dsl41/runner_scheduler.py`: pending ticks, update backlogs and due STARTJOB events.
+- `src/dsl41/job_schedule.py`: a job's settled schedule boundary, pending occurrence and accounting.
+- `src/dsl41/runner_scheduler.py`: immutable schedule settings for legacy Python callers.
 - `src/dsl41/runtime_policy.py`: revisioned execution settings, parsing and policy refusals.
 - `src/dsl41/runner_preflight.py`: the ERROR/WARN item model and its
   rules: job type, machine resolution, owner, calendars, timezones,

@@ -60,8 +60,9 @@ from dsl41.reload_update import (
 )
 from dsl41.reload_diff import catalog_hash_v2
 from dsl41 import runner_config
-from dsl41.runner_clock import EngineError
-from dsl41.runner_scheduler import Scheduler
+
+from dsl41.job_schedule import ScheduleResume, ScheduleTick
+from dsl41.runner_admission import Attempt, apply_attempt
 from dsl41.state_machine import (
     HITS_ENV,
     Executor,
@@ -387,7 +388,6 @@ class World:
     estate: Path
     oracle: Oracle
     settings: Mapping[str, object]
-    scheduler: Scheduler
     rev: int = 1
     at: datetime = datetime(2026, 1, 6, 1, 0)
     #: the last admitted update, and its token while it stops
@@ -404,6 +404,13 @@ class World:
 
     def row(self, job: str) -> JobRuntime:
         return self.oracle.store.job[job]
+
+    def upcoming(self) -> dict[str, datetime]:
+        return {
+            name: row.schedule.pending.due
+            for name, row in self.oracle.store.job.items()
+            if row.schedule is not None and row.schedule.pending is not None
+        }
 
     def live(self) -> Live:
         from dataclasses import replace
@@ -425,17 +432,7 @@ class World:
         return result, document, prepare_estate(self.estate).catalog
 
     def apply(self, application: Application) -> None:
-        apply_application(self.oracle, application, revision=self.rev)
-        self.scheduler.replace(
-            application.catalog,
-            added=application.added,
-            changed=application.changed,
-            removed=application.removed,
-            now=self.at,
-            default_tz=application.timezone,
-            tz_aliases=application.tz_aliases,
-            semantics=application.switches,
-        )
+        apply_application(self.oracle, application, revision=self.rev, at=self.at)
         self.settings = application.settings
         self.rev = application.rev
 
@@ -491,8 +488,12 @@ def _world(tmp_path: Path, edit: Any = None) -> World:
     if edit is not None:
         edit(estate)
     loaded = prepare_estate(estate)
-    scheduler = Scheduler(loaded.catalog, start=START, default_tz="UTC")
-    return World(tmp_path, estate, Oracle(loaded.catalog), loaded.settings, scheduler)
+    oracle = Oracle(loaded.catalog, default_tz="UTC")
+    with oracle.batch(START):
+        oracle.resume_schedules(
+            ScheduleResume(opening=START, admission_floor=START, floor=START, genesis=True)
+        )
+    return World(tmp_path, estate, oracle, loaded.settings)
 
 
 def _command_change(world: World, job: str) -> None:
@@ -617,24 +618,25 @@ def test_a_changed_job_keeps_its_row_and_gets_a_rebuilt_plan_and_an_unchanged_on
     world.feed("FORCE_STARTJOB", job="OPS_HEARTBEAT_C")
     world.feed("STATUS", job="OPS_HEARTBEAT_C", exit_code=0)
     world.feed("ON_HOLD", job="OPS_HEARTBEAT_C")
-    world.scheduler.pop_due(world.at)
     row = world.row("OPS_HEARTBEAT_C")
     assert (row.status, row.on_hold, row.run_number) == ("SUCCESS", True, 1)
-    upcoming = dict((job, tick) for tick, job in world.scheduler.upcoming())
-    plan_before = world.scheduler._plans["AMER_EOD_B"]
+    upcoming = world.upcoming()
+    plan_before = world.oracle.store.schedule_specs["AMER_EOD_B"]
     assert upcoming["OPS_HEARTBEAT_C"] == datetime(2026, 1, 6, 1, 15)
     world.edit("global.jil", "start_mins: 0, 15, 30, 45", "start_mins: 5, 35")
     result, document, candidate = world.reread()
     assert [change.name for change in result.plan.changed] == ["OPS_HEARTBEAT_C"]
     tier, _ = world.update(document, candidate)
     assert tier.state == "APPLIED"
-    assert world.row("OPS_HEARTBEAT_C") == row
-    after = dict((job, tick) for tick, job in world.scheduler.upcoming())
+    assert world.row("OPS_HEARTBEAT_C").model_dump(
+        exclude={"schedule", "state_rev"}
+    ) == row.model_dump(exclude={"schedule", "state_rev"})
+    after = world.upcoming()
     assert after["OPS_HEARTBEAT_C"] == datetime(2026, 1, 6, 1, 5)
     assert after["AMER_EOD_B"] == upcoming["AMER_EOD_B"]
-    assert world.scheduler._plans["AMER_EOD_B"] is plan_before
+    assert world.oracle.store.schedule_specs["AMER_EOD_B"] == plan_before
     assert {job for job in after if after[job] != upcoming[job]} == {"OPS_HEARTBEAT_C"}
-    assert world.scheduler.catalog_hash == catalog_hash_v2(candidate)
+    assert catalog_hash_v2(world.oracle.catalog) == catalog_hash_v2(candidate)
     # history survives: the trace still holds the changed job's run
     assert any(entry.job == "OPS_HEARTBEAT_C" for entry in world.oracle.trace())
 
@@ -721,7 +723,7 @@ def test_a_running_jobs_status_only_edit_applies_with_no_stop_and_keeps_the_row(
         False,
         False,
     )
-    plan_before = world.scheduler._plans["OPS_HEARTBEAT_C"]
+    plan_before = world.oracle.store.schedule_specs["OPS_HEARTBEAT_C"]
     _seed(world, "OPS_HEARTBEAT_C", status)
     result, document, candidate = world.reread()
     assert result.plan.changed == () and result.stop == ()
@@ -740,8 +742,8 @@ def test_a_running_jobs_status_only_edit_applies_with_no_stop_and_keeps_the_row(
     assert world.rev == 2
     assert world.oracle.catalog.jobs["OPS_HEARTBEAT_C"].sem.initial_status == status
     assert world.row("OPS_HEARTBEAT_C") == row
-    assert world.scheduler._plans["OPS_HEARTBEAT_C"] is plan_before
-    assert world.scheduler.catalog_hash == catalog_hash_v2(candidate)
+    assert world.oracle.store.schedule_specs["OPS_HEARTBEAT_C"] == plan_before
+    assert catalog_hash_v2(world.oracle.catalog) == catalog_hash_v2(candidate)
 
 
 def test_a_seed_only_job_removed_and_re_added_takes_the_new_seed_and_its_tombstones_flags(
@@ -1010,11 +1012,14 @@ def _monthly_in_the_base_zone(estate: Path) -> None:
 
 def test_a_settings_only_edit_swaps_the_zone_and_the_switches(tmp_path: Path) -> None:
     world = _world(tmp_path, _monthly_in_the_base_zone)
-    assert world.scheduler.default_tz == "UTC"
-    assert world.scheduler.semantics.dst_start_times == "vendor"
-    ticks = dict((job, tick) for tick, job in world.scheduler.upcoming())
+    assert world.oracle._default_tz == "UTC"
+    assert world.oracle.semantics.dst_start_times == "vendor"
+    ticks = world.upcoming()
     assert ticks["OPS_MONTHLY_ATTRIB_C"] == datetime(2026, 1, 30, 6, 0)
-    rows = {name: world.row(name) for name in world.oracle.store.job}
+    rows = {
+        name: row.model_dump(exclude={"schedule", "state_rev"})
+        for name, row in world.oracle.store.job.items()
+    }
     world.edit("dsl41.toml", 'timezone = "UTC"', 'timezone = "America/New_York"')
     with (world.estate / "dsl41.toml").open("a") as handle:
         handle.write('\n[estate.semantics]\n"dst-start-times" = "fold0"\n')
@@ -1023,15 +1028,18 @@ def test_a_settings_only_edit_swaps_the_zone_and_the_switches(tmp_path: Path) ->
     assert result.plan.added == result.plan.removed == ()
     tier, _ = world.update(document, candidate)
     assert tier.state == "APPLIED"
-    assert world.scheduler.default_tz == "America/New_York"
-    assert world.scheduler.semantics.dst_start_times == "fold0"
+    assert world.oracle._default_tz == "America/New_York"
+    assert world.oracle.semantics.dst_start_times == "fold0"
     assert world.oracle.semantics.dst_start_times == "fold0"
     assert world.settings["timezone"] == "America/New_York"
     # the rebuilt plan reads 06:00 in the new zone: 11:00 UTC in January
-    ticks = dict((job, tick) for tick, job in world.scheduler.upcoming())
+    ticks = world.upcoming()
     assert ticks["OPS_MONTHLY_ATTRIB_C"] == datetime(2026, 1, 30, 11, 0)
     assert world.live().settings == document["settings"]
-    assert {name: world.row(name) for name in world.oracle.store.job} == rows
+    assert {
+        name: row.model_dump(exclude={"schedule", "state_rev"})
+        for name, row in world.oracle.store.job.items()
+    } == rows
 
 
 def test_tombstones_travel_in_the_carried_rows_and_restore(tmp_path: Path) -> None:
@@ -1058,7 +1066,7 @@ def test_the_catalog_hash_is_the_one_the_scheduler_pins(tmp_path: Path) -> None:
         catalog=catalog, profile=runner_config.RuntimeProfile()
     )
     assert catalog_hash_v2(catalog) == configuration.catalog_hash
-    assert catalog_hash_v2(catalog) == world.scheduler.catalog_hash
+    assert catalog_hash_v2(catalog) == catalog_hash_v2(world.oracle.catalog)
 
 
 def test_one_update_is_in_flight_at_a_time(tmp_path: Path) -> None:
@@ -1312,7 +1320,6 @@ def test_the_base_zone_reaches_the_oracles_run_windows() -> None:
 
 
 #: the scheduler's settings when the estate names none: UTC, no map, the default switches
-_NO_SETTINGS: dict[str, Any] = {"default_tz": None, "tz_aliases": None, "semantics": None}
 
 _TINY = (
     "calendar: past\n01/02/2025 00:00\n\n"
@@ -1328,10 +1335,6 @@ def _at(hour: int, minute: int = 0, day: int = 1) -> datetime:
     return datetime(2026, 7, day, hour, minute)
 
 
-def _jobs(due: list[Event]) -> list[tuple[datetime, str]]:
-    return [(ev.at, str(ev.payload["job"])) for ev in due]
-
-
 def _extra(name: str, schedule: str) -> str:
     return (
         f"\ninsert_job: {name}\njob_type: c\ncommand: x\nmachine: m1\n"
@@ -1339,8 +1342,68 @@ def _extra(name: str, schedule: str) -> str:
     )
 
 
-def test_replace_rebuilds_changed_and_added_plans_and_drops_removed_ones() -> None:
-    sched = Scheduler(lower_source(_TINY), start=_at(0))
+def active_schedule(catalog: CatalogIR, opening: datetime) -> Oracle:
+    """Use the production RESUME owner without a shell or an independent schedule cursor."""
+    oracle = Oracle(catalog)
+    apply_attempt(
+        oracle,
+        Attempt(
+            at=opening,
+            index=1,
+            request_id="engine:1",
+            fingerprint="resume",
+            source="scheduler",
+            schedule=ScheduleResume(
+                opening=opening, admission_floor=opening, floor=opening, genesis=True
+            ),
+        ),
+    )
+    return oracle
+
+
+def swap_schedule(oracle: Oracle, catalog: CatalogIR, at: datetime, *, zone: str | None = None):
+    return oracle.replace_catalog(
+        catalog,
+        semantics=oracle.semantics,
+        tz_aliases=None,
+        default_tz=zone,
+        schedule_at=at,
+    )
+
+
+def owned_tick(oracle: Oracle, job: str, *, index: int = 2) -> Attempt:
+    row = oracle.store.job[job]
+    assert row.schedule is not None and row.schedule.pending is not None
+    return Attempt(
+        at=row.schedule.pending.due,
+        index=index,
+        request_id=f"engine:{index}",
+        fingerprint="tick",
+        kind="STARTJOB",
+        source="scheduler",
+        payload={"job": job},
+        schedule=ScheduleTick(job=job, occurrence=row.schedule.pending, revision=row.state_rev),
+    )
+
+
+def consume_owned_tick(oracle: Oracle, job: str, *, index: int = 2) -> datetime:
+    tick = owned_tick(oracle, job, index=index)
+    assert apply_attempt(oracle, tick).result.decision == "applied"
+    if oracle.store.job[job].status == "RUNNING":
+        oracle.feed(Event(at=tick.at, kind="STATUS", payload={"job": job, "exit_code": 0}))
+    return tick.at
+
+
+def pending_slots(oracle: Oracle) -> list[tuple[datetime, str]]:
+    return sorted(
+        (row.schedule.pending.due, job)
+        for job, row in oracle.store.job.items()
+        if row.schedule is not None and row.schedule.pending is not None
+    )
+
+
+def test_swap_derives_added_changed_removed_and_dormant_schedules() -> None:
+    oracle = active_schedule(lower_source(_TINY), _at(0))
     candidate = lower_source(
         _TINY.replace('start_times: "08:00"', 'start_times: "10:00"')
         .replace('start_times: "09:00"', "")
@@ -1348,151 +1411,143 @@ def test_replace_rebuilds_changed_and_added_plans_and_drops_removed_ones() -> No
         + _extra("e", 'run_calendar: past\nstart_times: "08:00"')
         + _extra("f", 'days_of_week: all\nstart_times: "11:00"')
     )
-    sched.replace(
-        candidate,
-        added=("d", "e", "f"),
-        changed=("a", "b"),
-        removed=("c",),
-        now=_at(7),
-        **_NO_SETTINGS,
-    )
-    # a: rebuilt from now; b: no ticks any more; e: an exhausted calendar, dormant; f: added
-    assert sched.upcoming() == [(_at(10), "a"), (_at(11), "f")]
-    assert sched.catalog_hash == catalog_hash_v2(candidate)
+    assert swap_schedule(oracle, candidate, _at(7)) == (("c",), ("d", "e", "f"))
+    assert pending_slots(oracle) == [(_at(10), "a"), (_at(11), "f")]
+    assert "c" in oracle.store.tombstones
+    assert oracle.store.job["e"].schedule.pending is None
 
 
-def test_an_old_tick_due_before_the_update_is_still_owed() -> None:
+def test_swap_settles_overdue_old_slots_without_delivering_them() -> None:
     text = _extra("q", "days_of_week: all\nstart_mins: 0, 15, 30, 45")
-    catalog = lower_source(text)
-    sched = Scheduler(catalog, start=_at(1))
-    assert _jobs(sched.pop_due(_at(1))) == [(_at(1), "q")]
-    # the engine is at 01:40 when the update applies; 01:15 and 01:30 were due and not popped
+    oracle = active_schedule(lower_source(text), _at(1))
+    assert consume_owned_tick(oracle, "q") == _at(1)
+    stale = owned_tick(oracle, "q", index=3)
     changed = lower_source(text.replace("0, 15, 30, 45", "5, 50"))
-    sched.replace(changed, added=(), changed=("q",), removed=(), now=_at(1, 40), **_NO_SETTINGS)
-    assert _jobs(sched.pop_due(_at(1, 20))) == [(_at(1, 15), "q")]
-    assert _jobs(sched.pop_due(_at(1, 40))) == [(_at(1, 30), "q")]
-    # the new definition counts from 01:40: its 01:05 is never owed, its 01:50 is next
-    assert _jobs(sched.pop_due(_at(2, 6))) == [(_at(1, 50), "q"), (_at(2, 5), "q")]
+    swap_schedule(oracle, changed, _at(1, 40))
+    [settlement] = oracle.store.schedule_settlements
+    assert (
+        settlement.job,
+        settlement.reason,
+        settlement.count,
+        settlement.first,
+        settlement.last,
+    ) == (
+        "q",
+        "swap",
+        2,
+        _at(1, 15),
+        _at(1, 30),
+    )
+    assert (
+        apply_attempt(oracle, stale.model_copy(update={"at": _at(1, 40)})).result.code
+        == "stale_occurrence"
+    )
+    assert oracle.store.job["q"].run_number == 1
+    assert pending_slots(oracle) == [(_at(1, 50), "q")]
+    assert consume_owned_tick(oracle, "q", index=4) == _at(1, 50)
+    assert pending_slots(oracle) == [(_at(2, 5), "q")]
 
 
-def test_an_owed_tick_at_the_instant_fires_once_and_an_unscheduled_job_keeps_its_owed_tick() -> (
-    None
-):
+def test_schedule_removal_settles_its_boundary_slot_and_keeps_the_other_overdue_token() -> None:
     catalog = lower_source(_TINY)
-    sched = Scheduler(catalog, start=_at(0))
-    sched.replace(catalog, added=(), changed=("a",), removed=(), now=_at(8), **_NO_SETTINGS)
+    oracle = active_schedule(catalog, _at(0))
+    before = oracle.store.job["a"].schedule.pending
+    swap_schedule(oracle, catalog, _at(8))
     unscheduled = lower_source(_TINY.replace('start_times: "09:00"', ""))
-    sched.replace(unscheduled, added=(), changed=("b",), removed=(), now=_at(9), **_NO_SETTINGS)
-    assert _jobs(sched.pop_due(_at(9))) == [(_at(8), "a"), (_at(9), "b")]
-    assert sched.upcoming() == [(_at(8, day=2), "a")]
-
-
-def test_a_tick_consumed_ahead_of_the_clock_is_not_fired_again() -> None:
-    catalog = lower_source(_TINY)
-    sched = Scheduler(catalog, start=_at(0))
-    assert _jobs(sched.pop_due(_at(10))) == [(_at(8), "a"), (_at(9), "b")]  # a resume sweep
-    assert sched.pop_due(_at(7)) == []  # an earlier instant moves nothing
-    sched.replace(catalog, added=(), changed=("a", "b"), removed=(), now=_at(7), **_NO_SETTINGS)
-    assert sched.upcoming() == [(_at(8, day=2), "a"), (_at(9, day=2), "b")]
-
-
-def test_with_nothing_popped_the_gap_from_the_reset_start_stays_owed() -> None:
-    """Startup step 4 applies before the sweep: the old plan's ticks since the frontier stay
-    owed, so the sweep drops and journals them (E9)."""
-    catalog = lower_source(_TINY)
-    sched = Scheduler(catalog, start=_at(8))
-    sched.replace(catalog, added=(), changed=("a",), removed=(), now=_at(12), **_NO_SETTINGS)
-    assert sched.upcoming()[0] == (_at(8), "a")
-    assert _jobs(sched.pop_due(_at(12))) == [(_at(8), "a"), (_at(9), "b")]
-    assert sched.upcoming() == [(_at(8, day=2), "a"), (_at(9, day=2), "b")]
+    swap_schedule(oracle, unscheduled, _at(9))
+    [settlement] = oracle.store.schedule_settlements
+    assert (settlement.job, settlement.count, settlement.first, settlement.last) == (
+        "b",
+        1,
+        _at(9),
+        _at(9),
+    )
+    assert oracle.store.job["a"].schedule.pending == before
+    assert pending_slots(oracle) == [(_at(8), "a")]
+    assert consume_owned_tick(oracle, "a") == _at(8)
+    assert pending_slots(oracle) == [(_at(8, day=2), "a")]
+    assert oracle.store.job["b"].run_number == 0
 
 
 def test_a_job_added_after_its_tick_waits_for_the_next_one() -> None:
-    """Opus's case: j fired at 19:11; at 23:00 an update adds k at 21:00."""
-    catalog = lower_source(_extra("j", 'days_of_week: all\nstart_times: "19:11"'))
-    sched = Scheduler(catalog, start=_at(0))
-    assert _jobs(sched.pop_due(_at(19, 11))) == [(_at(19, 11), "j")]
-    added = lower_source(
-        _extra("j", 'days_of_week: all\nstart_times: "19:11"')
-        + _extra("k", 'days_of_week: all\nstart_times: "21:00"')
-    )
-    sched.replace(added, added=("k",), changed=(), removed=(), now=_at(23), **_NO_SETTINGS)
-    assert sched.pop_due(_at(23)) == []
-    assert (_at(21, day=2), "k") in sched.upcoming()
+    original = _extra("j", 'days_of_week: all\nstart_times: "19:11"')
+    oracle = active_schedule(lower_source(original), _at(0))
+    assert consume_owned_tick(oracle, "j") == _at(19, 11)
+    pending = oracle.store.job["j"].schedule.pending
+    added = lower_source(original + _extra("k", 'days_of_week: all\nstart_times: "21:00"'))
+    swap_schedule(oracle, added, _at(23))
+    assert not oracle.store.schedule_settlements
+    assert oracle.store.job["k"].run_number == 0
+    assert oracle.store.job["j"].schedule.pending == pending
+    assert (_at(21, day=2), "k") in pending_slots(oracle)
 
 
 def test_a_changed_job_that_gains_a_tick_before_the_update_does_not_fire_it() -> None:
-    catalog = lower_source(_TINY)
-    sched = Scheduler(catalog, start=_at(0))
-    assert _jobs(sched.pop_due(_at(9))) == [(_at(8), "a"), (_at(9), "b")]
+    oracle = active_schedule(lower_source(_TINY), _at(0))
+    assert consume_owned_tick(oracle, "a") == _at(8)
+    assert consume_owned_tick(oracle, "b", index=3) == _at(9)
     gains = lower_source(_TINY.replace('start_times: "08:00"', 'start_times: "08:00, 09:30"'))
-    sched.replace(gains, added=(), changed=("a",), removed=(), now=_at(10), **_NO_SETTINGS)
-    assert sched.pop_due(_at(10)) == []
-    assert sched.upcoming()[0] == (_at(8, day=2), "a")
+    swap_schedule(oracle, gains, _at(10))
+    assert oracle.store.job["a"].run_number == 1
+    assert oracle.store.schedule_settlements == []
+    assert pending_slots(oracle)[0] == (_at(8, day=2), "a")
 
 
-def test_a_consumed_tick_does_not_repeat_through_two_replacements_before_a_pop() -> None:
-    """Astra's first case: A consumed at 08:00, then 08:00 -> 09:00 -> 08:00 at 08:00."""
+def test_two_native_swaps_do_not_restore_a_consumed_tick() -> None:
     catalog = lower_source(_TINY)
-    sched = Scheduler(catalog, start=_at(0))
-    assert _jobs(sched.pop_due(_at(8))) == [(_at(8), "a")]
+    oracle = active_schedule(catalog, _at(0))
+    old = owned_tick(oracle, "a")
+    assert consume_owned_tick(oracle, "a") == _at(8)
     nine = lower_source(_TINY.replace('start_times: "08:00"', 'start_times: "09:00"'))
-    sched.replace(nine, added=(), changed=("a",), removed=(), now=_at(8), **_NO_SETTINGS)
-    sched.replace(catalog, added=(), changed=("a",), removed=(), now=_at(8), **_NO_SETTINGS)
-    assert _jobs(sched.pop_due(_at(8))) == []
-    assert (_at(8, day=2), "a") in sched.upcoming()
+    swap_schedule(oracle, nine, _at(8))
+    swap_schedule(oracle, catalog, _at(8))
+    assert apply_attempt(oracle, old).result.code == "stale_occurrence"
+    assert oracle.store.job["a"].run_number == 1
+    assert (_at(8, day=2), "a") in pending_slots(oracle)
 
 
-def test_an_added_jobs_pending_tick_survives_a_second_replacement_before_a_pop() -> None:
-    """Astra's second case, and M3: A consumed at 08:00; N added with a tick at 08:00, then
-    replaced again at 08:00; b, changed, gains a tick at 08:00 its old plan never had."""
-    catalog = lower_source(_TINY)
-    sched = Scheduler(catalog, start=_at(0))
-    assert _jobs(sched.pop_due(_at(8))) == [(_at(8), "a")]
+def test_two_native_swaps_do_not_give_the_new_definition_the_swap_slot() -> None:
+    oracle = active_schedule(lower_source(_TINY), _at(0))
+    assert consume_owned_tick(oracle, "a") == _at(8)
     first = lower_source(_TINY + _extra("n", 'days_of_week: all\nstart_times: "08:00"'))
-    sched.replace(first, added=("n",), changed=(), removed=(), now=_at(8), **_NO_SETTINGS)
+    swap_schedule(oracle, first, _at(8))
+    first_pending = oracle.store.job["n"].schedule.pending
+    assert first_pending.due == _at(8, day=2)
     second = lower_source(
         _TINY.replace('start_times: "09:00"', 'start_times: "08:00"')
         + _extra("n", 'days_of_week: all\nstart_times: "08:00, 12:00"')
     )
-    sched.replace(second, added=(), changed=("a", "b", "n"), removed=(), now=_at(8), **_NO_SETTINGS)
-    assert _jobs(sched.pop_due(_at(8))) == [(_at(8), "b"), (_at(8), "n")]
-    assert sched.pop_due(_at(8)) == []
-    assert sched.upcoming()[:2] == [(_at(12), "n"), (_at(8, day=2), "a")]
+    swap_schedule(oracle, second, _at(8))
+    assert not oracle.store.schedule_settlements
+    second_pending = oracle.store.job["n"].schedule.pending
+    assert second_pending.due == _at(12) and second_pending.token != first_pending.token
+    assert pending_slots(oracle) == [(_at(12), "n"), (_at(8, day=2), "a"), (_at(8, day=2), "b")]
 
 
-def test_new_settings_with_a_job_left_unrebuilt_are_refused() -> None:
+def test_a_native_zone_change_replaces_every_affected_job_token() -> None:
     catalog = lower_source(_TINY)
-    sched = Scheduler(catalog, start=_at(0))
-    before = sched.upcoming()
-    moved = {**_NO_SETTINGS, "default_tz": "Europe/London"}
-    with pytest.raises(EngineError, match="not rebuilt: b, c"):
-        sched.replace(catalog, added=(), changed=("a",), removed=(), now=_at(0), **moved)
-    assert (sched.default_tz, sched.upcoming()) == (None, before)
-    sched.replace(catalog, added=(), changed=("a", "b", "c"), removed=(), now=_at(0), **moved)
-    assert sched.default_tz == "Europe/London"
-    assert sched.upcoming()[0] == (_at(7), "a")
+    oracle = active_schedule(catalog, _at(0))
+    old = {job: oracle.store.job[job].schedule.pending for job in ("a", "b")}
+    swap_schedule(oracle, catalog, _at(0), zone="Europe/London")
+    assert pending_slots(oracle) == [(_at(7), "a"), (_at(8), "b")]
+    assert all(oracle.store.job[job].schedule.pending.token != old[job].token for job in old)
+    assert oracle.store.job["c"].schedule is None
 
 
-def test_a_job_whose_type_changed_is_removed_and_added_in_the_schedule() -> None:
+def test_retype_with_the_same_recurrence_replaces_the_job_and_its_token() -> None:
     catalog = lower_source(_TINY)
-    sched = Scheduler(catalog, start=_at(0))
+    oracle = active_schedule(catalog, _at(0))
+    before = owned_tick(oracle, "a")
     retyped = lower_source(
         _TINY.replace(
             "insert_job: a\njob_type: c\ncommand: x\nmachine: m1\n", "insert_job: a\njob_type: b\n"
         )
     )
-    sched.replace(retyped, added=("a",), changed=(), removed=("a",), now=_at(0), **_NO_SETTINGS)
-    assert sched.upcoming()[0] == (_at(8), "a")
-
-
-def test_replace_refuses_names_that_do_not_match_the_catalog() -> None:
-    catalog = lower_source(_TINY)
-    sched = Scheduler(catalog, start=_at(0))
-    with pytest.raises(EngineError, match="removed job is still in the catalog"):
-        sched.replace(catalog, added=(), changed=(), removed=("c",), now=_at(0), **_NO_SETTINGS)
-    with pytest.raises(EngineError, match="not in the catalog: z"):
-        sched.replace(catalog, added=("z",), changed=(), removed=(), now=_at(0), **_NO_SETTINGS)
+    assert swap_schedule(oracle, retyped, _at(0)) == (("a",), ("a",))
+    new = owned_tick(oracle, "a", index=3)
+    assert new.at == before.at and new.schedule.occurrence.token != before.schedule.occurrence.token
+    assert apply_attempt(oracle, before).result.code == "stale_occurrence"
+    assert apply_attempt(oracle, new).result.decision == "applied"
 
 
 # ---- the commands

@@ -42,7 +42,7 @@ from dsl41.oracle import Oracle
 from dsl41.oracle_state import INJECTABLE_STATUSES, Event, EventKind, JobStatus, TraceEntry
 from dsl41.runner import Engine
 from dsl41.runner_adapters import FakeAdapter
-from dsl41.runner_admission import PROTOCOL_VERSION, addressed_key
+from dsl41.runner_admission import PROTOCOL_VERSION, Attempt, addressed_key, apply_attempt
 from dsl41.runner_clock import EngineError, RealClock, VirtualClock
 from dsl41.runner_control import (
     JOB_EVENT_VERBS,
@@ -2280,7 +2280,6 @@ def test_timers_merges_scheduler_next_ticks_due_ordered(short_root: Path) -> Non
         f'date_conditions: 1\ndays_of_week: all\nstart_times: "{tick:%H:%M}"\n'
     )
     scheduler = Scheduler(lower_source(text), start=now)
-    assert scheduler.upcoming() == [(tick, "sch_job")]  # the new snapshot API itself
 
     async def scenario() -> None:
         adapter = FakeAdapter(default=None)
@@ -2305,6 +2304,12 @@ def test_timers_merges_scheduler_next_ticks_due_ordered(short_root: Path) -> Non
             ]
             assert entries[1]["due"] == tick.isoformat()
             assert entries[0]["due"] < entries[1]["due"]
+            status = await _control_call(
+                server.path, {"cmd": "status", "job": "sch_job", "schedule_accounting": True}
+            )
+            observed = status["jobs"]["sch_job"]
+            assert observed["next_scheduled_at"] == entries[1]["due"]
+            assert observed["schedule_accounting"] == {"retained": [], "open_busy": 0}
         finally:
             await _teardown(engine, server, loop_task)
 
@@ -3220,7 +3225,8 @@ def test_dl264_everything_framing_accepts_applies_to_the_oracle(tmp_path: Path) 
     framing reads (job, name, value). `CHANGE_STATUS` and `STATUS` are also offered every status in
     `STATUSES`, with and without an exit code, on a catalog job and on a
     JOB^INST pseudo-entity. Whatever framing accepts must apply to an oracle
-    without an OracleError, from a fresh state and with the job running. A
+    without an OracleError, from a fresh state and with the job running.
+    A schedule clear composes through admission with its required job revision. A
     new verb branch in `_event_for` that frames an event the oracle refuses
     fails here without an edit to this test, provided its name is in the
     event alphabet."""
@@ -3257,7 +3263,23 @@ def test_dl264_everything_framing_accepts_applies_to_the_oracle(tmp_path: Path) 
                 oracle = Oracle(catalog)
                 if running:
                     oracle.feed(Event(at=framed.at, kind="STARTJOB", payload={"job": "st_job"}))
-                oracle.feed(framed)  # raises OracleError if framing admitted too much
+                if framed.kind == "CLEAR_SCHEDULE_FAULT":
+                    before = oracle.store.job["st_job"].model_dump()
+                    admitted = Attempt(
+                        index=1,
+                        at=framed.at,
+                        request_id="clear-proof",
+                        fingerprint="clear-proof",
+                        kind=framed.kind,
+                        payload=framed.payload,
+                        source="control",
+                        expect={"job:st_job": oracle.store.revision("job:st_job")},
+                    )
+                    result = apply_attempt(oracle, admitted).result
+                    assert result.decision == "rejected" and result.code == "schedule_not_halted"
+                    assert oracle.store.job["st_job"].model_dump() == before
+                else:
+                    oracle.feed(framed)  # raises OracleError if framing admitted too much
         verbs = {verb for verb, _ in accepted}
         assert verbs >= JOB_EVENT_VERBS | {"SET_GLOBAL", "CHANGE_STATUS"}
         assert {status for verb, status in accepted if verb == "CHANGE_STATUS"} == (

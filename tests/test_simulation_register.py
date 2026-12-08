@@ -837,13 +837,30 @@ def _run_scenario(text: str) -> tuple[Oracle, list[str], list[str]]:
                 payload[key] = json.loads(value)
             else:
                 payload[key] = int(value) if value.lstrip("-").isdigit() else value
+        if parts[1] == "EDIT_WINDOW":
+            window = payload["window"]
+            assert isinstance(window, str)
+            amended, count = re.subn(r"(?m)^run_window: .*$", f'run_window: "{window}"', jil)
+            assert count == 1
+            o.replace_catalog(
+                ir.lower_source(amended), semantics=o.semantics, tz_aliases=None, default_tz=None
+            )
+            emitted.extend(
+                event.kind for event in o.advance(T0 + timedelta(minutes=float(parts[0])))
+            )
+            continue
         scripted.append(parts[1])
+        refusal = payload.pop("bare_refusal", None)
         event = Event(
             at=T0 + timedelta(minutes=float(parts[0])),
             kind=parts[1],  # type: ignore[arg-type]
             payload=payload,
         )
-        emitted.extend(e.kind for e in o.feed(event))
+        if refusal is None:
+            emitted.extend(e.kind for e in o.feed(event))
+        else:
+            with pytest.raises(oracle_state.OracleError, match=re.escape(str(refusal))):
+                o.feed(event)
     return o, emitted, scripted
 
 
@@ -1461,7 +1478,7 @@ def test_every_provisional_row_is_followable() -> None:
 
 
 #: Qr6 left this list when DL-257 decided it: its row is supported now.
-R2_LABELS = ("Q3c", "Q3d", "E5", "E6", "E7", "E8", "E9", "Qr3", "Qr4", "Qr2")
+R2_LABELS = ("Q3c", "Q3d", "E5", "E6", "E7", "E8", "Qr3", "Qr4", "Qr2")
 
 
 @pytest.mark.parametrize("label", R2_LABELS)

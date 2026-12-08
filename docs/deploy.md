@@ -663,8 +663,8 @@ Jobs on ice and jobs already armed on hold at start are left out.
 Held jobs that are not armed and noexec jobs count (DL-483).
 A first start or a restart with no remaining missed starts prints no such report.
 Times use the engine host's local clock display (DL-473).
-The report appears only in engine start output, including `dsl41 run --ui`
-before the terminal UI attaches. Under systemd, read it with `journalctl`
+The report appears after the RESUME decision commits and before `dsl41 run --ui` opens its UI.
+Under systemd, read it with `journalctl`
 as above. [Recover after an outage](#recover-after-the-engine-or-box-dies)
 before choosing any manual catch-up.
 
@@ -1065,7 +1065,7 @@ reason, and one when it works again. What to do, by reason:
 | `<path> is not a regular file` | Point `archive_path` at a regular file, or at a path where none exists yet. |
 | `<path>: the archive file has <n> hard links; ...` | Remove the other names of the file. |
 | `<path> is not a dsl41 archive: it names no layout` | Point `archive_path` at another file, or take the way out below. The engine never writes into this file. |
-| `<path>: archive layout <name>; this build writes dsl41-archive-content-1 only` | The file is from another build or an earlier layout. Run the build that wrote it, or take the way out below. |
+| `<path>: archive layout <name>; this build writes dsl41-archive-content-2 only` | The file is from another build or an earlier layout. Run the build that wrote it, or take the way out below. |
 | `<path>: journal_mode is '<mode>', the archive needs WAL` | A tool changed the file's journal mode. With the engine stopped, run `sqlite3 <path> 'PRAGMA journal_mode=WAL'`. |
 | `<what> is not UTF-8 text and cannot be archived: ...` | A live record the archive cannot hold verbatim. Report it as a defect; pruning waits. |
 | `the live configuration rev <n> does not match its digest` | The live store's configuration row is damaged. Report it as a defect; pruning waits. |
@@ -1266,11 +1266,11 @@ same path. Restore any unit drop-ins. If you restore unit files, run
 `systemctl enable dsl41-engine.service` if the service should start at boot. Follow
 [recovery](#recover-after-the-engine-or-box-dies) to start and check the engine.
 
-A restore of the live store to an older copy beside a newer archive (an
-`archive_path` outside the run root, or an `archive.db` kept from after the
-backup) needs no step for the archive: its first rounds record the restored
-line's history list, and the archive keeps both lines
-([Keep the archive](#keep-the-archive)).
+When the live-store backup and the archive use the same supported archive
+layout, you can restore the live store beside a newer archive. Its first
+rounds record the restored line's history, and the archive keeps both lines.
+Across the [v29 to v30 conversion](#convert-a-quiet-v29-root-to-v30), restore
+both databases from the same backup (DL-594).
 
 ## Reload a changed estate
 
@@ -1482,6 +1482,187 @@ release to read the old root's history, and start the new release on a fresh
 run root with the [fresh-root steps](#upgrade-the-engine) below. Record the
 held and iced jobs first: a fresh root does not know them. The owner ruled
 this for now; it may change.
+
+### Convert a quiet v29 root to v30
+
+Use the offline `dsl41-cold` entry point for a v29 store with a private
+`archive.db` in its canonical run root (DL-594). Keep both installed runtimes. The
+converter rejects external, shared and absent archives. A legacy invocation
+that cannot already resume with `run --config` still needs a fresh root.
+
+Use separate installed prefixes for the old DSL41, new DSL41 and the
+qualified migr8 from source `33c5d4e`. Use their verified release wheels.
+Two DSL41 wheels can have the same filename or project version. Use each
+wheel's published digest to select it. Get the installed package digests
+for the site file using the new entry point. The old interpreter must report
+state 29 with archive layout `dsl41-archive-content-1`. The new one must
+report state 30 with `dsl41-archive-content-2`.
+
+```sh
+V29=/opt/dsl41/releases/v29-build
+V30=/opt/dsl41/releases/v30-build
+MIGR8=/opt/dsl41/releases/migr8-33c5d4e
+COLD="$V30/bin/dsl41-cold"
+SITE=/etc/dsl41/cold.toml
+"$COLD" identify --python "$V29/bin/python"
+"$COLD" identify
+```
+
+Create the site file using the verified installed package digests above. Put
+the service user's private state directory outside the run root, with room
+for the backup. It can use a different filesystem. The service user needs a
+writable, searchable parent of the run root, with room on that filesystem for
+a staged restore. The run root itself cannot be a mountpoint. Keep the site
+configuration and exact package inputs until the restore window is over. `force_watchers` only names file watchers from
+`hold_jobs` that are approved for explicit kickoff when unhold leaves them
+idle.
+
+```toml
+config = "/etc/dsl41/dsl41.toml"
+state_dir = "/srv/dsl41/maintenance/nightbank-v30"
+v29_python = "/opt/dsl41/releases/v29-build/bin/python"
+migr8_python = "/opt/dsl41/releases/migr8-33c5d4e/bin/python"
+v29_digest = "<installed v29 digest>"
+v30_digest = "<installed v30 digest>"
+hold_jobs = ["file_watch"]
+force_watchers = ["file_watch"]
+```
+
+1. As the service user, apply the selected maintenance holds while v29 is
+   serving. `holds` records existing holds and applies holds to eligible jobs.
+   Its `waiting` array names jobs that still need attention. An active watch
+   keeps watching. Let the work settle or end it through the ordinary estate
+   procedure. Run `holds` again until `complete` is true. Keep other operators
+   and automatic submissions out of the maintenance window.
+
+   ```sh
+   "$COLD" --site "$SITE" holds
+   "$COLD" --site "$SITE" inhibit
+   ```
+
+2. Install the guarded `ExecStart` in a drop-in for the existing service. Keep
+   its user, cgroup, mount and clock ordering and exit 2 restart prevention.
+   Keep `ExecStop` on the same control socket. Reload the manager and verify
+   that its effective `ExecStart` uses the guard before stopping v29. Exclude
+   any other service, timer, or direct command that can start this root.
+
+   ```ini
+   [Service]
+   ExecStart=
+   ExecStart=/opt/dsl41/releases/v30-build/bin/dsl41-cold --site /etc/dsl41/cold.toml launch
+   ExecStop=
+   ExecStop=/opt/dsl41/releases/v30-build/bin/dsl41 engine stop --wait --socket /srv/dsl41/runs/nightbank/control.sock
+   ```
+
+   ```sh
+   systemctl daemon-reload
+   systemctl show -p ExecStart dsl41-engine.service
+   systemctl stop dsl41-engine.service
+   systemctl show -p ActiveState -p MainPID dsl41-engine.service
+   ```
+
+3. As the service user, check the stopped root, then convert it. A clean stop
+   marker alone does not qualify. The check also reads the snapshot and any
+   unpaid attempt, dispatch, follow-up or update. The converter repeats the
+   check with the service, leader and archive locks held. It verifies a
+   whole-root backup, catches the v29 archive up and verifies the original
+   records and lineage. It commits the archive before cutting the live
+   store. If interrupted, keep the guard inhibited and rerun `convert` with
+   the same site file, installed runtimes and state directory. Preserve the
+   backup and named refusal if a check fails.
+
+   ```sh
+   "$COLD" --site "$SITE" check
+   "$COLD" --site "$SITE" convert
+   "$COLD" --site "$SITE" admit
+   ```
+
+4. Start the guarded unit and inspect the target status while holds remain in
+   force. Keep the estate under maintenance control until you finish these
+   checks. The active history begins at the cut. Archived records keep their
+   original line. An old request ID can receive a new decision in v30, so
+   reconcile any uncertain pre-cut request with v29 records before sending
+   work. Keep the guarded unit through release. To restart after a
+   later stop and `inhibit`, run `admit` again. It checks the installed
+   runtime and the same live root and archive using the recorded admission.
+   Accepted configuration edits at the same path do not require conversion.
+
+   ```sh
+   systemctl start dsl41-engine.service
+   "$V30/bin/dsl41" query status --socket /srv/dsl41/runs/nightbank/control.sock
+   ```
+
+5. Release the recorded maintenance holds when ready to run work. The tool
+   records release before acting. It checks each watcher again after unhold
+   and pins an explicit kickoff to the observed job revision. After a lost
+   reply, rerun `release` with the same site file. Use the site-approved
+   procedure for parent boxes. Check retained box, run and watcher evidence
+   before repeating a kickoff or applying a seed.
+
+   ```sh
+   "$COLD" --site "$SITE" release
+   ```
+
+#### Return to ordinary service after release
+
+Keep the guard until conversion or restore is complete. For a successful
+upgrade, use the successful `release` result and check that each recorded
+operation has `done: true`. The presence of `released.json` alone does not
+show that release finished. Check the active unit and the completed release
+before changing the launcher.
+
+During a quiet service window, stop the unit and check the admitted v30
+root and archive again. `admit` must succeed before you change the unit.
+
+```sh
+"$V30/bin/dsl41" query status --json --socket /srv/dsl41/runs/nightbank/control.sock
+systemctl stop dsl41-engine.service
+"$COLD" --site "$SITE" inhibit
+"$COLD" --site "$SITE" admit
+```
+
+Replace the cold drop-in with the ordinary packaged v30 command. Keep the
+same user, mounts, clock ordering, cgroup and stop socket.
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/opt/dsl41/releases/v30-build/bin/dsl41 run --config /etc/dsl41/dsl41.toml
+ExecStop=
+ExecStop=/opt/dsl41/releases/v30-build/bin/dsl41 engine stop --wait --socket /srv/dsl41/runs/nightbank/control.sock
+```
+
+```sh
+systemctl daemon-reload
+systemctl show -p ExecStart dsl41-engine.service
+systemctl start dsl41-engine.service
+"$V30/bin/dsl41" query status --json --socket /srv/dsl41/runs/nightbank/control.sock
+```
+
+Check `RUNNING` and the intended configuration on the restored ordinary
+launcher. Follow the supported upgrade procedure again for a future state
+transition. Keep the conversion evidence according to the site's retention
+policy.
+
+#### Restore before release
+
+Stop the guarded unit and inhibit starts. `rollback` refuses after release
+begins, after a post-cut dispatch or admitted start, or when the journal
+cannot establish that no work ran. Resolve external effects before any restore
+outside this procedure. Restore copies the sealed backup to a private sibling
+of the run root before replacing it. The sibling keeps the withdrawn root,
+and `rollback` reports its path. The backup stays in the external state
+directory. Rerun an interrupted restore with the same site file. Admission selects the old runtime when the restored pair verifies.
+
+```sh
+systemctl stop dsl41-engine.service
+"$COLD" --site "$SITE" inhibit
+"$COLD" --site "$SITE" rollback
+"$COLD" --site "$SITE" admit
+systemctl start dsl41-engine.service
+```
+
+The following fixed-path recipe serves other upgrades.
 
 For one package that replaces the engine at the unit's fixed executable path,
 use the following variant (DL-474). It also covers a package that carries estate
@@ -1769,6 +1950,11 @@ Restart runs launch preflight against the stored catalog and current host
 settings without applying lint refusal. It does not lower the applied v3
 capture or import Python. Captured JIL is parsed only for `spec` views; if the
 scanner rejects it, those views return `jil: null` and the engine still runs.
+A named date-dependent schedule refusal on an accepted job becomes a durable
+job fault in recovery. Other jobs and authorized stops continue. Recovery
+checks a still-stopping update's captured plan and execution prerequisites
+before starting. The candidate's schedule takes effect and is evaluated when
+that revision applies.
 After startup a synchronous source scan reports
 `N pending source changes; run dsl41 reread -S SOCKET` once when N is above zero (DL-483).
 That count measures source drift, not compiler behavior. After a compiler

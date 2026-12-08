@@ -55,6 +55,7 @@ the item, never on the recipient's row.
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
+from datetime import datetime
 from typing import Any, Final, cast
 
 from dsl41.capacity import DemandEntry, takes_machine_load, to_reservations
@@ -133,7 +134,7 @@ from dsl41.oracle_intents import (
     Step,
 )
 from dsl41.oracle_schedule import OracleSchedule
-from dsl41.oracle_state import FAILED, LIVE, LIVE_OR_QUEUED, TERMINAL, CarriedRows
+from dsl41.oracle_state import FAILED, LIVE, LIVE_OR_QUEUED, TERMINAL, CarriedRows, ProtectedRun
 from dsl41.scan_chart import SCAN, SCAN_KEY
 from dsl41.semantics import SemanticSwitches
 from dsl41.state_machine import Context, Effects, StatechartError
@@ -177,6 +178,21 @@ class OracleCascade(OracleSchedule):
     """`OracleSchedule` with the cascade on the executor's worklist: the consequences a row's
     action reports, the moments, and their bookkeeping."""
 
+    def terminal_precedes(self, job: str, at: datetime | None) -> bool:
+        if not self.stop_protection:
+            return False
+        run = self._runtime(job).run_number
+        return any(
+            fact.phase == "terminal"
+            and fact.job == job
+            and fact.run_number == run
+            and (
+                fact.time_before_terminal is None
+                or (at is not None and fact.time_before_terminal < at)
+            )
+            for fact in self.stop_protection
+        )
+
     def __init__(
         self,
         catalog: CatalogIR,
@@ -193,6 +209,7 @@ class OracleCascade(OracleSchedule):
             default_tz=default_tz,
             semantics=semantics,
         )
+        self.stop_protection: tuple[ProtectedRun, ...] = ()
         self._cascade_idle()
 
     def _cascade_idle(self) -> None:
@@ -801,6 +818,8 @@ class OracleCascade(OracleSchedule):
         for member in self._members(box):
             if not self._still_the_run(box, run):
                 return
+            if self.terminal_precedes(member, self._now):
+                continue
             yield Step(send=(self._to(member, BOX_ENDS, Rule(box=box, units=self._units(member))),))
 
     def _inject_tail(self, job: str, box: str, status: str, run: int) -> Iterator[Step]:

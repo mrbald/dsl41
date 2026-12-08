@@ -296,30 +296,19 @@ def test_dl534_outside_the_window_nearer_the_close_skips() -> None:
     assert (answer["disposition"], _deciding(answer)) == ("skip", ["window"])
 
 
-def test_dl534_an_armed_job_whose_update_dropped_its_condition_is_admitted_inside_its_window() -> (
-    None
-):
-    """spec-reload: a kept row keeps its arm and its new definition is read from the next input
-    on; with its condition gone, no wake comes, and inside its window every gate is open."""
-    # the 08:00 tick arms `d` on its false condition
+def test_dl534_an_own_condition_edit_closes_the_date_gate_until_a_new_start() -> None:
+    """The old tick arm is withdrawn even when the new condition is easier (DL-591)."""
     oracle = _oracle(_job("d", _DATED + 'condition: v(G) = "go"\n'), _ev("STARTJOB", "d"))
+    assert oracle.store.job["d"].armed
     oracle.replace_catalog(
         lower_source(_job("d", _DATED)), semantics=resolve({}), tz_aliases=None, default_tz=None
     )
-    oracle.advance(_at(150))  # 10:30, inside the window
-    assert oracle.store.job["d"].armed and oracle.store.job["d"].status == "INACTIVE"
-    answer = _decides(oracle, "d")
-    assert answer["disposition"] == "admit"
-    assert _gates(answer) == [
-        ("ice", "open"),
-        ("hold", "open"),
-        ("date", "open"),
-        ("window", "open"),
-        ("noexec", "open"),
-    ]
-    assert [gate["text"] for gate in answer["gates"]][2:4] == ["armed", "inside run_window"]
-    tomorrow = datetime(2026, 7, 2, 8, 0)
-    assert [entry["kind"] for entry in wake(oracle, "d", tomorrow)] == ["tick"]
+    oracle.advance(_at(150))
+    assert not oracle.store.job["d"].armed and oracle.store.job["d"].status == "INACTIVE"
+    assert _deciding(_decides(oracle, "d")) == ["date"]
+    assert any(entry.transition == "SCHED_DISARM" for entry in oracle.trace())
+    oracle.feed(_ev("STARTJOB", "d", 150))
+    assert oracle.store.job["d"].status == "RUNNING"
 
 
 @pytest.mark.parametrize(
@@ -925,7 +914,15 @@ def _kinds(answer: dict[str, Any]) -> list[tuple[str, str | None]]:
 def test_dl534_a_dated_job_s_wake_is_its_next_tick_from_the_scheduler() -> None:
     text = _job("d", 'date_conditions: 1\ndays_of_week: all\nstart_times: "09:30"\n')
     engine = _engine(text, scheduler=True)
-    answer = _served(engine, "d")
+
+    async def scenario():
+        try:
+            await engine.run_until_quiescent(T0)
+            return _served(engine, "d")
+        finally:
+            await engine.shutdown()
+
+    answer = asyncio.run(scenario())
     assert _kinds(answer) == [("tick", datetime(2026, 7, 1, 9, 30).isoformat())]
 
 
@@ -944,29 +941,36 @@ def test_dl534_a_dated_job_whose_only_time_is_a_window_has_no_tick() -> None:
     assert oracle.store.job["w"].status == "RUNNING"
 
 
-def test_dl534_a_tick_the_scheduler_owes_is_named_after_the_schedule_is_removed() -> None:
-    """spec-reload: an update that removes a job's schedule at its due tick leaves the tick
-    owed, and the scheduler fires it, so the wake names it."""
+def test_dl534_a_removed_schedule_has_no_next_tick_after_its_due_slot_is_settled() -> None:
+    import asyncio
+
     dated = _job("d", 'date_conditions: 1\ndays_of_week: all\nstart_times: "09:00"\n')
-    plain = _job("d")
-    scheduler = Scheduler(lower_source(dated), start=T0)
-    nine = datetime(2026, 7, 1, 9, 0)
-    scheduler.replace(
-        lower_source(plain),
-        added=(),
-        changed=("d",),
-        removed=(),
-        now=nine,
-        default_tz=None,
-        tz_aliases=None,
-        semantics=None,
-    )
-    assert scheduler.next_tick("d") == nine
-    oracle = _oracle(plain)
-    assert wake(oracle, "d", scheduler.next_tick("d")) == [
-        {"kind": "tick", "text": "its next scheduled tick", "job": None, "at": nine.isoformat()}
-    ]
-    assert [event.payload["job"] for event in scheduler.pop_due(nine)] == ["d"]
+    nine = datetime(2026, 7, 1, 9)
+
+    async def scenario():
+        engine = _engine(dated, scheduler=True)
+        try:
+            await engine.run_until_quiescent(T0)
+            assert _kinds(_served(engine, "d")) == [("tick", nine.isoformat())]
+            engine.oracle.replace_catalog(
+                lower_source(_job("d")),
+                semantics=engine.oracle.semantics,
+                tz_aliases=None,
+                default_tz=None,
+                schedule_at=nine,
+            )
+            [interval] = engine.oracle.store.schedule_settlements
+            assert (interval.reason, interval.first, interval.last, interval.count) == (
+                "swap",
+                nine,
+                nine,
+                1,
+            )
+            assert "tick" not in {kind for kind, _ in _kinds(_served(engine, "d"))}
+        finally:
+            await engine.shutdown()
+
+    asyncio.run(scenario())
 
 
 def test_dl534_a_condition_only_job_and_a_job_with_nothing() -> None:

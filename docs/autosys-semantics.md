@@ -875,6 +875,12 @@ would wait … it will run immediately after the next time [the predecessor] com
 successfully, regardless of how far in the future that is", reset only by a (force-)start or
 a JIL update. **[V]**
 
+In the runner, an edit to the job's own lowered definition withdraws its old
+arm and postponed starts in the first input after the swap (DL-591). A change
+only to a referenced calendar can replace a future occurrence while preserving
+the arm from a slot already decided. A running box keeps its member verdicts.
+A waiting member that loses a start path follows the normal job permission.
+
 Pins around the arm:
 - A tick blocked at ON_ICE (SEM-20 reoccurrence) or at box-not-RUNNING does NOT arm. This
   includes a HELD member of a box that is not running. A tick on a live job does not arm.

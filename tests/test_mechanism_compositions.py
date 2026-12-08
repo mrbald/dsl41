@@ -13,7 +13,8 @@ from dsl41.autocal import CalendarRuleError, compile_calendar
 from dsl41.ir import CatalogIR, lower_source
 from dsl41.oracle import Oracle
 from dsl41.oracle_state import Event
-from dsl41.runner_scheduler import Scheduler
+from dsl41.job_schedule import ScheduleResume, ScheduleTick
+from dsl41.runner_admission import Attempt, apply_attempt
 from dsl41.semantics import resolve as resolve_switches
 
 Runtime = Oracle | EngineHarness
@@ -49,9 +50,21 @@ def catalog(text: str) -> CatalogIR:
 def runtime_factory(request: pytest.FixtureRequest) -> Iterator[Callable[..., Runtime]]:
     instances: list[Runtime] = []
 
-    def make(text: str, switches: dict[str, str] | None = None) -> Runtime:
-        cls = Oracle if request.param == "oracle" else EngineHarness
-        runtime = cls(catalog(text), semantics=resolve_switches(switches or {}))
+    def make(
+        text: str, switches: dict[str, str] | None = None, *, native_schedule: bool = False
+    ) -> Runtime:
+        reading = resolve_switches(switches or {})
+        if request.param == "engine":
+            runtime = EngineHarness(
+                catalog(text), semantics=reading, schedule_opening=T0 if native_schedule else None
+            )
+        else:
+            runtime = Oracle(catalog(text), semantics=reading)
+            if native_schedule:
+                with runtime.batch(T0):
+                    runtime.resume_schedules(
+                        ScheduleResume(opening=T0, admission_floor=T0, floor=T0, genesis=True)
+                    )
         instances.append(runtime)
         return runtime
 
@@ -289,14 +302,26 @@ SCHEDULED = (
 )
 
 
-def tick(runtime: Runtime, scheduler: Scheduler, minute: int) -> None:
+def tick(runtime: Runtime, minute: int) -> None:
     at = T0 + timedelta(minutes=minute)
-    events = scheduler.pop_due(at)
-    assert [(event.kind, event.at, event.payload) for event in events] == [
-        ("STARTJOB", at, {"job": "timed_box"})
-    ]
-    for event in events:
-        runtime.feed(event)
+    if isinstance(runtime, EngineHarness):
+        runtime.advance(at)
+    else:
+        row = runtime.store.job["timed_box"]
+        occurrence = row.schedule.pending
+        assert occurrence.due == at
+        attempt = Attempt(
+            at=at,
+            index=2 + minute,
+            request_id=f"engine:{2 + minute}",
+            fingerprint="tick",
+            source="scheduler",
+            kind="STARTJOB",
+            payload={"job": "timed_box"},
+            schedule=ScheduleTick(job="timed_box", occurrence=occurrence, revision=row.state_rev),
+        )
+        assert apply_attempt(runtime, attempt).result.decision == "applied"
+    assert runtime.store.job["timed_box"].schedule.boundary == at
 
 
 @pytest.mark.parametrize(
@@ -307,16 +332,10 @@ def tick(runtime: Runtime, scheduler: Scheduler, minute: int) -> None:
 def test_sem32_scheduled_done_atomic_vector(
     runtime_factory: Callable[..., Runtime], mode: str, release_at: float, outcome: str
 ) -> None:
-    runtime = runtime_factory(SCHEDULED, {"queued-recheck": mode})
-    scheduler = Scheduler(
-        catalog(SCHEDULED),
-        start=T0,
-        default_tz="UTC",
-        semantics=resolve_switches({"queued-recheck": mode}),
-    )
+    runtime = runtime_factory(SCHEDULED, {"queued-recheck": mode}, native_schedule=True)
     feed(runtime, 0, "STARTJOB", "amber_holder")
     feed(runtime, 0, "STARTJOB", "blue_holder")
-    tick(runtime, scheduler, 0)
+    tick(runtime, 0)
     assert runtime.store.job["timed_box"].armed
     assert_states(runtime, timed_box="INACTIVE", timed_child="INACTIVE")
     assert_runs(runtime, amber_holder=1, blue_holder=1)
@@ -341,7 +360,7 @@ def test_sem32_scheduled_done_atomic_vector(
         assert_runs(runtime, amber_holder=1, blue_holder=1, probe=1)
         end(runtime, 9, "producer", outcome)
         assert_states(runtime, timed_box="INACTIVE", timed_child="INACTIVE")
-        tick(runtime, scheduler, 10)
+        tick(runtime, 10)
     assert_states(runtime, timed_box="RUNNING", timed_child="RUNNING")
     assert not runtime.store.job["timed_box"].armed
     assert_units(runtime, **{"r:amber": 1, "r:blue": 1})
@@ -358,7 +377,7 @@ def test_sem32_scheduled_done_atomic_vector(
     assert_units(runtime)
     next_tick = 20 if rejected else 10
     end(runtime, next_tick - 1, "producer", outcome)
-    tick(runtime, scheduler, next_tick)
+    tick(runtime, next_tick)
     assert_states(runtime, timed_box="RUNNING", timed_child="RUNNING")
     assert_units(runtime, **{"r:amber": 1, "r:blue": 1})
     assert_runs(

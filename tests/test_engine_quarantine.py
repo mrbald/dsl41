@@ -538,14 +538,19 @@ def test_rehearse_exits_non_zero_on_a_time_half_stop(
 
     if armed:
         monkeypatch.setattr(Oracle, "_fire_timers_due", fire)
-    result = _rehearse(tmp_path)
+    root = tmp_path / "native"
+    result = _rehearse(tmp_path, "--run-root", str(root))
     if not armed:
         assert result.exit_code == 0, result.output
         return
     assert result.exit_code == 1, result.output
-    assert "rehearse failed: engine stopped before admitting input" in result.output
-    assert "STARTJOB for job d from scheduler" in result.output
-    assert "its time half raised RuntimeError: an injected timer fault" in result.output
+    assert type(result.exception) is RuntimeError
+    assert str(result.exception) == "an injected timer fault"
+    assert "an injected timer fault" in result.output
+    wires = read_journal(root)
+    assert [wire["schedule"]["action"] for wire in wires if wire.get("schedule")] == ["resume"]
+    assert not [wire for wire in wires if wire.get("kind") == "STARTJOB"]
+    assert not [wire for wire in wires if wire.get("code") == "engine_apply_faulted"]
 
 
 @pytest.mark.parametrize("armed", [True, False])
@@ -572,12 +577,12 @@ def test_rehearse_names_a_quarantined_input_and_the_journal_narrates_it(
         assert "d RUNNING->SUCCESS" in journal.output
         return
     assert played.exit_code == 1, played.output
-    assert "quarantined input 2: quarantined: applying STATUS for job d run 1 from adapter" in (
+    assert "quarantined input 3: quarantined: applying STATUS for job d run 1 from adapter" in (
         played.output
     )
-    assert f"{QUARANTINE_LOG_PREFIX}: input 2: " in played.output
+    assert f"{QUARANTINE_LOG_PREFIX}: input 3: " in played.output
     assert (
-        "rejected input 2 (STATUS for job d run 1 from adapter): engine_apply_faulted:"
+        "rejected input 3 (STATUS for job d run 1 from adapter): engine_apply_faulted:"
         " quarantined: applying STATUS for job d run 1 from adapter at"
     ) in journal.output
     assert "d RUNNING->SUCCESS" not in journal.output

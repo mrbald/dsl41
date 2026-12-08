@@ -61,7 +61,6 @@ if TYPE_CHECKING:
     from dsl41.runner_control import ControlServer
     from dsl41.runner_ledger import LeaderLock
     from dsl41.runner_clock import VirtualClock, ZeroDelayCycleError
-    from dsl41.runner_scheduler import Scheduler
     from dsl41.runner_config import RuntimeProfile
     from dsl41.runner import Engine
     from dsl41.runner_history import RunRow
@@ -998,7 +997,6 @@ async def _validate_before_lock(
     hook_configured: bool = False,
 ) -> None:
     """DL-433: an invalid existing store must not gain a missing leader.lock."""
-    from datetime import UTC, datetime
     from dsl41 import main_config
     from dsl41.runner_config import load_settings, with_host_settings
     from dsl41.runner_clock import EngineError, RealClock
@@ -1019,15 +1017,13 @@ async def _validate_before_lock(
         )
 
     settings = load_settings(run_root, create=False).overridden(**(overrides or {}))
-    wiring = wire_from_profile(
-        catalog, profile, start=datetime.now(UTC).replace(tzinfo=None), settings=settings
-    )
+    wiring = wire_from_profile(profile, settings=settings)
     await validate_resume(
         catalog,
         run_root,
         clock=RealClock(),
         adapters=wiring.adapters,
-        scheduler=wiring.scheduler,
+        enable_schedules=True,
         declared=profile,
         machines=wiring.machines,
         settings=settings,
@@ -1243,7 +1239,7 @@ async def _serve(
     acquires goes on `held` as it comes to exist, for `_serve_run` to settle and leave."""
     import asyncio
 
-    from datetime import UTC, datetime
+    from datetime import datetime
 
     from dsl41.runner_startup import arm_archive, start_run, wire_from_profile
     from dsl41.runner_control import ControlServer
@@ -1333,9 +1329,7 @@ async def _serve(
     # ONE wiring builder (DL-137): genesis and restart build adapters and scheduler from the
     # PROFILE and the settings
     try:
-        wiring = wire_from_profile(
-            catalog, profile, start=datetime.now(UTC).replace(tzinfo=None), settings=settings
-        )
+        wiring = wire_from_profile(profile, settings=settings)
     except EngineError as exc:
         return _refused(exc)
     restart_warnings: list[PreflightItem] = []
@@ -1346,7 +1340,7 @@ async def _serve(
                 run_root,
                 clock=clock,
                 adapters=wiring.adapters,
-                scheduler=wiring.scheduler,
+                enable_schedules=True,
                 hold_open=True,
                 lock=lock,
                 # the launch options no wired object can report (machine identity and policy):
@@ -1368,7 +1362,7 @@ async def _serve(
                 run_root,
                 clock=clock,
                 adapters=wiring.adapters,
-                scheduler=wiring.scheduler,
+                enable_schedules=True,
                 hold_open=True,
                 lock=lock,
                 launched=profile,
@@ -1608,60 +1602,58 @@ def _rollup(
 
 
 def _rehearsal_doc(
-    trace: "list[TraceEntry]", catalog_jobs: "Mapping[str, JobIR]"
+    trace: list[TraceEntry],
+    catalog_jobs: Mapping[str, JobIR],
+    settlements: list[dict[str, Any]],
+    open_busy: dict[str, int | None],
 ) -> dict[str, Any]:
-    """The --format json document: the full trace plus the rollup rows, built only on the json
-    path."""
     return {
-        "trace": [t.model_dump(mode="json", exclude_none=True) for t in trace],
+        "trace": [entry.model_dump(mode="json", exclude_none=True) for entry in trace],
         "jobs": _rollup(trace, catalog_jobs),
-        **_schedule_refusals(trace),
+        "schedule_settlements": settlements,
+        "schedule_open_busy": open_busy,
     }
 
 
-def _schedule_refusals(trace: list[TraceEntry]) -> dict[str, dict[str, int]]:
-    """The schedule fires refused during an active run or a queued start, across all runs."""
-    from dsl41.start_refusals import scheduler_refusal_counts
-
-    running: dict[str, int] = {}
-    queued: dict[str, int] = {}
-    counts = scheduler_refusal_counts(t.model_dump() for t in trace)
-    for (job, _run, status_class), count in counts.items():
-        if status_class == "RUNNING":
-            running[job] = running.get(job, 0) + count
-        elif status_class == "QUE_WAIT":
-            queued[job] = queued.get(job, 0) + count
-    return {
-        "schedule_fired_while_running": dict(sorted(running.items())),
-        "schedule_fired_while_queued": dict(sorted(queued.items())),
-    }
-
-
-def _emit_schedule_refusals(trace: list[TraceEntry]) -> None:
-    for key, counts in _schedule_refusals(trace).items():
-        if counts:
-            typer.echo(f"-- {key.replace('_', ' ')} --")
-            for job, count in counts.items():
-                typer.echo(f"{job} count={count}")
+def _emit_schedule_accounting(
+    settlements: list[dict[str, Any]], open_busy: dict[str, int | None]
+) -> None:
+    if settlements or open_busy:
+        typer.echo("-- schedule accounting --")
+        for interval in settlements:
+            typer.echo(
+                f"{interval['job']} {interval['reason']} count={interval['count']}"
+                f" ({interval['first']} through {interval['last']})"
+            )
+        for name, count in open_busy.items():
+            typer.echo(f"{name} open busy count={count if count is not None else 'unknown'}")
 
 
 def _emit_rehearsal(
-    trace: list[TraceEntry], catalog_jobs: "Mapping[str, JobIR]", *, fmt: RehearseFormat
+    trace: list[TraceEntry],
+    catalog_jobs: Mapping[str, JobIR],
+    *,
+    fmt: RehearseFormat,
+    settlements: list[dict[str, Any]],
+    open_busy: dict[str, int | None],
 ) -> None:
-    """The rehearse report: the trace, and the per-job rollup ("which job fired how often",
-    DL-180)."""
+    """Write rehearsal trace, run totals and schedule accounting (DL-591)."""
     import json as json_mod
 
     if fmt is RehearseFormat.json:
-        typer.echo(json_mod.dumps(_rehearsal_doc(trace, catalog_jobs), sort_keys=True))
+        typer.echo(
+            json_mod.dumps(
+                _rehearsal_doc(trace, catalog_jobs, settlements, open_busy), sort_keys=True
+            )
+        )
         return
-    for t in trace:
-        typer.echo(_trace_line(t))
+    for entry in trace:
+        typer.echo(_trace_line(entry))
     if fmt is RehearseFormat.summary:
         typer.echo("-- summary: runs per job --")
         for name, row in _rollup(trace, catalog_jobs).items():
             typer.echo(f"{name} runs={row['runs']} final={row['final_status'] or '-'}")
-    _emit_schedule_refusals(trace)
+    _emit_schedule_accounting(settlements, open_busy)
 
 
 def _emit_cadence_check(
@@ -1670,6 +1662,8 @@ def _emit_cadence_check(
     runs_before: dict[str, int],
     *,
     fmt: RehearseFormat,
+    settlements: list[dict[str, Any]],
+    open_busy: dict[str, int | None],
     start_dt: "datetime",
     horizon: "datetime",
     timezone: str | None,
@@ -1786,7 +1780,7 @@ def _emit_cadence_check(
             raise typer.Exit(1)
     trace = engine.oracle.trace()
     if fmt is RehearseFormat.json:
-        doc = _rehearsal_doc(trace, catalog.jobs)
+        doc = _rehearsal_doc(trace, catalog.jobs, settlements, open_busy)
         doc["cadence_check"] = check.model_dump(mode="json")
         typer.echo(json_mod.dumps(doc, sort_keys=True))
     else:
@@ -1795,7 +1789,7 @@ def _emit_cadence_check(
                 typer.echo(_trace_line(t))
         for line in render_text(check):
             typer.echo(line)
-        _emit_schedule_refusals(trace)
+        _emit_schedule_accounting(settlements, open_busy)
     if check.findings:
         raise typer.Exit(3)
 
@@ -1829,7 +1823,6 @@ def _rehearsal_engine(
     run_root: "Path | None",
     clock: "VirtualClock",
     adapters: "dict[str, FakeAdapter]",
-    scheduler: "Scheduler",
     *,
     timezone: "str | None",
     tz_aliases: "dict[str, str] | None",
@@ -1852,7 +1845,7 @@ def _rehearsal_engine(
             run_root,
             clock=clock,
             adapters=adapters,
-            scheduler=scheduler,
+            enable_schedules=True,
             launched=launched,
         )
     except EngineError as exc:
@@ -1973,7 +1966,6 @@ def rehearse(
 
     from dsl41.oracle_state import OracleError
     from dsl41.runner_clock import EngineError, VirtualClock, ZeroDelayCycleError
-    from dsl41.runner_scheduler import Scheduler
     from dsl41.semantics import resolve as resolve_switches
 
     main_path = selected_config(ctx, config, bool(files) or manifest is not None)
@@ -2066,23 +2058,12 @@ def rehearse(
             raise typer.Exit(refuse(exc)) from exc
         adapter, parked_fw, no_success = check_adapter(catalog, adapter)
     clock = VirtualClock(start_dt)
-    try:
-        scheduler = Scheduler(
-            catalog,
-            start=start_dt,
-            default_tz=timezone,
-            tz_aliases=tz_aliases,
-            semantics=switches,
-        )
-    except EngineError as exc:
-        raise typer.Exit(refuse(exc)) from exc
     adapters = {"CMD": adapter, "FW": adapter}
     engine = _rehearsal_engine(
         catalog,
         run_root,
         clock,
         adapters,
-        scheduler,
         timezone=timezone,
         tz_aliases=tz_aliases,
         overrides=overrides,
@@ -2100,9 +2081,14 @@ def rehearse(
         finally:
             await engine.shutdown()
 
+    from dsl41.runner_journal import schedule_settlements
+
     cycle: ZeroDelayCycleError | None = None
+    settlements: list[dict[str, Any]] = []
     try:
         asyncio.run(_play())
+        if engine.journal is not None:
+            settlements = schedule_settlements(engine.journal.store)
     except ZeroDelayCycleError as exc:
         if not check_cadence:
             typer.echo(f"rehearse failed: {exc}", err=True)
@@ -2124,14 +2110,27 @@ def rehearse(
         for line in lost_lines(lost):
             typer.echo(line, err=True)
         raise typer.Exit(1)
+    open_busy = {
+        name: count
+        for name in sorted(catalog.jobs)
+        if (count := engine.open_schedule_skips(name, horizon)) != 0
+    }
     if not check_cadence:
-        _emit_rehearsal(engine.oracle.trace(), catalog.jobs, fmt=output)
+        _emit_rehearsal(
+            engine.oracle.trace(),
+            catalog.jobs,
+            fmt=output,
+            settlements=settlements,
+            open_busy=open_busy,
+        )
         return
     _emit_cadence_check(
         engine,
         catalog,
         runs_before,
         fmt=output,
+        settlements=settlements,
+        open_busy=open_busy,
         start_dt=start_dt,
         horizon=horizon,
         timezone=timezone,

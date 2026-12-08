@@ -62,12 +62,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from dsl41 import runner
-from dsl41.display_time import format_local_at
 from dsl41.engine_charts import ENGINE_STOP, AttemptOutcome, ExitRecord
 from dsl41.ir import CatalogIR, JobIR
 from dsl41.reload_diff import catalog_hash_v2
+from dsl41.job_schedule import ScheduleProbeRefusal, ScheduleResume
 from dsl41.oracle import Oracle
-from dsl41.oracle_state import LIVE, Event, JobRuntime
+from dsl41.oracle_state import LIVE
 from dsl41.runner import (
     Deferred,
     Engine,
@@ -102,7 +102,6 @@ from dsl41.runner_journal import (
     best_effort_report,
     Journal,
     OpenAttempt,
-    Position,
     ReplayFault,
     Snapshot,
     StoredStateRefused,
@@ -127,7 +126,6 @@ from dsl41.runner_transitions import begin as begin_transitions
 from dsl41.runner_transitions import settle_history
 from dsl41.semantics import ADAPTER_SWITCHES, SCHEDULER_SWITCHES, check_overrides
 from dsl41.state_machine import Executor
-
 
 if TYPE_CHECKING:
     from dsl41.runner_preflight import PreflightItem
@@ -158,6 +156,8 @@ def _derive_runtime_profile(
     if declared is not None:
         values["as_machine"] = declared.as_machine
         values["machine_policy"] = declared.machine_policy
+        values["default_tz"] = declared.default_tz
+        values["tz_aliases"] = dict(declared.tz_aliases)
     if scheduler is not None:
         values["default_tz"] = scheduler.default_tz or "UTC"
         values["tz_aliases"] = dict(scheduler.tz_aliases)
@@ -184,22 +184,13 @@ class Wiring:
     with."""
 
     adapters: dict[str, JobAdapter]
-    scheduler: Scheduler
     #: the process's statechart executor (statechart-engine ss11); the caller hands the same one
     #: to `start_run` or `resume_run`, so a process with an engine has one executor
     machines: Executor = field(default_factory=Executor)
 
 
-def wire_from_profile(
-    catalog: CatalogIR,
-    profile: RuntimeProfile,
-    *,
-    start: datetime,
-    settings: EngineSettings | None = None,
-) -> Wiring:
-    """Build the adapters and the scheduler from `profile` and `settings`, with the scheduler
-    started at `start`. This function reads no clock (DL-145). The one place a real run's
-    components are constructed (DL-137)."""
+def wire_from_profile(profile: RuntimeProfile, *, settings: EngineSettings | None = None) -> Wiring:
+    """Build the process adapters from the profile and engine settings (DL-137)."""
     from dsl41.runner_adapters import FileWatcherAdapter, LocalCommandAdapter
 
     settings = settings or EngineSettings()
@@ -210,17 +201,7 @@ def wire_from_profile(
             existence=switches_of(profile).fw_existence,
         ),
     }
-    scheduler = Scheduler(
-        catalog,
-        start=start,
-        default_tz=profile.default_tz,
-        # the profile cannot spell "no map": an absent `--timezone-map` is an empty table on it,
-        # and passing that dict on would drop SEM-35's unique-city default for every per-job
-        # zone. `tz_aliases_of` owns that question (DL-163, DL-151)
-        tz_aliases=tz_aliases_of(profile),
-        semantics=switches_of(profile),
-    )
-    return Wiring(adapters=cast("dict[str, JobAdapter]", adapters), scheduler=scheduler)
+    return Wiring(adapters=cast("dict[str, JobAdapter]", adapters))
 
 
 def arm_archive(engine: Engine, run_root: Path, settings: EngineSettings) -> None:
@@ -242,33 +223,17 @@ def arm_archive(engine: Engine, run_root: Path, settings: EngineSettings) -> Non
     )
 
 
-def _require_scheduler(catalog: CatalogIR, scheduler: Scheduler | None, where: str) -> None:
-    """A catalog that schedules jobs needs a scheduler wired, and the right one (DL-130):
-    without one scheduled execution stops, and one built over another catalog fires another
-    estate's plans."""
-    if scheduler is not None:
-        if scheduler.catalog_hash != catalog_hash_v2(catalog):
-            raise EngineError(
-                f"the {where}'s scheduler was built over a different catalog --"
-                " its plans are not this estate's (period-model ss2.1)"
-            )
-        return
-    scheduled = sorted(
-        name
-        for name, job in catalog.jobs.items()
-        if job.schedule is not None
-        and (
-            job.schedule.start_times
-            or job.schedule.start_mins
-            or job.schedule.run_calendar is not None
-        )
+def _check_schedule_pin(catalog: CatalogIR, scheduler: Scheduler | None, where: str) -> None:
+    if scheduler is not None and scheduler.catalog_hash != catalog_hash_v2(catalog):
+        raise EngineError(f"the {where}'s scheduler was built over a different catalog (DL-130)")
+
+
+def _schedules_enabled(catalog: CatalogIR, scheduler: Scheduler | None, enabled: bool) -> bool:
+    return (
+        enabled
+        or scheduler is not None
+        or any(Oracle._has_ticks(job) for job in catalog.jobs.values())
     )
-    if scheduled:
-        raise EngineError(
-            f"this catalog schedules {len(scheduled)} job(s) ({scheduled[0]}, ...)"
-            f" and the {where} wired no scheduler -- scheduled execution would"
-            " silently stop (period-model ss2.1)"
-        )
 
 
 def _require_adapters(catalog: CatalogIR, adapters: Mapping[str, JobAdapter], where: str) -> None:
@@ -338,22 +303,24 @@ def check_restart_preflight(
     clock: Clock,
     *,
     revision: int,
+    observed: datetime | None = None,
+    structural: bool = False,
     hook_configured: bool = False,
     lint_ignore: Iterable[str] = (),
-) -> list[PreflightItem]:
+) -> tuple[list[PreflightItem], tuple[ScheduleProbeRefusal, ...]]:
     """Validate execution of active and pending catalogs before recovery effects. A restart
     reports active warnings without applying lint refusal policy (DL-466)."""
-    from dsl41.runner_preflight import preflight
     from dsl41.lint import LintReport, rule_known_unsupported
+    from dsl41.runner_preflight import preflight
 
     if clock.virtual:
-        return []
+        return [], ()
     known = LintReport(violations=rule_known_unsupported(catalog)).suppress(lint_ignore)
     items = preflight(
         catalog,
         as_machine=frozenset(profile.as_machine),
         machine_policy=profile.machine_policy,
-        start=clock.now(),
+        start=observed if observed is not None else clock.now(),
         default_tz=profile.default_tz,
         tz_aliases=tz_aliases_of(profile),
         semantics=switches_of(profile),
@@ -364,14 +331,18 @@ def check_restart_preflight(
         hook_configured=hook_configured,
         set_job_attribute_environmentals=profile.set_job_attribute_environmentals,
         known_unsupported=known.violations,
+        calendar_probe="structural" if structural else "accepted",
     )
-    errors = [item for item in items if item.severity == "ERROR"]
+    errors = [item for item in items if item.severity == "ERROR" and item.schedule_refusal is None]
     if errors:
         raise EngineError(
             f"restart-preflight: configuration revision {revision}: "
             + "; ".join(f"[{item.code}] job {item.job}: {item.message}" for item in errors)
         )
-    return [item for item in items if item.severity == "WARN"]
+    warnings = [item for item in items if item.severity == "WARN"]
+    return warnings, tuple(
+        item.schedule_refusal for item in items if item.schedule_refusal is not None
+    )
 
 
 def start_run(
@@ -381,6 +352,7 @@ def start_run(
     clock: Clock,
     adapters: Mapping[str, JobAdapter],
     scheduler: Scheduler | None = None,
+    enable_schedules: bool = False,
     hold_open: bool = False,
     lock: LeaderLock | None = None,
     launched: RuntimeProfile | None = None,
@@ -405,6 +377,7 @@ def start_run(
             clock=clock,
             adapters=adapters,
             scheduler=scheduler,
+            enable_schedules=enable_schedules,
             hold_open=hold_open,
             launched=launched,
             non_idempotent=non_idempotent,
@@ -432,6 +405,7 @@ def start_run(
             clock=clock,
             adapters=adapters,
             scheduler=scheduler,
+            enable_schedules=enable_schedules,
             hold_open=hold_open,
             launched=launched,
             non_idempotent=non_idempotent,
@@ -454,6 +428,7 @@ def _genesis(
     clock: Clock,
     adapters: Mapping[str, JobAdapter],
     scheduler: Scheduler | None,
+    enable_schedules: bool,
     hold_open: bool,
     launched: RuntimeProfile | None,
     non_idempotent: Mapping[str, str] | None,
@@ -464,7 +439,8 @@ def _genesis(
 ) -> Engine:
     at = clock.now()
     _require_adapters(catalog, adapters, "genesis")
-    _require_scheduler(catalog, scheduler, "genesis")
+    _check_schedule_pin(catalog, scheduler, "genesis")
+    enable_schedules = _schedules_enabled(catalog, scheduler, enable_schedules)
     profile = _derive_runtime_profile(scheduler, adapters, base=launched, declared=launched)
     _check_runtime_variables(catalog, profile, clock, hook_configured=hook_configured)
     drift = [] if launched is None else profile_drift(profile, launched)
@@ -519,7 +495,7 @@ def _genesis(
         adapters=adapters,
         journal=journal,
         run_root=run_root,
-        scheduler=scheduler,
+        enable_schedules=enable_schedules,
         hold_open=hold_open,
         profile=profile,
         fence=lock,
@@ -594,6 +570,7 @@ def _decision_lookup(store: Store) -> Any:
             reason=body.get("reason"),
             code=body.get("code"),
             revisions=dict(body.get("revisions") or {}),
+            stop_noop=body.get("stop_noop"),
         )
         return result, str(body["fingerprint"])
 
@@ -607,6 +584,7 @@ async def resume_run(
     clock: Clock,
     adapters: Mapping[str, JobAdapter],
     scheduler: Scheduler | None = None,
+    enable_schedules: bool = False,
     hold_open: bool = False,
     grace_seconds: float | None = None,
     lock: LeaderLock | None = None,
@@ -647,6 +625,7 @@ async def resume_run(
             clock=clock,
             adapters=adapters,
             scheduler=scheduler,
+            enable_schedules=enable_schedules,
             hold_open=hold_open,
             declared=declared,
             machines=machines,
@@ -686,6 +665,7 @@ async def _resume_under_lock(
     clock: Clock,
     adapters: Mapping[str, JobAdapter],
     scheduler: Scheduler | None,
+    enable_schedules: bool,
     hold_open: bool,
     declared: RuntimeProfile | None,
     journals: list[Journal],
@@ -746,6 +726,8 @@ async def _resume_under_lock(
         writable=False,
     )
     journals.append(journal)
+    _check_schedule_pin(catalog, scheduler, "resume")
+    enable_schedules = _schedules_enabled(configuration.catalog, scheduler, enable_schedules)
     if stored_sources:
         profile = _check_configuration(
             configuration, catalog, scheduler, adapters, declared, host_settings=True
@@ -755,7 +737,7 @@ async def _resume_under_lock(
     else:
         # the store's configuration rows are the record; the estate given must be the one the
         # engine runs once step 4 is done (spec-reload, DL-424)
-        profile, scheduler, adapters = _check_updated(
+        profile, adapters = _check_updated(
             configuration,
             rev,
             catalog,
@@ -763,21 +745,21 @@ async def _resume_under_lock(
             scheduler,
             adapters,
             declared,
-            clock,
         )
         catalog = configuration.catalog
     _check_clock_domain(meta, clock)
-    active_warnings = check_restart_preflight(
+    observed = clock.now()
+    active_warnings, schedule_probes = check_restart_preflight(
         configuration.catalog,
         profile,
         clock,
         revision=rev,
+        observed=observed,
         hook_configured=hook_configured,
         lint_ignore=lint_ignore,
     )
     if opened_update is not None:
         from dsl41.runner_update import profile_for
-
         from dsl41.runtime_policy import policy_values
 
         candidate_profile = RuntimeProfile.model_validate(
@@ -791,10 +773,11 @@ async def _resume_under_lock(
             candidate_profile,
             clock,
             revision=rev + 1,
+            observed=observed,
+            structural=True,
             hook_configured=hook_configured,
         )
     _require_adapters(catalog, adapters, "resume")
-    _require_scheduler(catalog, scheduler, "resume")
     last_at = journal.position.last_at
     latest_at = stored.latest_at if not clock.virtual else None
     # `_read_stored` refuses a store whose records and snapshot leave no instant
@@ -805,7 +788,7 @@ async def _resume_under_lock(
         adapters=adapters,
         journal=journal,
         run_root=run_root,
-        scheduler=scheduler,
+        enable_schedules=enable_schedules,
         hold_open=hold_open,
         profile=profile,
         fence=lock,
@@ -822,10 +805,34 @@ async def _resume_under_lock(
     wires = tail.wires
     replay = _replay_into_engine(engine, wires, snapshot, start, configurations)
     engine.unended = replay.unended
-    if not clock.virtual:
-        engine.frontiers = engine.frontiers.model_copy(
-            update={"at": max(engine.frontiers.at or last_at, last_at)}
+    if enable_schedules:
+        opening = datetime.fromisoformat(meta["created_at"])
+        at = engine.oracle._now or opening
+        admission_floor = at if clock.virtual else max(engine.frontiers.at or at, last_at)
+        floor = max(
+            observed,
+            at,
+            admission_floor,
+            last_at,
+            stored.latest_at or opening,
+            engine.oracle.store.schedule_floor or opening,
         )
+        engine.activate_schedules(
+            at,
+            ScheduleResume(
+                opening=opening,
+                admission_floor=admission_floor,
+                floor=floor,
+                configuration=rev if schedule_probes else None,
+                probes=schedule_probes,
+            ),
+            report_start=max((record.at_utc for _, record in tail.records), default=last_at),
+        )
+    if not clock.virtual:
+        if not enable_schedules:
+            engine.frontiers = engine.frontiers.model_copy(
+                update={"at": max(engine.frontiers.at or last_at, last_at)}
+            )
         engine._now_given = max(last_at, latest_at or last_at)
         wall = clock.now()
         engine._note_clock_step(wall, engine.now_admitted(remember=False, wall=wall))
@@ -860,16 +867,7 @@ async def _resume_under_lock(
         # Startup validates every open update's plan before adopting attempts (DL-432).
         assert opened_update is not None
         engine.update.resume(journal.open.update, opened=opened_update)
-    # the scheduler re-anchors now, so no tick missed while down fires late; the barrier
-    # records the drops with `engine started` once the catch-up is done (§6, item 4)
-    missed: list[tuple[Event, str]] = []
-    if scheduler is not None and journal.position.frontier is not None:
-        sweep_upto, missed = _missed_ticks(engine, journal.position)
-        # Engine records count as durable observations too (DL-476).
-        durable_at = max((record.at_utc for _, record in tail.records), default=last_at)
-        for line in _missed_start_lines(durable_at, sweep_upto, missed, engine.oracle.store.job):
-            best_effort_report(line)
-    engine.recovery = lambda: _record_start(engine, tail.records, missed)
+    engine.recovery = lambda: _record_start(engine, tail.records)
     return engine
 
 
@@ -905,8 +903,9 @@ async def validate_resume(
     *,
     clock: Clock,
     adapters: Mapping[str, JobAdapter],
-    scheduler: Scheduler | None,
     declared: RuntimeProfile,
+    scheduler: Scheduler | None = None,
+    enable_schedules: bool = False,
     machines: Executor | None,
     settings: EngineSettings,
     stored_sources: bool,
@@ -928,6 +927,7 @@ async def validate_resume(
                 clock=clock,
                 adapters=adapters,
                 scheduler=scheduler,
+                enable_schedules=enable_schedules,
                 hold_open=True,
                 declared=declared,
                 journals=journals,
@@ -1118,8 +1118,7 @@ def _check_updated(
     scheduler: Scheduler | None,
     adapters: Mapping[str, JobAdapter],
     declared: RuntimeProfile | None,
-    clock: Clock,
-) -> tuple[RuntimeProfile, Scheduler | None, dict[str, JobAdapter]]:
+) -> tuple[RuntimeProfile, dict[str, JobAdapter]]:
     """A restart of a run root an update touched runs the store's last applied configuration,
     never the estate's files (DL-424). The estate the launch names must be the one the engine
     runs once the resumed update applies: the open update's candidate (`opened`, its stored
@@ -1161,17 +1160,7 @@ def _check_updated(
             " profile; start a fresh run root"
         )
     wired = refit_adapters(adapters, switches_of(profile))
-    if scheduler is not None:
-        # the launch wired it from its own estate; a restart re-anchors it at the durable
-        # frontier anyway (the time jump), so it is built afresh over the configuration
-        scheduler = Scheduler(
-            configuration.catalog,
-            start=clock.now(),
-            default_tz=profile.default_tz,
-            tz_aliases=tz_aliases_of(profile),
-            semantics=switches_of(profile),
-        )
-    return profile, scheduler, wired
+    return profile, wired
 
 
 def _replay_into_engine(
@@ -1213,6 +1202,15 @@ def _replay_into_engine(
             # every rev the tail applies, read and checked before the engine was built
             configs=configurations.__getitem__,
         )
+        oracle = engine.oracle
+        try:
+            oracle.store.check_stop_eligibility(
+                oracle.store.job, engine.journal.open.protected_runs()
+            )
+        except ValueError as exc:
+            raise StoredStateRefused(
+                str(engine.run_root), "stop projection after replay", exc
+            ) from exc
     except ReplayFault as exc:
         # refuse, don't degrade: the same build raises at the same input on every restart
         raise EngineError(
@@ -1342,7 +1340,7 @@ def _adopt_open_attempts(
         if job_ir is not None and job_ir.job_type == "FW":
             steps.append(partial(_watch, engine, job_ir, attempt, last_at))
             continue
-        engine.adopt_attempt(facts_of(attempt))
+        engine.adopt_attempt(facts_of(attempt, reconciled=True))
         stop = attempt.stop or (ENGINE_STOP if attempt.attempt in stopping else None)
         steps.append(partial(_observe, engine, attempt, stop))
     return steps
@@ -1387,7 +1385,7 @@ def _watch(
     if split is None:
         _resume_watch(engine, job_ir, attempt, last_at)
         return
-    engine.adopt_attempt(facts_of(attempt), observed=False)
+    engine.adopt_attempt(facts_of(attempt, reconciled=True), observed=False)
     engine.quarantine(attempt.attempt, split)
 
 
@@ -1557,7 +1555,7 @@ def _resume_watch(engine: Engine, job_ir: JobIR, attempt: OpenAttempt, last_at: 
         ended = ExitRecord(
             exit_code=0, ended_at=watch.last_at.isoformat(), wrapper_outcome="exited"
         )
-        engine.adopt_attempt(facts_of(attempt), observed=False)
+        engine.adopt_attempt(facts_of(attempt, reconciled=True), observed=False)
         engine.record_outcome(attempt.attempt, AttemptOutcome("natural", record=ended))
         return
     rt = engine.oracle.store.job.get(job)
@@ -1622,70 +1620,13 @@ def _discharge_pending(
         engine.defer(Deferred(job, run, pending=seq), after=last_at)
 
 
-def _record_start(
-    engine: Engine, tail: list[tuple[int, Record]], missed: list[tuple[Event, str]]
-) -> None:
+def _record_start(engine: Engine, tail: list[tuple[int, Record]]) -> None:
     """The barrier's record, run by the loop once the catch-up is done: `drain_interrupted` when
     the last incarnation's records show a `draining` after its last start with no shutdown
-    record, `engine started`, and the drop of each scheduler tick missed while down (E9)."""
+    record and `engine started`. Schedule downtime is recorded by RESUME."""
     assert engine.journal is not None
     at = engine.now_present()
     draining = _interrupted_drain(tail) is not None
     if draining:
         engine.journal.engine("drain_interrupted", at)
     engine.journal.engine("started", at, config_rev=engine.config_rev, instance=engine.instance)
-    for tick_ev, reason in missed:
-        engine.journal.drop(tick_ev, reason)
-
-
-def _missed_start_lines(
-    down_from: datetime,
-    down_to: datetime,
-    missed: list[tuple[Event, str]],
-    runtimes: Mapping[str, JobRuntime],
-) -> list[str]:
-    """Leave iced and already-armed held jobs out of the report; keep E9 drops intact (DL-483)."""
-    jobs: dict[str, tuple[int, datetime]] = {}
-    for tick, _ in missed:
-        job = tick.job()
-        assert job is not None
-        runtime = runtimes[job]
-        if runtime.on_ice or (runtime.on_hold and runtime.armed):
-            continue
-        down_from = min(down_from, tick.at)
-        count, last = jobs.get(job, (0, tick.at))
-        jobs[job] = count + 1, max(last, tick.at)
-    total = sum(count for count, _ in jobs.values())
-    if not total:
-        return []
-    starts = "1 scheduled start was" if total == 1 else f"{total} scheduled starts were"
-    return [
-        f"engine was down {format_local_at(down_from)} to {format_local_at(down_to)}; "
-        f"{starts} missed and will not run late",
-        *(
-            f"  {job}: {count} missed, last {format_local_at(last)}"
-            for job, (count, last) in sorted(jobs.items())
-        ),
-    ]
-
-
-def _missed_ticks(engine: Engine, position: Position) -> tuple[datetime, list[tuple[Event, str]]]:
-    """E9: the scheduler re-anchors at its durable frontier, inclusive, and every tick between
-    it and now that the records did not adjudicate is dropped, never fired late (DL-45,
-    DL-166). The drops go on `engine.drops` now and into the store at the barrier."""
-    scheduler = engine.scheduler
-    assert scheduler is not None and position.frontier is not None
-    # always inclusive: with several jobs at one instant, a crash between the siblings' inputs
-    # leaves the frontier at the tick with a sibling unrecorded
-    scheduler.reset(position.frontier)
-    now = engine.now_present(remember=False)
-    sweep_upto = max(now, position.frontier)
-    missed: list[tuple[Event, str]] = []
-    for tick_ev in scheduler.pop_due(sweep_upto):
-        if (tick_ev.job(), tick_ev.at.isoformat()) in position.ticks:
-            continue
-        reason = "scheduler tick missed while the engine was down; not fired late"
-        tick_ev.source = "scheduler"
-        missed.append((tick_ev, reason))
-    engine.drops.extend(missed)  # PENDING: E9
-    return sweep_upto, missed

@@ -1,0 +1,8 @@
+manifest_version = 1
+
+[[migration]]
+id = "v30-private-archive"
+path = "unit"
+language = "python"
+mode = "atomic"
+entry = "migration.py"

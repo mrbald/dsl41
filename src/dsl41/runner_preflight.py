@@ -23,13 +23,15 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from dsl41.autocal import CalendarRuleError, CompiledCalendar
+from dsl41.autocal import CalendarRuleError, CompiledCalendar, ReplacementWalkExhausted
 from dsl41.capacity import RES_TYPES, resource_type
 from dsl41.conditions import And, Cond, Paren, StatusAtom
 from dsl41.ir import CatalogIR, ExecSpec, JobIR, MachineIR, unquote_jil_value
+from dsl41.job_schedule import ScheduleProbeRefusal
 from dsl41.job_timer import eligible_weekdays, read_day_source
+from dsl41.job_timer import next_eligible_day as _next_eligible_day
 from dsl41.oracle import Oracle
 from dsl41.runtime_policy import (
     LIMIT_RESOURCES,
@@ -62,6 +64,7 @@ class PreflightItem(BaseModel):
     code: str
     job: str | None = None
     message: str
+    schedule_refusal: ScheduleProbeRefusal | None = Field(default=None, exclude=True)
 
 
 def _local_identity(declared: frozenset[str] = frozenset()) -> frozenset[str]:
@@ -312,37 +315,6 @@ def _preflight_local_day(
     return to_local(start, tz).date()
 
 
-def _next_eligible_day(
-    run: frozenset[date] | CompiledCalendar,
-    exclude: frozenset[date] | CompiledCalendar | None,
-    anchor: date,
-) -> date | None:
-    """Earliest run-source day at or after `anchor` surviving exclusion (DL-57). Two years of
-    exclusions reads as never-fires: a probe bound, not a semantics claim."""
-
-    def excluded(day: date) -> bool:
-        if exclude is None:
-            return False
-        if isinstance(exclude, CompiledCalendar):
-            return day in exclude.days_between(day, day)
-        return day in exclude
-
-    if isinstance(run, frozenset):
-        for day in sorted(run):
-            if day >= anchor and not excluded(day):
-                return day
-        return None
-    cur = anchor
-    for _ in range(732):
-        hit = run.first_on_or_after(cur)
-        if hit is None:
-            return None
-        if not excluded(hit):
-            return hit
-        cur = hit + timedelta(days=1)
-    return None
-
-
 def _job_type_preflight(name: str, job: JobIR) -> list[PreflightItem]:
     """ERROR: job_type is outside the executable universe (CMD/BOX/FW)."""
     items: list[PreflightItem] = []
@@ -451,6 +423,9 @@ def _execution_input_preflight(name: str, job: JobIR) -> list[PreflightItem]:
     return items
 
 
+type CalendarProbe = Literal["initial", "accepted", "structural"]
+
+
 def _calendar_preflight(
     name: str,
     job: JobIR,
@@ -459,6 +434,7 @@ def _calendar_preflight(
     tz_aliases: Mapping[str, str] | None,
     default_tz: str | None,
     semantics: SemanticSwitches | None,
+    probe: CalendarProbe = "initial",
 ) -> list[PreflightItem]:
     """ERROR/WARN: `run_calendar`/`exclude_calendar` resolution, exhaustion and dormancy
     (DL-56/DL-57); every finding carries `code="calendar"`."""
@@ -469,6 +445,22 @@ def _calendar_preflight(
 
     def warn(message: str) -> None:
         items.append(PreflightItem(severity="WARN", code="calendar", job=name, message=message))
+
+    def generation_error(exc: CalendarRuleError) -> None:
+        if probe == "initial":
+            err(str(exc))
+        elif isinstance(exc, ReplacementWalkExhausted):
+            items.append(
+                PreflightItem(
+                    severity="ERROR",
+                    code="calendar",
+                    job=name,
+                    message=str(exc),
+                    schedule_refusal=ScheduleProbeRefusal(job=name, at=start, cause=str(exc)),
+                )
+            )
+        else:
+            raise exc
 
     sched = job.schedule
     if sched is None:
@@ -495,6 +487,8 @@ def _calendar_preflight(
             resolved[role] = frozenset(source) if isinstance(source, dict) else source
         except CalendarRuleError as exc:
             err(f"{role} {ref!r}: {exc}")
+    if probe == "structural":
+        return items
     if sched.run_calendar is not None and "run_calendar" in resolved:
         run_src = resolved["run_calendar"]
         exclude_src = resolved.get("exclude_calendar")
@@ -520,8 +514,7 @@ def _calendar_preflight(
             try:
                 nxt = _next_eligible_day(run_src, exclude_src, local_day)
             except CalendarRuleError as exc:
-                # the message names the offending calendar
-                err(str(exc))
+                generation_error(exc)
             else:
                 if nxt is None:
                     warn(
@@ -541,7 +534,7 @@ def _calendar_preflight(
         try:
             covered = exclude_only.days_between(local_day, local_day + timedelta(days=731))
         except CalendarRuleError as exc:
-            err(str(exc))
+            generation_error(exc)
         else:
             if all(
                 day.weekday() not in weekdays or day in covered
@@ -872,6 +865,7 @@ def preflight(
     hook_configured: bool = False,
     set_job_attribute_environmentals: bool = True,
     known_unsupported: Sequence[Violation] | None = None,
+    calendar_probe: CalendarProbe = "initial",
 ) -> list[PreflightItem]:
     """ss8: refuse loudly, run honestly. `execution=False` (rehearse) skips the machine, owner
     and execution-input rules; calendars, timezones and construction still gate.
@@ -903,7 +897,9 @@ def preflight(
             items.extend(_machine_preflight(name, job, catalog, local, machine_policy))
             items.extend(_execution_input_preflight(name, job))
         items.extend(
-            _calendar_preflight(name, job, catalog, start, tz_aliases, default_tz, semantics)
+            _calendar_preflight(
+                name, job, catalog, start, tz_aliases, default_tz, semantics, calendar_probe
+            )
         )
         items.extend(_timezone_preflight(name, job, tz_aliases, timezone_map_source))
         items.extend(_resource_preflight(name, job, catalog))

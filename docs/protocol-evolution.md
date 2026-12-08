@@ -50,8 +50,9 @@ a row.
 | Protocol / artifact set | Producer → reader | Discriminator | Unknown fields | Unsupported / absent version | Lifetime |
 | --- | --- | --- | --- | --- | --- |
 | SQLite store | `SqliteStore` → store readers | `meta.schema_version = 1` | Each record's own schema; this is not a field-extension promise | Foreign or missing schema refuses | Retained root |
-| Engine state and snapshots | Engine → startup and replay | `meta.state_version`, snapshot `state_version`; `STATE_MACHINE_VERSION` | Each payload's schema | Foreign state refuses; no default or migration (DL-424, DL-433) | Retained store and snapshots |
+| Engine state and snapshots | Engine → startup and replay | `meta.state_version`, snapshot `state_version`; `STATE_MACHINE_VERSION = 30` | Each payload's schema | Foreign state refuses. The managed cold conversion in §4 is external to the reader (DL-424, DL-433, DL-594). | Retained store and snapshots |
 | Store journal records | `Journal` → replay and history | `Record.kind`; input event `kind` | As the record reader declares | No per-record version; unknown record and event kinds refuse by name | Snapshot and retention floor (DL-428) |
+| Archive | `runner_archive` → archive readers and writer | `meta.layout = "dsl41-archive-content-2"` | Each table and view's schema | Foreign or missing layout refuses writing and pruning waits. §4 covers the offline layout-1 conversion (DL-545, DL-594). | Retained archive |
 | FW evidence | `FileWatcherAdapter` → `read_watch_log` | `artifact_format_version = 1` on every `watch.jsonl` line; `kind` is `start`, scalar `poll` or wildcard `sample` (DL-461) | Ignored | Unsupported or absent version, or unknown kind, refuses | Retained spool |
 | Wrapper-owned spool files | Wrapper → adapter and startup (`spool_version_supported`) | `version = 1` on `spawn.json`, `status.json` | Ignored | Unsupported refuses; absent passes (DL-227) | Retained attempt directory |
 | Wrapper input spec | Adapter → wrapper | `version = 2`, the first line of the wrapper's stdin | Refused by contract (§2 of wrapper protocol) | Version 1 refuses by name as retired (DL-575); other unsupported and absent versions refuse as unknown; both exit 2 at the wrapper | One launch |
@@ -68,8 +69,9 @@ A durable format can retire only when no retained instance needs its reader
 (§3). Wire retirement needs the door to refuse the old dialect. SQLite
 schema and engine state are distinct gates: a schema-compatible store can
 still carry state this executable cannot interpret. One executable handles
-one state version (DL-424); drain with the old binary before changing that
-version, then use a fresh root. No snapshot migration is provided.
+one engine state version (DL-424). Drain with the old binary and start a
+fresh root when changing state version, except for the eligible offline
+conversion in §4 (DL-594).
 
 The step of the IR-F version from 0.3 to 0.4 follows the same rule (DL-561). It is the
 owner's ruling for now, and it may change; any later IR-F version enters and leaves by the
@@ -80,12 +82,31 @@ refuses a foreign state version. The step keeps the state version, the journal, 
 and the configuration format; the catalog hash covers `ir_version`, so every catalog hashes
 differently at 0.4.
 
-State version 29 drops the stop ladder's journal fields: an outcome has no
-`ladder`, an open attempt no cached closing outcome, and no `follow_up`
-`ladder_done` is written (DL-576). It keeps 28's requirement of dispatch
-environments and resolved stream paths (DL-447). A root at 28 is refused at
-start with a message naming 29. Every other state version is foreign and refuses under the
-same drain and fresh-root policy. Dispatches retain S, the logical run's
+State 30 stores job-owned schedule boundaries, pending occurrence identities and
+halts. The snapshot carries the schedule floor. Its position holds `last_at`.
+The journal records trusted RESUME inputs, scheduled tick identity and the
+qualified dispositions of schedule faults and releases (DL-591, DL-592). The
+authorizing admission records each first oracle stop against its open attempt
+(DL-593). The same attempt ledger supplies the job's stop eligibility during
+an update stop and while a terminal interpretation is owed. Snapshots carry
+the active `stop_waiting` projection with the job revision. The optional
+`stop_owner_hash` binds the open first-stop identities, causes and terminal
+ordering stamps. Startup
+checks the projection against the retained open work. An outcome and its only
+follow-up plan commit together.
+An ordinary terminal input with first-stop ownership carries its
+`terminal_step` identity. Replay checks it against the plan and the done
+mark. The job revision reflects the remaining owners when that input commits.
+When a recovered spool result first creates a terminal plan, the plan records
+its effective feed instant. The retained instant bounds the ordinary time half
+before that feed. An admitted input may carry a later journal timestamp and
+still uses the plan's original bound for deadline precedence (DL-593).
+An unpaid replacement releases the job's stop protection and the job revision
+moves even when the logical status is unchanged. The retained no-op decision
+carries its first-stop receipt for exact retry. State 30 keeps the outcome and
+follow-up record kinds of DL-576 and the
+dispatch invocation data of DL-447. A foreign active state refuses at startup
+and replay. Dispatches retain S, the logical run's
 first committed dispatch sequence, their explicit environment overlay,
 referenced inherited values, dispatch cwd and absolute stream paths.
 Snapshots retain each job's latest dispatch even after completion or
@@ -96,7 +117,7 @@ revisions. Wrapper input is version 2 (DL-575); the adapter sends resolved
 paths in its fields. Control `status` reads these stored
 paths and returns null before dispatch, within dialect 5 (DL-498).
 An empty `job_env` is omitted from canonical profiles and hashes (DL-447).
-Version-29 dispatches and snapshots require valid invocation data and S.
+Dispatches and snapshots require valid invocation data and S.
 Missing or damaged data refuses before recovery effects; S is never inferred.
 The catalog's environment view depends on authenticated authority:
 READ receives names only and no inherited names; OPS/ADM keep the full
@@ -169,20 +190,19 @@ of this build settles them with the journal (runner-design §7): it drops
 the rows an older prune left and records the older build's appends as a
 gap. The `status` field `history_unavailable` is additive within dialect 5.
 
-**Archive (DL-545).** The archive is a separate file with its own layout,
-named in `meta.layout`. This build creates an archive only where no file
-exists or the file is empty, and opens only its own layout,
-`dsl41-archive-content-1`. It refuses any other file by the layout it
-names, or because it names none; the archive then stops and pruning waits. The engine never writes into a refused file, and no step from
-another layout exists. The reading views are part of the layout. The live
-store's `schema_version` stays 1 and gains no table. An older build ignores
-the archive and prunes without copying, and this build's next round records
-those rows as a gap. The `status` field `archive` is additive within
-dialect 5. The settings `archive_days` and `archive_path` are written to
-`engine.toml` only when set; the build before them refuses a file that
-names either, so going back a build needs those lines removed. A restore of
-the live store to an older copy beside a newer archive needs no step: the
-archive records the restored line's history list and keeps both lines.
+**Archive (DL-545, DL-594).** The archive is a separate file with its own layout.
+This build creates an archive where the path is absent or the file is empty.
+An archive with a foreign or missing layout stops archive writing and pruning
+waits. The reading views are part of the layout. For a converted root,
+`archive_cutovers` gives the old and new state versions and the last v29
+source sequence. The `record_state` view uses that boundary to qualify the
+records it reads. The live store's `schema_version` stays 1. The `status`
+field `archive` remains additive within dialect 5.
+The settings `archive_days` and `archive_path` are written to `engine.toml`
+only when set. A build that predates the settings refuses them. Pruning with
+archive copying disabled leaves gaps. Within one compatible layout, a restored live-store line is
+recorded alongside the other lines the archive holds. A restore across the
+v29-to-v30 cut uses the whole-root rollback in §4.
 
 **Past runs (DL-540).** The `history` query is additive within dialect 5. It reads
 the history index and writes nothing. Its one new code, `history_unavailable`, is
@@ -201,7 +221,9 @@ unchanged.
 **Store and wire are different formats (DL-428).** Store kinds are
 `input`, `decision`, `dispatch`, `dispatch_pending`, `outcome`, `follow_up`,
 `drop`, `preflight`, `config` and `engine`. The stream projects `segment`
-from an applied configuration and `advance` from a verbless input.
+from an applied configuration and `advance` from a verbless input. It projects
+`job_stop` from existing update intent and follow-up records when they establish
+or release first-stop protection (DL-593).
 [Control protocol §5](control-protocol.md#5-streaming-verb-subscribe) defines the stream;
 its admission `seq` is not the SQLite row sequence. `check_record` refuses
 unknown store kinds, engine/config events, outcome kinds and plan kinds.
@@ -429,9 +451,8 @@ retention one. It can be answered in one release when the clients ship with
 the server. It cannot be answered when they do not, so the four steps stay
 the default for wire rows too.
 
-The reset clause (§5) and the drain and fresh-root rule (§1) are the only
-ways to bypass this lifecycle, each only where it applies. The reset clause
-applies under its stated condition. The drain and fresh-root rule applies
+The reset clause (§5), the managed cold conversion (§4) and the drain and
+fresh-root rule (§1) each apply within their stated scope. The drain and fresh-root rule applies
 only to the engine state version (DL-424) and to the one step of the IR-F
 version from 0.3 to 0.4 (DL-561). That step is the owner's ruling for now;
 any later IR-F version follows the four steps above. Under the rule, a root
@@ -474,15 +495,42 @@ reader alone. §6 says how.
 
 ## 4. Migration is not this contract's mechanism
 
-This contract has two operations: dual-read and retire. Migration is
-neither.
+Dual-read and retirement do not transform instances. A transformation
+needs a decision-log entry and verification proof. Preserve immutable
+digest-bound source evidence. The IR-F step from
+0.3 to 0.4 uses the drain and fresh-root rule (DL-561). A later IR-F
+version change follows §2.
 
-A transformation needs its own decision-log entry and verification proof.
-No in-place rewrite of immutable digest-bound evidence is permitted.
-Engine state-version changes use the drain and fresh-root rule in §1
-(DL-424), not a migration. So does the IR-F step from 0.3 to 0.4, by the
-owner's ruling for now (DL-561); a later IR-F version change follows §2's
-four steps.
+DL-594 qualifies one offline transformation from v29 to v30. The source
+is a clean stopped v29 root with its private, canonical local archive.
+The managed procedure verifies a whole-root backup and catches the
+archive up using the installed v29 runtime. It checks the rollback
+staging location before conversion and commits the archive layout change
+before the live state conversion. A split pair can be resumed through the
+conversion tool while the service stays inhibited.
+
+The one-time admission verifies the sealed conversion evidence and records the
+admitted root and target runtime identity. Ordinary v30 restart uses that
+admission, the installed target runtime and compatible database pair. It
+validates the current configuration under the ordinary v30 startup rules.
+The backup and old runtime are conversion and restore inputs.
+After the release verifies all maintenance work, return the service to the
+ordinary v30 entry point. An unfinished conversion, restore or release
+remains fenced. A later same-state update uses the ordinary service procedure.
+
+The conversion copies the approved v29 frontier and decided set into
+job-owned boundaries. It does not evaluate recurrence during conversion.
+The active history and request-retry cutoff is at the retained clean
+snapshot anchor. Earlier committed rows and request decisions stay in
+the archive and backup. The archive's record and lineage evidence is
+preserved, and its cutover boundary supplies the writer state for each
+range. An old request ID may receive a new decision after the cutoff.
+
+A restore before release uses the complete sealed v29 backup and the
+installed v29 runtime. The guard also requires retained evidence that no
+post-cut dispatch or unpaid start exists. Use the
+[operator procedure](deploy.md#convert-a-quiet-v29-root-to-v30). Other
+engine state changes use the drain and fresh-root rule in §1 (DL-424).
 
 ## 5. The reset clause
 

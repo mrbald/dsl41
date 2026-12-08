@@ -198,6 +198,7 @@ class Attempt(Payload):
     """A start attempt (`StartAttempt`), its facts given."""
 
     force: bool = False
+    halted: bool = False
     explicit: bool = False
     scheduled: bool = False
     stale: bool = False
@@ -223,6 +224,7 @@ class Readmission(Payload):
 
     box: Literal["none", "running", "idle"] = "none"
     keep_stopped: bool = False
+    halted: bool = False
     admissible: bool = True
     recheck_fails: bool = False
     demand: bool = True

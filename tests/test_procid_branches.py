@@ -409,13 +409,15 @@ def test_darwin_killpg_eperm_keeps_the_error_without_both_listing_witnesses(
     monkeypatch: pytest.MonkeyPatch, listing: str
 ) -> None:
     _platform(monkeypatch, "darwin")
+    caller = 77
+    monkeypatch.setattr(procid.os, "getpid", lambda: caller)
     denied = PermissionError(errno.EPERM, "denied")
 
     def killpg(pgid: int, sig: int) -> None:
         raise denied
 
     monkeypatch.setattr(procid.os, "killpg", killpg)
-    monkeypatch.setattr(procid.subprocess, "run", _fake_run(0, listing.format(caller=os.getpid())))
+    monkeypatch.setattr(procid.subprocess, "run", _fake_run(0, listing.format(caller=caller)))
     with pytest.raises(PermissionError) as caught:
         procid.killpg_quiet(42, 15)
     assert caught.value is denied

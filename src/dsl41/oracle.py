@@ -232,12 +232,13 @@ from __future__ import annotations
 import sys
 from collections import deque
 from collections.abc import Hashable, Iterable, Mapping
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Final, cast
 
 from dsl41.capacity import CapacityPool
 from dsl41.ir import CatalogIR, ResourceIR, Semantics
-from dsl41.reload_diff import retyped_jobs
+from dsl41.reload_diff import own_definition_changed, retyped_jobs
 from dsl41.job_chart import JOB
 from dsl41.job_chart_events import (
     DISARM,
@@ -267,14 +268,26 @@ from dsl41.oracle_state import (
     INJECTABLE_STATUSES,
     GLOBAL_DELETE,
     LIVE,
+    LIVE_OR_QUEUED,
     CarriedRows,
     CascadeDepthError,
     Event,
     JobRuntime,
     OracleError,
+    ProtectedRun,
     TraceEntry,
     seeded_status,
 )
+from dsl41.job_schedule import (
+    ScheduleCalculations,
+    ScheduleFault,
+    ScheduleResume,
+    ScheduleSettlement,
+    ScheduleState,
+    ScheduleTick,
+    capture_specs,
+)
+from dsl41.job_timer import JobTimer
 from dsl41.oracle_writers import OracleWriters
 from dsl41.scan_chart import IDLE as SCAN_IDLE
 from dsl41.scan_chart import SCAN, SCAN_KEY
@@ -293,6 +306,13 @@ def _note_cleanup(exc: StatechartError, cleanup: Exception) -> None:
     exc.add_note(f"the batch's cleanup then raised {type(cleanup).__name__}: {cleanup}")
 
 
+@dataclass(frozen=True)
+class _EditedMember:
+    box: str
+    run: int
+    lost_start: bool
+
+
 class InputBatch:
     """One admitted input, applied as one store transaction.
 
@@ -306,9 +326,18 @@ class InputBatch:
     gate does, and S3's preconditions will.
     """
 
-    def __init__(self, oracle: Oracle, at: datetime) -> None:
+    def __init__(
+        self,
+        oracle: Oracle,
+        at: datetime,
+        schedule_faults: tuple[ScheduleFault, ...] | None = None,
+        stop_protection: tuple[ProtectedRun, ...] = (),
+    ) -> None:
         self._oracle = oracle
         self._at = at
+        self._schedule_calculations = ScheduleCalculations(schedule_faults)
+        self._stop_protection = stop_protection
+        self._closed_terminal: str | None = None
         #: Events emitted across the whole batch, in order; set at commit.
         self.emitted: list[Event] = []
         self.kill_emissions: frozenset[int] = frozenset()
@@ -316,6 +345,7 @@ class InputBatch:
         #: Entity key -> its revision after this input: the ss4 step-7 record of what the input
         #: moved, and the only place the changed set leaves the owner.
         self.revisions: dict[str, int] = {}
+        self.schedule_settlements: tuple[ScheduleSettlement, ...] = ()
         self._emitted_start = 0
 
     def __enter__(self) -> InputBatch:
@@ -324,7 +354,10 @@ class InputBatch:
             raise OracleError(f"input time went backwards: {self._at} < {oracle._now}")
         self._emitted_start = len(oracle._emitted)
         oracle.store.begin_input()
+        oracle.schedule_calculations = self._schedule_calculations
+        oracle.stop_protection = self._stop_protection
         try:
+            edited_members = oracle._invalidate_edited_starts(self._at)
             # DL-256: a period's first input gives back the units of removed jobs first, at the
             # opening instant, before any timer fires
             oracle._release_removed_holders()
@@ -333,7 +366,7 @@ class InputBatch:
             oracle._now = self._at
             oracle._lazy_clock_checks()
             # spec-reload: the first input after an update's swap wakes the waiters first
-            oracle._wake_after_swap()
+            oracle._wake_after_swap(edited_members)
             oracle._drain()  # checks-then-drain adjacency
         except BaseException as exc:
             try:
@@ -342,6 +375,8 @@ class InputBatch:
                 if not isinstance(exc, StatechartError):
                     raise
                 _note_cleanup(exc, cleanup)
+            finally:
+                oracle.stop_protection = ()
             raise
         return self
 
@@ -361,11 +396,20 @@ class InputBatch:
             if not isinstance(exc, StatechartError):
                 raise
             _note_cleanup(exc, cleanup)
+        finally:
+            self._oracle.stop_protection = ()
+
+    def terminal_paid(self, attempt: str) -> None:
+        self._closed_terminal = attempt
 
     def _commit(self) -> None:
         oracle = self._oracle
+        facts = self._stop_protection
+        remaining = tuple(fact for fact in facts if fact.attempt != self._closed_terminal)
+        oracle.store.project_stop_eligibility(remaining, affected=(fact.job for fact in facts))
         changed = oracle.store.commit_input()
         self.revisions = {key: oracle.store.revision(key) for key in changed}
+        self.schedule_settlements = tuple(oracle.store.schedule_settlements)
         self.emitted = oracle._emitted[self._emitted_start :]
         self.kill_emissions = frozenset(
             index - self._emitted_start
@@ -473,6 +517,13 @@ class Oracle(OracleWriters):
             default_tz=default_tz,
             semantics=semantics,
         )
+        self.schedule_calculations = ScheduleCalculations()
+        if self.store.schedule_floor is not None:
+            self.store.bind_schedule_specs(
+                capture_specs(
+                    catalog, semantics=self.semantics, default_tz=default_tz, tz_aliases=tz_aliases
+                )
+            )
         self._queue: deque[Event] = deque()
         #: DL-256: carried rows of jobs this catalog does not define that still hold units
         #: while not live. RELEASE_RESOURCE cannot reach them; the period's first input gives
@@ -495,6 +546,11 @@ class Oracle(OracleWriters):
         #: DL-564: the members an update's application owes one attempt after that scan, each
         #: with its cause; consumed once (`_wake_after_swap`).
         self._woken: dict[str, str] = {} if carried is None else dict(carried.woken)
+        self._edited_jobs = {
+            job: removed_dates
+            for job, removed_dates in (carried.edited_jobs.items() if carried is not None else ())
+            if job in catalog.jobs
+        }
         #: DL-579: the globals an update's application sets at that input, each with its value
         #: and the configuration rev that declared it; consumed once (`_wake_after_swap`).
         self._seeded: dict[str, tuple[str, int]] = {} if carried is None else dict(carried.seeded)
@@ -512,9 +568,45 @@ class Oracle(OracleWriters):
         twin._queue = deque(self._queue)
         twin._opening_release = list(self._opening_release)
         twin._woken = dict(self._woken)
+        twin._edited_jobs = dict(self._edited_jobs)
         twin._seeded = dict(self._seeded)
         twin._reached = set()
+        twin.schedule_calculations = ScheduleCalculations()
         return twin
+
+    def resume_schedules(self, resume: ScheduleResume) -> None:
+        specs = capture_specs(
+            self.catalog,
+            semantics=self.semantics,
+            default_tz=self._default_tz,
+            tz_aliases=self._tz_aliases,
+        )
+        self.store.bind_schedule_specs(specs)
+        previous = self.store.schedule_floor
+        floor = max(resume.floor, previous or resume.floor)
+        self.store.schedule_floor = floor
+        probes = {probe.job: probe for probe in resume.probes}
+        if missing := probes.keys() - specs.keys():
+            raise StatechartError(
+                f"RESUME schedule probes name unknown schedules {sorted(missing)}"
+            )
+        for job in sorted(specs):
+            row = self.store.runtime(job)
+            state = row.schedule or ScheduleState(boundary=resume.opening, inclusive=True)
+            if (probe := probes.get(job)) is not None:
+                self.probe_schedule(job, state, probe.at, probe.refuse)
+                continue
+            self.store.write_schedule(job, state.model_copy(update={"pending": None}))
+            if row.status not in LIVE_OR_QUEUED:
+                if not resume.genesis:
+                    self.settle_schedule(job, floor, "downtime", occurrence=state.pending)
+                self.rearm_schedule(job)
+
+    def consume_schedule_tick(self, tick: ScheduleTick) -> None:
+        state = self.store.runtime(tick.job).schedule
+        if state is None or state.pending != tick.occurrence:
+            raise OracleError(f"{tick.job}: applied tick does not name the pending occurrence")
+        self.store.write_schedule(tick.job, ScheduleState(boundary=tick.occurrence.due))
 
     def replace_catalog(
         self,
@@ -525,6 +617,8 @@ class Oracle(OracleWriters):
         default_tz: str | None,
         woken: Mapping[str, str] | None = None,
         seeded: Mapping[str, tuple[str, int]] | None = None,
+        schedule_at: datetime | None = None,
+        schedule_faults: tuple[ScheduleFault, ...] | None = None,
     ) -> tuple[tuple[str, ...], tuple[str, ...]]:
         """An update's swap (spec-reload): the oracle runs `catalog` under `semantics`, the
         `tz_aliases` table (None: no table, DL-151) and the base zone `default_tz` (DL-155)
@@ -555,7 +649,8 @@ class Oracle(OracleWriters):
         pool of the definition it ran under. An added job gets a row in the status and with the
         flags its `initial_status` seeds (SEM-24, DL-561), plus any flag a tombstone of the name
         kept. The global rows, `consumed`, the clock, the trace and the timers of kept jobs are
-        untouched between the inputs. The indexes,
+        untouched between the inputs. Their obsolete arms and postponed starts are withdrawn
+        at the next input. The indexes,
         the item cap and the job instances are rebuilt from the new catalog. Between inputs only.
         """
         self.store.require_between_inputs("replace_catalog")
@@ -570,6 +665,29 @@ class Oracle(OracleWriters):
                 "replace_catalog: refused before any write:"
                 f" removed with no row {missing}, added with a row {taken}"
             )
+        self.store.schedule_settlements.clear()
+        self.schedule_calculations = ScheduleCalculations(schedule_faults)
+        self.schedule_swap_revisions: dict[str, int] = {}
+        specs = self.store.schedule_specs
+        prior_schedule = {}
+        changed_specs: set[str] = set()
+        if schedule_at is not None and self.store.schedule_floor is not None:
+            specs = capture_specs(
+                catalog, semantics=semantics, default_tz=default_tz, tz_aliases=tz_aliases
+            )
+            old_specs = self.store.schedule_specs
+            changed_specs = {
+                job
+                for job in old_specs.keys() | specs.keys()
+                if old_specs.get(job) != specs.get(job) or job in retyped
+            }
+            prior_schedule = {
+                job: self.store.schedule_projection(job)
+                for job in changed_specs - set(removed)
+                if job in rows
+            }
+            for job in sorted(changed_specs & old_specs.keys()):
+                self.settle_schedule(job, schedule_at, "swap")
         for job in removed:
             self.store.retire_job(job, self._pool.keeps_held)
         held = {r.bucket for row in rows.values() for r in row.reservations}
@@ -578,6 +696,13 @@ class Oracle(OracleWriters):
         ghosts = {
             name: known[name] for name in sorted(named - catalog.resources.keys()) if name in known
         }
+        edited = {job: dates for job, dates in self._edited_jobs.items() if job not in removed}
+        for job in (self.catalog.jobs.keys() & catalog.jobs.keys()) - retyped:
+            old, new = self.catalog.jobs[job], catalog.jobs[job]
+            if own_definition_changed(old, new):
+                removed_dates = old.schedule is not None and new.schedule is None
+                edited[job] = edited.get(job, False) or removed_dates
+        self._edited_jobs = edited
         self.catalog = catalog
         self.semantics = semantics
         self._tz_aliases = None if tz_aliases is None else dict(tz_aliases)
@@ -597,6 +722,29 @@ class Oracle(OracleWriters):
                 on_ice=initial == "ON_ICE" or (kept is not None and kept.on_ice),
                 on_noexec=initial == "ON_NOEXEC" or (kept is not None and kept.on_noexec),
             )
+        if schedule_at is not None and self.store.schedule_floor is not None:
+            self.store.bind_schedule_specs(specs)
+            for job in sorted(changed_specs & rows.keys()):
+                state = rows[job].schedule
+                if state is not None and state.halt is not None:
+                    continue
+                self.store.write_schedule(
+                    job,
+                    ScheduleState(
+                        boundary=max(schedule_at, state.boundary) if state else schedule_at
+                    )
+                    if job in specs
+                    else None,
+                )
+                if rows[job].status in LIVE_OR_QUEUED and (spec := specs.get(job)) is not None:
+                    state = rows[job].schedule
+                    assert state is not None
+                    self.probe_schedule(
+                        job, state, schedule_at, lambda: JobTimer(spec).probe_calendar(schedule_at)
+                    )
+                else:
+                    self.rearm_schedule(job)
+            self.schedule_swap_revisions = self.store.revise_schedule_swap(prior_schedule)
         self.store.restore_instances()
         self._wake_owed = True
         # a removed or retyped name is another job from here on: no earlier swap owes it (DL-564)
@@ -605,6 +753,7 @@ class Oracle(OracleWriters):
         # a global is no job: an earlier swap's seed stays owed whatever this catalog declares,
         # since a declaration an update removes changes no global (DL-579)
         self._seeded = {**self._seeded, **(seeded or {})}
+        self.schedule_calculations.check_receipts()
         return removed, added
 
     def ghost_resources(self) -> dict[str, ResourceIR]:
@@ -616,7 +765,70 @@ class Oracle(OracleWriters):
             if name not in self.catalog.resources
         }
 
-    def _wake_after_swap(self) -> None:
+    def _invalidate_edited_starts(self, at: datetime) -> dict[str, _EditedMember]:
+        if not self._edited_jobs:
+            return {}
+        edits, self._edited_jobs = self._edited_jobs, {}
+        previous_at, self._now = self._now, at
+        try:
+            members = {}
+            for job, removed_dates in sorted(edits.items()):
+                lost_start = self.invalidate_schedule_start(job) or removed_dates
+                box = self.catalog.jobs[job].box.box_name
+                if box is not None:
+                    members[job] = _EditedMember(box, self._runtime(box).run_number, lost_start)
+            return members
+        finally:
+            self._now = previous_at
+
+    def _waiting_edited_member(self, job: str, edit: _EditedMember) -> bool:
+        box = self._runtime(edit.box)
+        return (
+            self._in_run(edit.box, edit.run)
+            and self._runtime(job).status == "INACTIVE"
+            and job not in box.ran_members
+            and job not in box.window_skipped_members
+            and job not in box.iced_out_members
+        )
+
+    def _wake_edited_member(self, job: str, edit: _EditedMember) -> None:
+        member = self.catalog.jobs[job]
+        if self._has_ticks(member):
+            return
+        cause = "job definition changed"
+        if member.schedule is None:
+            self._attempt_root(job, START, cause)
+            return
+        if member.schedule.run_window is None or self._runtime(job).on_ice:
+            return
+        attempt = self._attempt(job, cause, decided=True)
+        if attempt.halted:
+            return
+        if attempt.window == "inside":
+            self._attempt_root(job, RUN_WINDOW, cause)
+        elif attempt.window == "defer":
+            self._root(job, ChartEvent(START, attempt), cause)
+
+    def _warn_stranded_edits(self, edited: Mapping[str, _EditedMember]) -> None:
+        deferrals = {job for _, job, kind in self.pending_timers() if kind == "run_window"}
+        for job, edit in edited.items():
+            row = self._runtime(job)
+            if (
+                self.catalog.jobs[job].schedule is not None
+                and self._waiting_edited_member(job, edit)
+                and not self._out_of_the_run(job)
+                and not row.armed
+                and (row.schedule is None or row.schedule.pending is None)
+                and job not in deferrals
+                and not (
+                    self.store.schedule_floor is None and self._has_ticks(self.catalog.jobs[job])
+                )
+            ):
+                self._record(
+                    job, "SCHED_NO_START", f"box {edit.box!r} waits for a member without a start"
+                )
+
+    def _wake_after_swap(self, edited: Mapping[str, _EditedMember]) -> None:
         """The input after a catalog swap scans the queue first, as a period's opening does
         after it gives a removed holder's units back (DL-256): a retired holder's units, a
         raised amount or a dropped claim may admit a waiter. Its starts are the input's.
@@ -641,7 +853,7 @@ class Oracle(OracleWriters):
         if waiters:
             self._root_scan(waiters[0], keep_stopped=False)
         woken, self._woken = self._woken, {}
-        if not woken and not seeded:
+        if not woken and not seeded and not edited:
             return
         attempted: set[str] = set()
         for job in self.catalog.jobs if woken else ():
@@ -656,8 +868,17 @@ class Oracle(OracleWriters):
             # one look per job however many seeded globals it reads; a member DL-564 just
             # attempted keeps that attempt and its cause (DL-579)
             if job in reads and job not in attempted:
+                attempted.add(job)
                 self._attempt_root(job, START, seed_cause(reads[job]))
         self._run_owed_scan()
+        if edited:
+            for job in self.catalog.jobs:
+                edit = edited.get(job)
+                if edit is not None and edit.lost_start and job not in attempted:
+                    if self._waiting_edited_member(job, edit):
+                        self._wake_edited_member(job, edit)
+            self._run_owed_scan()
+            self._warn_stranded_edits(edited)
 
     def _waits_in_its_box(self, job: str) -> bool:
         """DL-564: an update's member still waits in its box's run when the catalog boxes it with
@@ -681,13 +902,19 @@ class Oracle(OracleWriters):
 
     # ---- the public input API
 
-    def batch(self, at: datetime) -> InputBatch:
+    def batch(
+        self,
+        at: datetime,
+        *,
+        schedule_faults: tuple[ScheduleFault, ...] | None = None,
+        stop_protection: tuple[ProtectedRun, ...] = (),
+    ) -> InputBatch:
         """Open one admitted input at `at` (concurrency-model ss4).
 
         Use it only when a decision sits between the time observation and the attempt, as the
         engine's gate does; otherwise feed() and advance() do the same.
         """
-        return InputBatch(self, at)
+        return InputBatch(self, at, schedule_faults, stop_protection)
 
     def feed(self, ev: Event) -> list[Event]:
         """Process one injected event (+ due timers + cascade); return the events emitted.
@@ -735,6 +962,8 @@ class Oracle(OracleWriters):
             self._handle_status(ev)
         elif kind == KILLJOB:
             job = self._required_job(ev)
+            if self.store.stop_owner(job, self.stop_protection) is not None:
+                return
             self._root(job, ChartEvent(kind, Armed(units=RowUnits(self, job))))
         elif kind == RELEASE_RESOURCE:
             job = self._required_job(ev)
@@ -753,6 +982,9 @@ class Oracle(OracleWriters):
             self._root(job, ChartEvent(kind, payload))
         elif kind in (STARTJOB, FORCE_STARTJOB, "TIMER"):
             job = self._required_job(ev)
+            row = self.store.job.get(job)
+            if row is not None and row.schedule_halt is not None:
+                return
             if kind == STARTJOB:
                 # SEM-34: the schedule tick arms both deadlines before the attempt, whether or
                 # not the start succeeds (DL-248)
@@ -873,7 +1105,17 @@ class Oracle(OracleWriters):
                 "STATUS payload.hold is true only on a FAILURE (the interruption hold)"
             )
         payload = StatusInput(status, success, code=code, hold=hold, units=RowUnits(self, job))
-        self._root(job, ChartEvent(STATUS, payload))
+        ended = ev.payload.get("ended_at")
+        if (
+            self._runtime(job).schedule is not None
+            and ev.source in ("adapter", "reconcile")
+            and isinstance(ended, str)
+        ):
+            self._schedule_exit = (job, datetime.fromisoformat(ended))
+        try:
+            self._root(job, ChartEvent(STATUS, payload))
+        finally:
+            self._schedule_exit = None
 
     def _handle_timer(self, ev: Event) -> bool:
         """The TIMER input (DL-343); False for a window timer's replay of a start, which
@@ -886,7 +1128,8 @@ class Oracle(OracleWriters):
         check = ev.payload.get("check")
         if check == "term_run_time":
             job = self._required_job(ev)
-            current = ev.payload.get("run") == self._runtime(job).run_number
+            run = self._runtime(job).run_number
+            current = ev.payload.get("run") == run and not self.terminal_precedes(job, ev.at)
             self._root(job, ChartEvent(TERM_RUN_TIME, Deadline(current, units=RowUnits(self, job))))
             return True
         if check is not None:

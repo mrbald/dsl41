@@ -54,7 +54,6 @@ from dsl41.runner_adapters import JobAdapter, LocalCommandAdapter
 from dsl41.runner_admission import AdmissionRefused, Envelope, Frontiers
 from dsl41.runner_clock import EngineError, RealClock
 from dsl41.runner_config import EngineSettings, RuntimeProfile
-from dsl41.reload_diff import catalog_hash_v2
 from dsl41.runner_journal import (
     OpenTable,
     Position,
@@ -809,11 +808,11 @@ def test_a_changed_job_gets_a_rebuilt_tick_and_an_unchanged_one_keeps_its_own(
         scheduler = Scheduler(estate.catalog, start=now, default_tz="UTC")
         engine = _start(run_root, estate, scheduler=scheduler)
         loop = asyncio.ensure_future(engine.run_until_quiescent(datetime.max))
-        assert engine.scheduler is not None
-        ticks.append({job: at for at, job in engine.scheduler.upcoming()})
+        await _until(lambda: len(engine.upcoming_schedule()) == 2)
+        ticks.append({job: at for at, job, _ in engine.upcoming_schedule()})
         estate.write(scheduled({"kept": "03:00", "moved": "05:00"}))
         await _applied(await _update(engine, _plan(engine, estate)))
-        ticks.append({job: at for at, job in engine.scheduler.upcoming()})
+        ticks.append({job: at for at, job, _ in engine.upcoming_schedule()})
         await _finish(engine, loop)
 
     asyncio.run(scenario())
@@ -1068,8 +1067,7 @@ def test_a_snapshot_taken_while_the_update_stops_carries_it(tmp_path: Path) -> N
     engine = asyncio.run(restart())
     assert engine.config_rev == 2
     assert refusals == ["request_id_reused"]
-    assert engine.scheduler is not None
-    assert engine.scheduler.catalog_hash == catalog_hash_v2(engine.oracle.catalog)
+    assert engine.oracle.store.schedule_specs.keys() <= engine.oracle.catalog.jobs.keys()
 
 
 def test_an_input_naming_a_removed_job_is_refused_before_the_oracle(tmp_path: Path) -> None:

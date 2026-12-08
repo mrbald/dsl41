@@ -22,6 +22,7 @@ tasks so nothing is garbage-collected while pending.
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 
 from dsl41.ir import CatalogIR
 from dsl41.oracle_state import Event, RuntimeState, TraceEntry
@@ -46,13 +47,20 @@ class EngineHarness:
     clock never runs ahead of the script -- matching the oracle's own lazy
     timer discipline (timers fire when the script's clock reaches them)."""
 
-    def __init__(self, catalog: CatalogIR, *, semantics: SemanticSwitches | None = None) -> None:
+    def __init__(
+        self,
+        catalog: CatalogIR,
+        *,
+        semantics: SemanticSwitches | None = None,
+        schedule_opening: datetime | None = None,
+    ) -> None:
         adapter = FakeAdapter(default=None)
         self.engine = Engine(
             catalog,
-            clock=VirtualClock(),
+            clock=VirtualClock() if schedule_opening is None else VirtualClock(schedule_opening),
             adapters={"CMD": adapter, "FW": adapter},
             semantics=semantics,
+            enable_schedules=schedule_opening is not None,
         )
 
     @property
@@ -64,8 +72,11 @@ class EngineHarness:
         # strings are a function of the input INCLUDING source (DL-68) -- a
         # "control" tag here would break trace identity by construction
         self.engine.inject(ev, source=None)
+        return self.advance(ev.at)
+
+    def advance(self, at: datetime) -> list[Event]:
         quarantined = len(self.engine.quarantined)
-        emitted = _loop().run_until_complete(self.engine.run_until_quiescent(ev.at))
+        emitted = _loop().run_until_complete(self.engine.run_until_quiescent(at))
         if len(self.engine.quarantined) > quarantined:
             # an unattributed input is engine-made, so the engine quarantines
             # what the oracle raises on (concurrency-model ss4): the facade

@@ -12,7 +12,8 @@ from dsl41.job_timer import JobTimer, JobTimerError, TimerSpec, resolve_zone
 from dsl41.rehearse_check import scheduled_ticks
 from dsl41.runner_clock import EngineError
 from dsl41.runner_preflight import preflight
-from dsl41.runner_scheduler import Scheduler
+from recurrence_scan import RecurrenceScan
+from test_reload_update import active_schedule, consume_owned_tick, pending_slots, swap_schedule
 from dsl41.semantics import DEFAULTS
 
 TICK = datetime(2026, 1, 1, 8)
@@ -44,53 +45,51 @@ def _spec(catalog: CatalogIR, **settings) -> TimerSpec:
 def test_scheduler_and_cadence_keep_subminute_boundaries(offset, initial, popped, cadence):
     catalog = _catalog('start_times: "08:00"')
     anchor = TICK + offset
-    scheduler = Scheduler(catalog, start=anchor)
-    assert scheduler.next_tick("j") == initial
-    scheduler.reset(TICK - timedelta(minutes=1))
-    assert [event.at for event in scheduler.pop_due(anchor)] == popped
-    assert scheduler.next_tick("j") == (TICK + timedelta(days=1) if popped else TICK)
+    assert JobTimer(_spec(catalog)).next(anchor, inclusive=True) == initial
+    scan = RecurrenceScan(catalog, start=TICK - timedelta(minutes=1))
+    assert [slot.at for slot in scan.through(anchor)] == popped
+    assert scan.next_tick("j", after=anchor) == (TICK + timedelta(days=1) if popped else TICK)
     assert scheduled_ticks(catalog, start=anchor, horizon=TICK + timedelta(seconds=15)) == cadence
     assert scheduled_ticks(catalog, start=TICK, horizon=anchor) == ({"j": 1} if popped else {})
 
 
 @pytest.mark.parametrize("consumed", [False, True])
 @pytest.mark.parametrize("offset_us", [-1, 0, 1, 15_000_000])
-def test_replace_keeps_owed_ticks_and_uses_its_original_anchor(consumed, offset_us):
-    options = dict(
-        added=(), changed=("j",), removed=(), default_tz=None, tz_aliases=None, semantics=None
-    )
-    old = _catalog('start_times: "08:00"')
-    new = _catalog('start_times: "08:00,08:01"')
-    scheduler = Scheduler(old, start=TICK - timedelta(days=1))
+def test_native_swap_partitions_old_slots_at_subminute_bounds(consumed, offset_us):
     previous = TICK - timedelta(days=1)
+    oracle = active_schedule(_catalog('start_times: "08:00"'), previous - timedelta(minutes=1))
     if consumed:
-        assert [event.at for event in scheduler.pop_due(TICK)] == [previous, TICK]
-    scheduler.replace(new, now=TICK + timedelta(microseconds=offset_us), **options)
-    due = scheduler.pop_due(TICK + timedelta(minutes=1))
-    expected = (
-        [TICK + timedelta(minutes=1)] if consumed else [previous, TICK, TICK + timedelta(minutes=1)]
-    )
-    assert [event.at for event in due] == expected
+        assert consume_owned_tick(oracle, "j") == previous
+        assert consume_owned_tick(oracle, "j", index=3) == TICK
+    chosen = TICK + timedelta(microseconds=offset_us)
+    # An admitted swap may not regress behind the latest consumed slot.
+    at = max(chosen, TICK) if consumed else chosen
+    swap_schedule(oracle, _catalog('start_times: "08:00,08:01"'), at)
+    old = tuple(oracle.store.schedule_settlements)
+    if consumed:
+        assert old == ()
+    else:
+        [settled] = old
+        assert (settled.reason, settled.count, settled.first, settled.last) == (
+            "swap",
+            1 if offset_us < 0 else 2,
+            previous,
+            previous if offset_us < 0 else TICK,
+        )
+    expected = TICK if not consumed and offset_us < 0 else TICK + timedelta(minutes=1)
+    assert pending_slots(oracle) == [(expected, "j")]
 
 
 @pytest.mark.parametrize(
-    "offset_us,expected", [(-1, TICK), (0, TICK), (1, TICK + timedelta(days=1))]
+    "offset_us,expected", [(-1, TICK), (0, TICK + timedelta(days=1)), (1, TICK + timedelta(days=1))]
 )
-def test_replace_without_a_backlog_is_inclusive(offset_us, expected):
-    old = _catalog('start_times: "09:00"')
-    new = _catalog('start_times: "08:00"')
-    scheduler = Scheduler(old, start=TICK - timedelta(minutes=1))
-    scheduler.replace(
-        new,
-        added=(),
-        changed=("j",),
-        removed=(),
-        now=TICK + timedelta(microseconds=offset_us),
-        default_tz=None,
-        tz_aliases=None,
-        semantics=None,
+def test_native_swap_new_recurrence_is_strictly_after_the_swap(offset_us, expected):
+    oracle = active_schedule(_catalog('start_times: "09:00"'), TICK - timedelta(minutes=1))
+    swap_schedule(
+        oracle, _catalog('start_times: "08:00"'), TICK + timedelta(microseconds=offset_us)
     )
-    assert scheduler.next_tick("j") == expected
+    assert oracle.store.schedule_settlements == []
+    assert pending_slots(oracle) == [(expected, "j")]
 
 
 def test_interval_counts_distinct_ticks_and_uses_open_closed_bounds():
@@ -258,8 +257,7 @@ def test_year_9999_can_return_a_tick_before_exhaustion_raises():
     assert timer.count(tick - timedelta(microseconds=1), tick) == (1, tick, tick)
     with pytest.raises(OverflowError):
         timer.next(tick)
-    with pytest.raises(OverflowError):
-        scheduled_ticks(catalog, start=tick, horizon=tick)
+    assert scheduled_ticks(catalog, start=tick, horizon=tick) == {"j": 1}
 
 
 def test_window_only_has_no_timer():
@@ -287,7 +285,7 @@ def test_preflight_still_uses_the_local_day_and_keeps_calendar_errors():
         _spec(bad)
     assert type(timer_error.value.__cause__) is CalendarRuleError
     with pytest.raises(EngineError, match="holcal 'missing'") as scheduler_error:
-        Scheduler(bad, start=TICK)
+        scheduled_ticks(bad, start=TICK, horizon=TICK)
     assert type(scheduler_error.value.__cause__) is CalendarRuleError
     assert scheduler_error.value.code is None
     assert [item.code for item in preflight(bad, execution=False, start=TICK)] == [

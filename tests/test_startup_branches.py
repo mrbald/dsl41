@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
-from genesis_harness import C1_JIL, T0, _catalog, _close, _genesis
+from genesis_harness import C1_JIL, _catalog, _close, _genesis
 
 from dsl41.cli_run import _serve_run
 from dsl41.ir import lower_source
@@ -26,13 +26,10 @@ def test_the_builder_takes_the_stop_grace_from_the_engine_settings() -> None:
     from dsl41.runner_adapters import LocalCommandAdapter
     from dsl41.runner_config import EngineSettings
 
-    catalog = lower_source("insert_job: a\njob_type: c\ncommand: x\n")
-    wired = wire_from_profile(
-        catalog, RuntimeProfile(), start=T0, settings=EngineSettings(grace_term_s=3.0)
-    )
+    wired = wire_from_profile(RuntimeProfile(), settings=EngineSettings(grace_term_s=3.0))
     adapter = wired.adapters["CMD"]
     assert isinstance(adapter, LocalCommandAdapter) and adapter.grace_seconds == 3.0
-    default = wire_from_profile(catalog, RuntimeProfile(), start=T0).adapters["CMD"]
+    default = wire_from_profile(RuntimeProfile()).adapters["CMD"]
     assert isinstance(default, LocalCommandAdapter) and default.grace_seconds == 10.0
 
 

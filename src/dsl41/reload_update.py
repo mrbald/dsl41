@@ -72,6 +72,7 @@ from dsl41.state_machine import (
     Statechart,
 )
 from dsl41.timezones import alias_table
+from datetime import datetime
 
 #: The key of the one instance on a request's executor.
 UPDATE_KEY: Final = "update"
@@ -499,7 +500,9 @@ def woken_members(
     )
 
 
-def apply_application(live_state: Oracle, application: Application, *, revision: int) -> None:
+def apply_application(
+    live_state: Oracle, application: Application, *, revision: int, at: datetime | None = None
+) -> None:
     """Swap the oracle's catalog for the application's (`Oracle.replace_catalog`), between
     inputs. `revision` is the engine's catalog revision: it must be the one the plan was diffed
     against, and the oracle's catalog must hash to the one `reread` recorded, or ValueError and
@@ -518,6 +521,7 @@ def apply_application(live_state: Oracle, application: Application, *, revision:
         default_tz=application.timezone,
         woken=update_wakes(application.woken, application.rev),
         seeded=update_seeds(application.seeded, application.catalog, application.rev),
+        schedule_at=at,
     )
 
 
