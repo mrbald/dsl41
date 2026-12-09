@@ -202,9 +202,16 @@ def test_fault_belongs_to_undated_job_across_inputs_restart_and_clear(
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("kind", ["member_window", "readmit"])
+@pytest.mark.parametrize(
+    ("kind", "broken_store"),
+    [
+        ("member_window", False),
+        ("readmit", False),
+        pytest.param("readmit", True, id="readmit-store"),
+    ],
+)
 def test_window_pass_and_queue_scan_halt_the_subject_and_clear_rechecks_it(
-    tmp_path, monkeypatch, kind
+    tmp_path, monkeypatch, kind, broken_store
 ):
     from test_oracle_branches import _QUEUE_TEXT
 
@@ -259,6 +266,38 @@ def test_window_pass_and_queue_scan_halt_the_subject_and_clear_rechecks_it(
             row = engine.oracle.store.runtime(name)
             assert row.schedule_halt.site.decision_kind == kind
             assert checks == [name]
+            if broken_store:
+                prefix = read_journal(engine.run_root)
+                error = KeyError("chart store unavailable")
+
+                def unavailable(self, key):
+                    raise error
+
+                monkeypatch.setattr(type(engine.oracle.store.machines), "data", unavailable)
+                reply = engine.submit(
+                    Event(at=OPEN, kind="CLEAR_SCHEDULE_FAULT", payload={"job": name}),
+                    Envelope(request_id="broken-store", expect={f"job:{name}": row.state_rev}),
+                )
+                try:
+                    with pytest.raises(KeyError) as stopped:
+                        await engine.run_until_quiescent(OPEN)
+                    assert stopped.value is error is engine.failure.cause
+                    assert engine.oracle.store.runtime(name) == row
+                    assert read_journal(engine.run_root) == prefix
+                finally:
+                    reply.cancel()
+                return
+            if kind == "readmit":
+                await send("ON_HOLD", name)
+                await send("OFF_HOLD", name)
+                assert engine.oracle.store.runtime(name).status == "QUE_WAIT"
+            else:
+                await send("STATUS", "bx", status="SUCCESS")
+                await send("STARTJOB", "bx")
+                assert engine.oracle.store.runtime("bx").run_number == 2
+            assert engine.oracle.store.runtime(name).schedule_halt == row.schedule_halt
+            assert checks == [name]
+            row = engine.oracle.store.runtime(name)
             wrong_phase = "condition" if kind == "member_window" else "window"
             with pytest.raises(ValidationError, match="kind and phase"):
                 ScheduleOperation.model_validate(

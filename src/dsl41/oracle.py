@@ -735,19 +735,16 @@ class Oracle(OracleWriters):
         self._start_inputs = StartInputs(job=job)
         context = fault.site.decision_context
         assert context is not None
+        active, data = self._start_inputs.read(
+            lambda: (self.store.machines.active(key), self.store.machines.data(key))
+        )
         facts = ReadmitFacts(
             self,
             job,
             self.catalog.jobs[job],
             keep_stopped="keep_stopped" in context.flags,
         )
-        ctx = Context(
-            key,
-            ChartEvent(READMIT, facts),
-            self.store.machines.active(key),
-            self.store.machines.data(key),
-            context.ancestry,
-        )
+        ctx = Context(key, ChartEvent(READMIT, facts), active, data, context.ancestry)
         _ = facts.admissible
         _ = facts.recheck_fails
         job_chart.readmit_verdict(ctx)

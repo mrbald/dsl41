@@ -349,6 +349,35 @@ def _armed_time_half(mp: pytest.MonkeyPatch, how: str) -> None:
         _on_status(mp, "TERMINATED")
 
 
+def test_a_draining_control_stops_before_admission_if_its_time_half_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "run"
+    error = RuntimeError("time observation failed")
+
+    def failed_observation(oracle: Oracle, at: datetime) -> None:
+        raise error
+
+    async def scenario() -> None:
+        engine = _journaled(root, adapter=FakeAdapter(default=None))
+        try:
+            engine.inject(_start())
+            await engine.run_until_quiescent(T0)
+            stop = engine.request_stop()
+            engine.inject(Event(at=T0, kind="SET_GLOBAL", payload={"name": "g", "value": "v"}))
+            monkeypatch.setattr(Oracle, "_fire_timers_due", failed_observation)
+            with pytest.raises(RuntimeError) as caught:
+                await engine.run_until_quiescent(LATER)
+            assert stop.done() and engine.draining
+            assert caught.value is error is engine.failure.cause
+            assert engine.oracle.store.global_value("g") is None
+            assert not any(r.get("kind") == "SET_GLOBAL" for r in read_journal(root))
+        finally:
+            await _close(engine)
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize(
     ("how", "stops"),
     [

@@ -1150,7 +1150,7 @@ Local file systems only.
 
 A writer creates an archive only where no file exists or the file is empty.
 It opens an existing one only when its `meta` names the layout
-`dsl41-archive-content-1`; any other file is refused, naming the layout it
+`dsl41-archive-content-2`; any other file is refused, naming the layout it
 has, and is not written to. No step from another layout exists. An
 existing file whose mode, or whose `-wal` or `-shm`'s mode, lets group or
 others read or write it is refused with the reason. A file the engine
