@@ -929,8 +929,9 @@ It must establish whether the interrupted invocation already committed its side 
 repair or complete them, and explain when another invocation is safe.
 After checking the evidence, the operator can use FORCE_STARTJOB to clear the interruption hold
 and start a new run (DL-243).
-OFF_HOLD clears the hold; the job starts at once if its starting conditions already hold
-([SEM-21](autosys-semantics.md#sem-21--on_hold-v)).
+Taking an idle manual job or box off hold leaves it ready for a later STARTJOB.
+A release can start work whose ordinary gates already admit it.
+[Hold behavior](autosys-semantics.md#sem-21--on_hold-v).
 An operator's deliberate new run can repeat business work too; its invocation key is different.
 
 For CMD jobs, `n_retrys` permits failing-exit retries inside the same live run;

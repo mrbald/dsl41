@@ -465,7 +465,9 @@ the border between two panes to resize them; `+` and `-` resize the
 focused pane (DL-520).
 
 An operator hold is `on_hold`: `sendevent ON_HOLD` sets it, and
-`sendevent OFF_HOLD` or `off-hold-all` releases it.
+`sendevent OFF_HOLD` or `off-hold-all` releases it. Taking an idle manual job
+or box off hold leaves it ready for a later STARTJOB.
+[Operator hold guidance](docs/operations.md#release-a-go-live-that-loads-every-job-on-hold).
 
 The scheduler obeys `run_calendar` and `exclude_calendar`. Standard
 calendar day sets apply on the job's local day, run minus exclude. A

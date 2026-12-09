@@ -306,6 +306,7 @@ def test_replay_and_restart_are_silent_but_new_recovery_admission_notifies(tmp_p
             await restored.run_until_quiescent(T0 + timedelta(seconds=2))
             assert after.rows == []
             await feed(restored, "OFF_HOLD", 3, job="A")
+            await feed(restored, "STARTJOB", 3, job="A")
             await feed(restored, "STATUS", 4, job="A", status="SUCCESS")
             await feed(restored, "STATUS", 4, job="A", status="RUNNING")
             restored._enqueue(

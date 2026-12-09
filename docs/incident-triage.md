@@ -396,7 +396,9 @@ A refused retry says nothing about the original; re-read the target.
 - `OFF_ICE` re-evaluates nothing; the condition must recur (SEM-20).
   A member of a `RUNNING` box that has not run in that run sits the run out; `FORCE_STARTJOB` still starts it.
   That is the default `next-run` value of the [`off-ice-in-running-box` switch](runner-design.md#8a-semantic-switches).
-- `OFF_HOLD` re-evaluates the job's start: a job whose start conditions hold starts at once, and an armed job starts through the schedule gate (SEM-21).
+- Taking an idle manual job or box off hold leaves it ready for a later STARTJOB (SEM-21, DL-599).
+  A job with a satisfied start condition, an armed schedule or an eligible place in a running
+  box can start on release. A held waiter can proceed through the queue scan.
 - A job with `schedule_halt` keeps its ordinary run status. Read the fault in the status
   answer and repair the reported cause. Apply an update for any definition or calendar
   change. Read the job's current revision, then send `CLEAR_SCHEDULE_FAULT` with the

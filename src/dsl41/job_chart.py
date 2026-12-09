@@ -1236,8 +1236,8 @@ def released_waiter(ctx: Context) -> Effects | None:
 
 
 def released_hold(ctx: Context) -> Effects | None:
-    """OFF_HOLD on a job that is not a waiter (job.205, job.221): it attempts its start
-    (SEM-21)."""
+    """OFF_HOLD on a job outside the queue (job.205, job.221) retries its start when eligible
+    for release-driven starts (SEM-21, DL-599)."""
     return _consequences(ctx, "released_hold")
 
 

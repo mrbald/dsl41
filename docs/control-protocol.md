@@ -1294,8 +1294,9 @@ answers (DL-534). These fields are additive in dialect 5 (DL-217).
   start makes one. A waiter has `scan` alone. `operator` appears when
   nothing else would make an attempt.
 - `attempt` and `disposition`: what the oracle would do now with one
-  named attempt. `attempt: "start"` is the attempt a condition wake or a
-  hold release makes, never a tick. Its disposition is `admit`, `queue`,
+  named attempt. `attempt: "start"` is a hypothetical ordinary start, such as
+  a condition wake or an eligible hold release (SEM-21, DL-599). Its disposition is
+  `admit`, `queue`,
   `bypass` (noexec: it completes without running), `defer` (the gate's
   `at` is the next opening), `skip`, or `ignored`. The unarmed date gate
   stops this attempt; a STARTJOB, a scheduled tick's or an operator's,

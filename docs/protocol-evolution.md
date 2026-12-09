@@ -98,6 +98,12 @@ Replay checks the ordinal, position, job, decision kind, context and instant.
 A job without a schedule can carry a halt alone in its snapshot, including
 when the run has no schedule floor. Earlier state-30 readers refuse a
 `decision` receipt or a snapshot containing that halt.
+A hold release has one input event kind, `OFF_HOLD`, in the journal, the
+stream and the request fingerprint, and replay applies DL-599's start rule to it.
+A state-30 journal from an earlier development build that holds an `OFF_HOLD`
+which started an idle manual job is not supported. Snapshots carry the resulting
+job rows in the existing format. The managed cold conversion in §4 continues to
+target state 30.
 The authorizing admission records each first oracle stop against its open attempt
 (DL-593). The same attempt ledger supplies the job's stop eligibility during
 an update stop and while a terminal interpretation is owed. Snapshots carry

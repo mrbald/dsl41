@@ -436,9 +436,11 @@ waiter out of the queue (`job.112`), and ON_NOEXEC's `noexec moved`, which carri
 payload, settles a waiter, a FAILED job or a box (`job.113`, `job.121`, `job.452`). ON_NOEXEC's
 payload reads a box's contained jobs only where the rule reads them. The flag rows' actions send
 or report what follows, in order: an ice's box rules and wakes (`holders may leave`, `wake`), the
-mark of a member taken off ice in its running box, the waiters' scan on a hold, and the start
-retries of OFF_HOLD and ON_NOEXEC (`retry step`, each one `start`). A box's ON_NOEXEC and
-OFF_NOEXEC on the jobs it contains are box rules (below).
+mark of a member taken off ice in its running box and the waiters' scan on a hold.
+OFF_HOLD sends a `start` if the release can retry it (SEM-21, DL-599). The hold writer
+records the flag move even when no start follows. ON_NOEXEC sends its start retries
+through `retry step`. A box's ON_NOEXEC and OFF_NOEXEC on the jobs it contains are box
+rules (below).
 
 RELEASE_RESOURCE and each waiter's readmission are dispatched to the job's instance too (DL-345).
 Held units go back with their line and the queue is scanned (`job.307`); a job that holds nothing

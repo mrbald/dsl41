@@ -35,7 +35,7 @@ from dsl41.oracle import Oracle
 from dsl41.oracle_state import Event, EventKind
 from dsl41.runner import Engine
 from dsl41.runner_adapters import FakeAdapter
-from dsl41.runner_admission import ApplyResult, Attempt, Frontiers, fingerprint
+from dsl41.runner_admission import ApplyResult, Attempt, Envelope, Frontiers, fingerprint
 from dsl41.runner_clock import EngineError, VirtualClock
 from dsl41.reload_diff import catalog_hash_v2 as catalog_hash
 from dsl41 import main_config as main
@@ -51,6 +51,7 @@ from dsl41.runner_journal import (
     follow_up_done,
     read_backfill,
     read_journal,
+    read_records,
     read_snapshot,
     replay_inputs,
     replay_store,
@@ -736,6 +737,119 @@ def test_replay_reproduces_held_units_and_a_release_resource(tmp_path: Path) -> 
         t.model_dump() for t in engine.oracle.trace()
     ]
     assert dict(fresh.store.job) == dict(engine.oracle.store.job)
+
+
+def test_sem21_off_hold_is_one_input_kind_with_one_rule_live_on_replay_and_resume(
+    tmp_path: Path,
+) -> None:
+    """DL-599: a hold release is stored as an `OFF_HOLD` input, and the stream carries that
+    stored input under its seq with nothing added. An idle manual command job and box keep
+    their status and run number when released: live, on replay and after a resume. The
+    STARTJOB the hold blocked left no pending start. A held job whose condition holds starts
+    on release. An exact retry of the release returns the recorded decision and applies
+    nothing, live and after the resume."""
+    catalog = lower_source(
+        "insert_job: manual\njob_type: c\ncommand: x\nmachine: m1\nstatus: ON_HOLD\n\n"
+        "insert_job: mbox\njob_type: b\nstatus: ON_HOLD\n\n"
+        "insert_job: member\njob_type: c\ncommand: x\nmachine: m1\nbox_name: mbox\n\n"
+        "insert_job: gated\njob_type: c\ncommand: x\nmachine: m1\nstatus: ON_HOLD\n"
+        'condition: v(GO) = "yes"\n'
+    )
+    root = tmp_path / "run"
+    clock = VirtualClock(start=T0)
+    adapters = {"CMD": FakeAdapter(default=None)}
+    idle = ("manual", "mbox", "member")
+
+    def facts(engine: Engine) -> dict[str, tuple[bool, str, int]]:
+        rows = engine.oracle.store.job
+        return {job: (rows[job].on_hold, rows[job].status, rows[job].run_number) for job in rows}
+
+    async def send(engine: Engine, kind: EventKind, request: str, **payload: object) -> ApplyResult:
+        job = payload.get("job")
+        expect = {}
+        if isinstance(job, str):
+            expect = {f"job:{job}": engine.oracle.store.job[job].state_rev}
+        reply = engine.submit(
+            Event(at=clock.now(), kind=kind, payload=payload),
+            Envelope(request_id=request, expect=expect),
+        )
+        await engine.run_until_quiescent(clock.now())
+        return await reply
+
+    async def retry(engine: Engine, revision: int, recorded: ApplyResult) -> None:
+        log = read_journal(root)
+        before = dict(engine.oracle.store.job)
+        reply = engine.submit(
+            Event(at=clock.now(), kind="OFF_HOLD", payload={"job": "manual"}),
+            Envelope(request_id="release", expect={"job:manual": revision}),
+        )
+        await engine.run_until_quiescent(clock.now())
+        assert await reply == recorded
+        assert dict(engine.oracle.store.job) == before
+        assert read_journal(root) == log
+
+    async def live() -> tuple[int, ApplyResult, dict[str, tuple[bool, str, int]], Engine]:
+        engine = start_run(catalog, root, clock=clock, adapters=adapters)
+        try:
+            assert (await send(engine, "STARTJOB", "blocked", job="manual")).decision == "applied"
+            revision = engine.oracle.store.job["manual"].state_rev
+            released = await send(engine, "OFF_HOLD", "release", job="manual")
+            assert released.decision == "applied"
+            await send(engine, "OFF_HOLD", "release-box", job="mbox")
+            await send(engine, "SET_GLOBAL", "go", name="GO", value="yes")
+            await send(engine, "OFF_HOLD", "release-gated", job="gated")
+            await retry(engine, revision, released)
+            return revision, released, facts(engine), engine
+        finally:
+            await engine.shutdown()
+            assert engine.journal is not None
+            engine.journal.close()
+
+    revision, released, rows, engine = asyncio.run(live())
+    assert rows == {job: (False, "INACTIVE", 0) for job in idle} | {"gated": (False, "RUNNING", 1)}
+
+    stored = {
+        record.payload["index"]: record.payload
+        for _, record in read_records(root / "engine.db")
+        if record.kind == "input"
+    }
+    assert [(body["kind"], body["payload"].get("job")) for body in stored.values()] == [
+        ("STARTJOB", "manual"),
+        ("OFF_HOLD", "manual"),
+        ("OFF_HOLD", "mbox"),
+        ("SET_GLOBAL", None),
+        ("OFF_HOLD", "gated"),
+    ]
+    log = read_journal(root)
+    streamed = [record for record in log if record["rec"] == "input"]
+    assert [record["seq"] for record in streamed] == list(stored)
+    for record in streamed:
+        body = stored[record["seq"]]
+        assert record == {"rec": "input", "seq": body["index"]} | {
+            key: value for key, value in body.items() if key != "index"
+        }
+
+    replayed = Oracle(catalog)
+    replay_inputs(replayed, log)
+    assert dict(replayed.store.job) == dict(engine.oracle.store.job)
+    assert [t.model_dump() for t in replayed.trace()] == [
+        t.model_dump() for t in engine.oracle.trace()
+    ]
+
+    async def resumed() -> None:
+        engine = await resume_run(catalog, root, clock=clock, adapters=adapters)
+        try:
+            await engine.run_until_quiescent(clock.now())
+            assert {job: facts(engine)[job] for job in idle} == {job: rows[job] for job in idle}
+            await retry(engine, revision, released)
+            assert (await send(engine, "STARTJOB", "start", job="manual")).decision == "applied"
+            assert facts(engine)["manual"] == (False, "RUNNING", 1)
+        finally:
+            await engine.shutdown()
+            assert engine.journal is not None
+            engine.journal.close()
+
+    asyncio.run(resumed())
 
 
 def test_replay_refuses_an_unknown_event_kind_by_name(tmp_path: Path) -> None:

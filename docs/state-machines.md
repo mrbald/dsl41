@@ -470,7 +470,7 @@ stateDiagram-v2
 | iced_again | action | ON_ICE on a job already on ice: its referencers wake again (SEM-20). |
 | held | action | ON_HOLD on a waiter (job.235, job.236): a held waiter blocks no one, so the queue is scanned (DL-247). |
 | released_waiter | action | OFF_HOLD on a waiter (job.237, job.238): its queue is scanned (DL-50). |
-| released_hold | action | OFF_HOLD on a job that is not a waiter (job.205, job.221): it attempts its start (SEM-21). |
+| released_hold | action | OFF_HOLD on a job outside the queue (job.205, job.221) retries its start when eligible for release-driven starts (SEM-21, DL-599). |
 | noexec | action | ON_NOEXEC moved the flag: on a box, every job it contains takes it first (DL-347), the status rule that reads it follows, then the jobs it released retry their start (DL-254), as the tier's handle says. |
 | cleared_noexec | action | OFF_NOEXEC on a box clears every job it contains (DL-254). |
 | released_held | action | RELEASE_RESOURCE gave held units back: the queue is scanned (DL-256). |

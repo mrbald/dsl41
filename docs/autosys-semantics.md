@@ -620,11 +620,12 @@ nothing else.
   start time". SEM-33's verified closer-edge rule governs that case instead. The two sources
   are not fully reconciled; the difference is noted and not modeled.
 - In a box: a held member prevents box completion; it holds the whole stream.
-- A job with no date conditions and no condition has no gate to wait for, so OFF_HOLD starts
-  it at once. No vendor sentence covers a job with nothing to satisfy; this is the project's
-  reading of "already satisfied" and carries no vendor tier (DL-531). A box released this
-  way starts its members as any box start does (SEM-10), and the released start still meets
-  resource admission (DL-50).
+- Taking an idle manual job or box off hold leaves it ready for a later STARTJOB (DL-599).
+  This applies to a top-level command job or box with no schedule, no start condition and
+  no pending start. The release keeps its status and run number. A held manual STARTJOB
+  in this case leaves no pending start. Exact vendor behavior for this case is unverified.
+- A released member of a running box remains eligible under SEM-10. A released waiter
+  in QUE_WAIT returns to the existing queue scan (DL-50).
 - ON_HOLD sent to a STARTING or RUNNING job, box or not, is ignored (DL-254). **[V]** Source:
   "sendevent Command -- Change the Executable Status of a Job" (AutoSys 24.2), JOB_ON_HOLD:
   "The event has no effect on jobs with a status of STARTING or RUNNING." The oracle sets no
@@ -676,7 +677,7 @@ to INACTIVE through DL-242's operator-INACTIVE path, exit code cleared, with the
 holds no reservation and spawns nothing. A held job: "The JOB_ON_NOEXEC event supersedes the
 JOB_ON_HOLD event effectively overwriting the ON_HOLD status with the ON_NOEXEC status." The
 hold is cleared and recorded as an `OFF_HOLD` whose cause names ON_NOEXEC. A job released
-from a hold or from the queue then retries its start, as OFF_HOLD does: the vendor bypasses a
+from a hold or from the queue by ON_NOEXEC then retries its start. The vendor bypasses a
 NOEXEC job "When the NOEXEC job meets its starting conditions", so a job whose conditions
 already hold bypasses to SUCCESS at once, unless the event's own wakes already started it.
 A box: "If you send the JOB_ON_NOEXEC event to a box, the effect is the same as sending the

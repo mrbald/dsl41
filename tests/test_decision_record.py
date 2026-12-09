@@ -358,6 +358,8 @@ def test_subscribe_forwards_decision_once_across_the_seam(short_root: Path) -> N
                 while not any(r.get("rec") == "decision" for r in live):
                     live.append(json.loads(await asyncio.wait_for(reader.readline(), timeout=2.0)))
                 released = next(r for r in live if r.get("kind") == "OFF_HOLD")
+                # DL-599: a hold release streams in the shape of any other input
+                assert released.keys() == held.keys()
                 [live_decision] = [r for r in live if r["rec"] == "decision"]
                 assert live_decision["index"] == released["seq"] and "seq" not in live_decision
                 # each record crossed the seam exactly once

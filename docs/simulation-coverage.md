@@ -578,7 +578,7 @@ nothing.
 | event:KILLJOB#queued | provisional | DL-50, oracle.Oracle._w_kill_waiter | Qr5 |  |  |  | none | killing a queued job dequeues it, consumes its arm and TERMINATEs it |
 | event:MUST_COMPLETE_ALARM | supported | SEM-34 | - |  |  |  | generic | emitted when a must_complete deadline passes before the run its tick asked for completed, including a run that never began (DL-248) |
 | event:MUST_START_ALARM | supported | SEM-34 | - |  |  |  | generic | emitted when a must_start deadline passes with no new run; no status moves |
-| event:OFF_HOLD | supported | ir-design ss7 | - |  |  |  | generic | releases a hold and re-attempts the start immediately |
+| event:OFF_HOLD | supported | SEM-21, DL-599 | - |  |  |  | generic | releases a hold, leaving an idle manual command or box ready for STARTJOB |
 | event:OFF_ICE | supported | ir-design ss7, SEM-20 | - |  |  |  | generic | un-ices a job; conditions are deliberately NOT re-evaluated. Under off-ice-in-running-box=next-run, the default, a member of a RUNNING box that has not run there sits that run out |
 | event:OFF_NOEXEC | supported | ir-design ss7, DL-254 | - |  |  |  | generic | clears the noexec flag; on a box, on every job it holds at every level |
 | event:ON_HOLD | supported | ir-design ss7, DL-254 | - |  |  |  | generic | holds a job: it stays startable but does not start; ignored on a STARTING or RUNNING job (DL-254) |
@@ -707,7 +707,7 @@ nothing.
 | trace_marker:EVENT_IGNORED | supported | ir-design ss7, DL-254, oracle.Oracle._oob_ignored, oracle.Oracle._w_flag_ignored, oracle.Oracle._w_kill_ignored | - |  |  |  | generic | an ON_ICE, ON_HOLD or ON_NOEXEC the vendor ignores for the job's status, or a KILLJOB on a job that is not running or queued; nothing else moves |
 | trace_marker:MUST_COMPLETE_ALARM | supported | ir-design ss7, oracle.Oracle._record | - |  |  |  | generic | the must_complete deadline passed before the run its tick asked for completed; no status moved |
 | trace_marker:MUST_START_ALARM | supported | ir-design ss7, oracle.Oracle._record | - |  |  |  | generic | the must_start deadline passed with no new run; no status moved |
-| trace_marker:OFF_HOLD | supported | ir-design ss7, oracle.Oracle._record | - |  |  |  | generic | the hold is released and the start is re-attempted immediately |
+| trace_marker:OFF_HOLD | supported | SEM-21, DL-599 | - |  |  |  | generic | the hold is released, leaving an idle manual command or box ready for STARTJOB |
 | trace_marker:OFF_ICE | supported | ir-design ss7, oracle.Oracle._record | - |  |  |  | generic | the ice is cleared; conditions are deliberately NOT re-evaluated |
 | trace_marker:OFF_NOEXEC | supported | ir-design ss7, oracle.Oracle._record | - |  |  |  | generic | the noexec flag is cleared |
 | trace_marker:ON_HOLD | supported | ir-design ss7, oracle.Oracle._record | - |  |  |  | generic | the job is held: it stays startable but no start goes through |

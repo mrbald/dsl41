@@ -29327,3 +29327,23 @@ relitigate an entry; append a new one.
   invariant failures retain their engine-wide disposition.
   THE REASON. A start decision depends on the job being considered.
   Another job's completion and its other dependants can still progress.
+- DL-599 Release an idle manual job or box without starting it
+  (2026-12-09; owner approval; narrows DL-531; docs: autosys-semantics,
+  operations, protocol-evolution, control-protocol, statechart-engine)
+  THE RULE. OFF_HOLD clears the hold on a top-level command job or box with
+  no schedule, start condition or pending start. It keeps the status and run
+  number. The job is ready for a later STARTJOB. An undated STARTJOB blocked
+  by this hold leaves no pending start. A scheduled arm, satisfied condition,
+  eligible member of a running box and held waiter keep their existing release
+  rules. The bulk sweep uses the same verb one job at a time (DL-423).
+  THE REASON. A hold release and a request to start manual work are separate
+  operator actions. Exact vendor behavior for the idle manual case is unverified.
+  REPLAY. A hold release has one journal input kind, OFF_HOLD. The control
+  verb, request identity and stream use it, and replay applies this rule.
+  The snapshot and the supported cold conversion keep state 30. A state-30
+  journal from an earlier development build that holds an OFF_HOLD which
+  started an idle manual job is not supported. No released build wrote
+  state 30, and the v29 conversion keeps no input before its snapshot.
+  Observed: such a root resumes without a refusal. The released job replays
+  idle at run 0. Its open run is reported unobservable at the restart, and a
+  run that ended before the stop sets SUCCESS at run 0.

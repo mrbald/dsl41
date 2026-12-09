@@ -3618,20 +3618,50 @@ def test_sem21_events_on_a_queued_job_keep_their_handling(kind: EventKind) -> No
     assert row.status == ("INACTIVE" if kind == "ON_ICE" else "QUE_WAIT")
 
 
-def test_sem21_off_hold_starts_a_job_with_no_condition_and_no_date_at_once() -> None:
-    """SEM-21, SEM-24 (job.205): OFF_HOLD attempts the start. A top-level command job with no
-    date conditions and no condition passes every gate, so it starts on the release."""
+@pytest.mark.parametrize("terminal", [None, "SUCCESS", "FAILURE"])
+def test_sem21_off_hold_leaves_an_idle_manual_job_ready_for_startjob(terminal: str | None) -> None:
+    """DL-599: an undated STARTJOB attempted while held leaves no pending start."""
     o = oracle("insert_job: solo21\njob_type: c\ncommand: x\nmachine: m1\nstatus: ON_HOLD\n")
-    assert o.store.job["solo21"].on_hold
-    o.feed(ev("OFF_HOLD", 0, job="solo21"))
-    assert transitions(o, "solo21") == ["OFF_HOLD", "INACTIVE->STARTING", "STARTING->RUNNING"]
-    assert not o.store.job["solo21"].on_hold
+    if terminal is not None:
+        o.feed(ev("FORCE_STARTJOB", -3, job="solo21"))
+        o.feed(ev("STATUS", -2, job="solo21", status=terminal, hold=terminal == "FAILURE"))
+        if terminal == "SUCCESS":
+            o.feed(ev("ON_HOLD", -1, job="solo21"))
+    before = o.store.job["solo21"]
+    assert before.on_hold
+    assert (before.status, before.run_number) == (terminal or "INACTIVE", int(terminal is not None))
+    traced = len(o.trace())
+    assert o.feed(ev("STARTJOB", 0, job="solo21")) == []
+    assert o.feed(ev("OFF_HOLD", 1, job="solo21")) == []
+    released = o.store.job["solo21"]
+    assert released == before.model_copy(
+        update={"on_hold": False, "state_rev": before.state_rev + 1}
+    )
+    assert o.feed(ev("OFF_HOLD", 2, job="solo21")) == []
+    assert o.store.job["solo21"] == released
+    assert transitions(o, "solo21")[traced:] == ["OFF_HOLD", "OFF_HOLD"]
+
+    o.feed(ev("STARTJOB", 3, job="solo21"))
+    row = o.store.job["solo21"]
+    assert (row.status, row.run_number) == ("RUNNING", before.run_number + 1)
+
+
+def test_sem21_off_hold_rechecks_a_global_only_condition() -> None:
+    o = oracle(
+        "insert_job: solo21\njob_type: c\ncommand: x\nmachine: m1\nstatus: ON_HOLD\n"
+        'condition: v(READY) = "yes"\n'
+    )
+    o.feed(ev("SET_GLOBAL", 0, name="READY", value="yes"))
+    assert o.store.job["solo21"].status == "INACTIVE"
+    o.feed(ev("OFF_HOLD", 1, job="solo21"))
+    row = o.store.job["solo21"]
+    assert (row.on_hold, row.status, row.run_number) == (False, "RUNNING", 1)
 
 
 #: a held top-level box with no date conditions and no condition, and three members: one free,
 #: one conditioned on the first, one held
 _HELD_BOX_21 = (
-    "insert_job: hbox21\njob_type: b\nstatus: ON_HOLD\n{extra}\n"
+    "insert_job: hbox21\njob_type: b\nstatus: ON_HOLD\n\n"
     "insert_job: hbox21_a\njob_type: c\ncommand: x\nmachine: m1\nbox_name: hbox21\n\n"
     "insert_job: hbox21_b\njob_type: c\ncommand: y\nmachine: m1\nbox_name: hbox21\n"
     "condition: s(hbox21_a)\n\n"
@@ -3642,13 +3672,13 @@ _HELD_BOX_21 = (
 _STARTED = ["INACTIVE->STARTING", "STARTING->RUNNING"]
 
 
-def test_sem21_off_hold_on_a_box_runs_its_members_and_a_held_member_keeps_it_running() -> None:
-    """SEM-21, SEM-24 (job.205), SEM-10: OFF_HOLD on a held top-level box with no date
-    conditions and no condition starts the box at once. The box's start starts its free
-    member; the conditioned member starts when the first succeeds. The held member stays
-    held and INACTIVE, and the box does not complete while it is held."""
-    o = oracle(_HELD_BOX_21.format(extra=""))
-    o.feed(ev("OFF_HOLD", 0, job="hbox21"))
+def test_sem21_off_hold_leaves_a_manual_box_ready_for_startjob() -> None:
+    """SEM-21, SEM-10: a manual box starts its free members only after STARTJOB."""
+    o = oracle(_HELD_BOX_21)
+    assert o.feed(ev("OFF_HOLD", 0, job="hbox21")) == []
+    assert transitions(o, "hbox21") == ["OFF_HOLD"]
+    assert all(row.run_number == 0 for row in o.store.job.values())
+    o.feed(ev("STARTJOB", 0, job="hbox21"))
     assert transitions(o, "hbox21") == ["OFF_HOLD", *_STARTED]
     assert transitions(o, "hbox21_a") == _STARTED
     assert transitions(o, "hbox21_b") == []
@@ -3662,30 +3692,59 @@ def test_sem21_off_hold_on_a_box_runs_its_members_and_a_held_member_keeps_it_run
     assert transitions(o, "hbox21") == ["OFF_HOLD", *_STARTED]
 
 
-def test_sem21_off_hold_on_a_box_whose_resource_is_taken_queues_it() -> None:
-    """SEM-21 (job.205), DL-50: OFF_HOLD's start attempt meets the box's admission like any
-    start. With its resource taken, the released box waits in QUE_WAIT and starts no member;
-    when the holder ends, the box starts and starts its free member. A job with no date
-    conditions has no run window to meet: `_window_side` reads no schedule as inside."""
+@pytest.mark.parametrize(
+    "order", [("hbox21", "hbox21_a", "hbox21_b"), ("hbox21_a", "hbox21_b", "hbox21")]
+)
+def test_sem21_releasing_a_manual_box_and_held_members_in_either_order(
+    order: tuple[str, ...],
+) -> None:
+    text = (
+        "insert_job: hbox21\njob_type: b\nstatus: ON_HOLD\n\n"
+        "insert_job: hbox21_a\njob_type: c\ncommand: x\nmachine: m1\nbox_name: hbox21\n"
+        "status: ON_HOLD\n\n"
+        "insert_job: hbox21_b\njob_type: c\ncommand: x\nmachine: m1\nbox_name: hbox21\n"
+        "status: ON_HOLD\ncondition: s(hbox21_a)\n"
+    )
+    o = oracle(text)
+    for minute, job in enumerate(order):
+        assert o.feed(ev("OFF_HOLD", minute, job=job)) == []
+        assert all(row.run_number == 0 for row in o.store.job.values())
+    assert all(not row.on_hold and row.status == "INACTIVE" for row in o.store.job.values())
+
+    o.feed(ev("STARTJOB", 3, job="hbox21"))
+    assert o.store.job["hbox21_a"].status == "RUNNING"
+    assert o.store.job["hbox21_b"].run_number == 0
+    o.feed(ev("STATUS", 4, job="hbox21_a", status="SUCCESS"))
+    assert o.store.job["hbox21_b"].status == "RUNNING"
+    o.feed(ev("STATUS", 5, job="hbox21_b", status="SUCCESS"))
+    assert all(row.run_number == 1 and row.status == "SUCCESS" for row in o.store.job.values())
+
+
+@pytest.mark.parametrize("job_type", ["c", "b"])
+def test_sem21_off_hold_does_not_queue_an_idle_manual_job(job_type: str) -> None:
+    """DL-599: only an actual start asks for the manual job's resource (DL-50)."""
     text = (
         "insert_resource: LOCK21\nres_type: R\namount: 1\n\n"
         "insert_job: own21\njob_type: c\ncommand: w\nmachine: m1\n"
         "resources: (LOCK21, QUANTITY=1)\n\n"
-    ) + _HELD_BOX_21.format(extra="resources: (LOCK21, QUANTITY=1)\n")
+        f"insert_job: hjob21\njob_type: {job_type}\nstatus: ON_HOLD\n"
+        "resources: (LOCK21, QUANTITY=1)\n"
+    )
+    if job_type == "c":
+        text += "command: x\nmachine: m1\n"
+    else:
+        text += "\ninsert_job: member21\njob_type: c\ncommand: x\nmachine: m1\nbox_name: hjob21\n"
     o = oracle(text)
     o.feed(ev("STARTJOB", 0, job="own21"))
-    o.feed(ev("OFF_HOLD", 1, job="hbox21"))
-    assert transitions(o, "hbox21") == ["OFF_HOLD", "INACTIVE->QUE_WAIT"]
-    assert not o.store.job["hbox21"].on_hold
-    assert transitions(o, "hbox21_a") == []
-    o.feed(ev("STATUS", 2, job="own21", status="SUCCESS"))
-    assert transitions(o, "hbox21") == [
-        "OFF_HOLD",
-        "INACTIVE->QUE_WAIT",
-        "QUE_WAIT->STARTING",
-        "STARTING->RUNNING",
-    ]
-    assert transitions(o, "hbox21_a") == _STARTED
+    assert o.feed(ev("OFF_HOLD", 1, job="hjob21")) == []
+    row = o.store.job["hjob21"]
+    assert transitions(o, "hjob21") == ["OFF_HOLD"]
+    assert (row.on_hold, row.status, row.run_number) == (False, "INACTIVE", 0)
+
+    o.feed(ev("STARTJOB", 2, job="hjob21"))
+    assert o.store.job["hjob21"].status == "QUE_WAIT"
+    o.feed(ev("STATUS", 3, job="own21", status="SUCCESS"))
+    assert o.store.job["hjob21"].status == "RUNNING"
 
 
 # -------------------------------------------- 14b. SEM-24 status: at definition time

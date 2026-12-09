@@ -250,8 +250,12 @@ _LAST: dict[str, tuple[Event, str]] = {
 def _off_hold_chain(jobs: int) -> tuple[str, list[Event]]:
     """The box chain, begun by OFF_HOLD's retry of a held `q0` (SEM-21,
     DL-344)."""
-    jil = _box("q0") + "".join(_box(f"q{i}", f"s(q{i - 1})") for i in range(1, jobs))
-    return jil, [Event(at=T0, kind="ON_HOLD", payload={"job": "q0"})]
+    jil = _box("q0", 'v(RELEASE_READY) = "yes"')
+    jil += "".join(_box(f"q{i}", f"s(q{i - 1})") for i in range(1, jobs))
+    return jil, [
+        Event(at=T0, kind="ON_HOLD", payload={"job": "q0"}),
+        Event(at=T0, kind="SET_GLOBAL", payload={"name": "RELEASE_READY", "value": "yes"}),
+    ]
 
 
 def _noexec_box_chain(jobs: int) -> tuple[str, list[Event]]:

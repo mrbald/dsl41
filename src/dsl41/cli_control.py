@@ -297,8 +297,8 @@ def off_hold_all(
 
     One status read selects the held jobs and supplies the revision
     each OFF_HOLD is composed against. A job that changed in between is
-    rejected with its own printed decision. Each release re-evaluates
-    the job's start, as a single OFF_HOLD does.
+    rejected with its own printed decision. Taking an idle manual job or box
+    off hold leaves it ready for a later STARTJOB.
 
     Each job gets a fresh request id, so the sweep as a whole cannot be
     retried. The pre-send line and any exit-4 advice name each job's

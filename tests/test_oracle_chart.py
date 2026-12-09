@@ -820,8 +820,12 @@ _OUTCOMES: dict[str, tuple[list[Event], str, tuple[str, ...], list[tuple[str, ..
         "START_REFUSED",
     ),
     "an OFF_HOLD retry": (
-        [ev("ON_HOLD", 1, job="plain"), ev("OFF_HOLD", 2, job="plain")],
-        "plain",
+        [
+            ev("ON_HOLD", 1, job="cond"),
+            ev("STATUS", 2, job="plain", status="SUCCESS"),
+            ev("OFF_HOLD", 3, job="cond"),
+        ],
+        "cond",
         (),
         [("job.102",)],
         "INACTIVE->STARTING",

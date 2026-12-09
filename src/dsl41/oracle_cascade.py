@@ -872,8 +872,18 @@ class OracleCascade(OracleSchedule):
         """OFF_HOLD on a waiter: its queue is scanned (DL-50)."""
         return Effects(send=(self._scan(),))
 
-    def _on_released_hold(self, job: str, ctx: Context) -> Effects:
-        """OFF_HOLD on a job that is not a waiter: it attempts its start (SEM-21)."""
+    def _on_released_hold(self, job: str, ctx: Context) -> Effects | None:
+        """OFF_HOLD leaves an idle manual command or box ready for STARTJOB (SEM-21, DL-599)."""
+        definition = self.catalog.jobs.get(job)
+        if (
+            definition is not None
+            and definition.job_type in ("CMD", "BOX")
+            and definition.box.box_name is None
+            and definition.schedule is None
+            and definition.sem.condition is None
+            and not self._runtime(job).armed
+        ):
+            return None
         return Effects(send=(self._to(job, START, self._attempt(job, "OFF_HOLD")),))
 
     def _on_released_held(self, job: str, ctx: Context) -> Effects:

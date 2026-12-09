@@ -70,32 +70,26 @@ is refused (DL-559) ([reload a changed estate](deploy.md#reload-a-changed-estate
 ## Release a go-live that loads every job on hold
 
 A go-live may load every job with `status: ON_HOLD` and release the holds by hand.
-That is a legitimate choice. `OFF_HOLD` re-attempts the job's start through all its
-gates (SEM-21), so each kind of job reacts as follows.
+Taking an idle manual job or box off hold leaves it ready for a later STARTJOB.
+This applies to a top-level command job or box with no schedule, start condition
+or pending start. Release keeps its status and run number. An explicit start
+of a manual box then starts eligible members (SEM-10, SEM-21, DL-599).
+A top-level file watcher can start watching on release even without a schedule.
 
-- A job with no date conditions and no condition starts at once (SEM-21, DL-531;
-  `test_sem21_off_hold_starts_a_job_with_no_condition_and_no_date_at_once`).
-- A job with a condition starts if the condition already holds. A scheduled job starts
-  through the schedule gate that a tick during the hold armed (SEM-21, DL-54).
-- A box with no date conditions and no condition starts at once. Its members with no
-  date conditions and no condition start (SEM-10, DL-531). Released alone, a held
-  member stays held and keeps the box RUNNING (SEM-21;
-  `test_sem21_off_hold_on_a_box_runs_its_members_and_a_held_member_keeps_it_running`).
-- A box whose resource is taken waits in QUE_WAIT and starts when the resource frees
-  (SEM-21, DL-50; `test_sem21_off_hold_on_a_box_whose_resource_is_taken_queues_it`).
-- A job that is FAILURE and on hold carries an interruption: a marked job that an
-  update or an engine death stopped, or one at its attempt limit
-  ([runner-design](runner-design.md#7-journal-and-recovery-e1-prod-grade) interruption
-  rule). `OFF_HOLD` attempts its start, so the job runs again before its recovery is
-  done ([authoring](authoring.md#62-write-every-job-to-survive-interruption)).
+A job whose start condition holds can start on release. A scheduled job starts
+through the schedule gate if a tick during the hold armed it. Releasing a held
+member of a running box can let it start. A queued job returns to the queue scan
+(SEM-21, DL-50, DL-54).
+
+Complete the [recovery procedure](authoring.md#62-write-every-job-to-survive-interruption)
+before releasing an interruption hold. A released job can start if its gates
+admit it. For an idle manual job with no pending start, send STARTJOB when a new
+run is safe.
 
 `dsl41 off-hold-all` sends one `OFF_HOLD` per job on hold at its status read
-(DL-423, [README](../README.md#run-an-estate),
-[send the intervention](incident-triage.md#send-the-intervention)). Each job then starts
-only if its gates admit it. The sweep also releases a held member of a box and every
-interrupted job, and it has no exclusion option. First run `dsl41 off-hold-all --dry-run`,
-which lists the held jobs and sends nothing. Read `dsl41 query status --brief` for each
-name. If any job is FAILURE and on hold, or any box is kept for hand launches, do not
-sweep. Release each job with `sendevent OFF_HOLD --job NAME`, the interrupted ones after
-their recovery, in the order you name. The sweep goes in name order by character code
-(`src/dsl41/cli_control.py`): digits, capitals, `_`, lowercase.
+(DL-423). Run `dsl41 off-hold-all --dry-run` first to list the jobs and
+`dsl41 query status --brief` to inspect them. Use `sendevent OFF_HOLD --job NAME`
+for individual releases if a job must stay held or the release order matters.
+The sweep goes in name order by character code.
+See [send the intervention](incident-triage.md#send-the-intervention) for
+the sweep's exit codes and retry instructions.

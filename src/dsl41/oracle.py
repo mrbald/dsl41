@@ -74,8 +74,9 @@ Interpreter decisions (each has a trace test; PENDING items keep switches):
   Under the default `off-ice-in-running-box=next-run`, a member taken off ice while its box
   runs, before it ran there, sits that run out: a plain start is refused and the box completes
   without it (Start Conditions, Job States, AutoSys 24.2). `same-run` lets it start.
-- ON_HOLD (SEM-21): the held job does not start; nothing else changes; OFF_HOLD immediately
-  re-evaluates its start (missed runs collapse to at most one). ON_HOLD sent to a STARTING or
+- ON_HOLD (SEM-21): a held job does not start. OFF_HOLD leaves an idle manual command or box
+  ready for STARTJOB (DL-599) and re-evaluates eligible starts (missed runs collapse to at most
+  one). ON_HOLD sent to a STARTING or
   RUNNING job is ignored like ON_ICE (DL-254); a QUE_WAIT job is held in the queue.
 - ON_NOEXEC (SEM-22, DL-243): when the job would start, it bypasses to SUCCESS (STARTING/RUNNING
   skipped) and downstream runs normally. A BOX does not bypass: it goes RUNNING and its members

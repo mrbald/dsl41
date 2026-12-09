@@ -1797,8 +1797,10 @@ def test_cli_off_hold_all_sweeps_every_held_job(short_root: Path) -> None:
     --dry-run only lists, and the empty sweep says so and exits 0."""
     jil = short_root / "estate.jil"
     jil.write_text(
-        "insert_job: held_one\njob_type: c\ncommand: exit 0\n\n"
-        "insert_job: held_two\njob_type: c\ncommand: exit 0\n\n"
+        "insert_job: held_box\njob_type: b\n\n"
+        "insert_job: held_one\njob_type: c\nbox_name: held_box\ncommand: exit 0\n\n"
+        "insert_job: held_two\njob_type: c\nbox_name: held_box\ncommand: exit 0\n"
+        "condition: s(held_one)\n\n"
         "insert_job: free_job\njob_type: c\ncommand: exit 0\n",
         encoding="utf-8",
     )
@@ -1820,7 +1822,8 @@ def test_cli_off_hold_all_sweeps_every_held_job(short_root: Path) -> None:
     try:
         sock_path = run_root / "control.sock"
         wait_for(lambda: _socket_accepting(sock_path), timeout_s=5.0)
-        for job in ("held_one", "held_two"):
+        jobs = ("held_box", "held_one", "held_two")
+        for job in jobs:
             resp = wait_for(
                 lambda j=job: _sync_sendevent(sock_path, "ON_HOLD", job=j), timeout_s=5.0
             )
@@ -1828,37 +1831,44 @@ def test_cli_off_hold_all_sweeps_every_held_job(short_root: Path) -> None:
 
         def both_held() -> bool:
             r = _sync_control_call(sock_path, {"cmd": "status"})
-            return (
-                bool(r["ok"])
-                and r["jobs"]["held_one"]["on_hold"]
-                and r["jobs"]["held_two"]["on_hold"]
-            )
+            return bool(r["ok"]) and all(r["jobs"][job]["on_hold"] for job in jobs)
 
         wait_for(both_held, timeout_s=5.0)
 
         listed = _off_hold_all_cli(sock_path, "--dry-run")
         assert listed.returncode == 0, listed.stderr
-        assert listed.stdout.split() == ["held_one", "held_two"]
+        assert listed.stdout.split() == list(jobs)
 
         swept = _off_hold_all_cli(sock_path)
         assert swept.returncode == 0, swept.stderr
-        assert "-- held_one" in swept.stdout
-        assert "-- held_two" in swept.stdout
+        assert all(f"-- {job}" in swept.stdout for job in jobs)
         assert "free_job" not in swept.stdout
 
         def released() -> bool:
             r = _sync_control_call(sock_path, {"cmd": "status"})
-            return (
-                bool(r["ok"])
-                and not r["jobs"]["held_one"]["on_hold"]
-                and not r["jobs"]["held_two"]["on_hold"]
-            )
+            return bool(r["ok"]) and all(not r["jobs"][job]["on_hold"] for job in jobs)
 
         wait_for(released, timeout_s=5.0)
+        rows = _sync_control_call(sock_path, {"cmd": "status"})["jobs"]
+        assert all((row["status"], row["run_number"]) == ("INACTIVE", 0) for row in rows.values())
+        assert not [r for r in read_journal(run_root) if r["rec"] == "dispatch"]
 
         empty = _off_hold_all_cli(sock_path)
         assert empty.returncode == 0, empty.stderr
         assert "no jobs held" in empty.stdout
+
+        assert _sync_sendevent(sock_path, "STARTJOB", job="held_box")["ok"]
+        wait_for(
+            lambda: (
+                _sync_control_call(sock_path, {"cmd": "status"})["jobs"]["held_box"]["status"]
+                == "SUCCESS"
+            ),
+            timeout_s=5.0,
+        )
+        assert [r["job"] for r in read_journal(run_root) if r["rec"] == "dispatch"] == [
+            "held_one",
+            "held_two",
+        ]
     finally:
         if proc.poll() is None:
             proc.send_signal(signal.SIGTERM)

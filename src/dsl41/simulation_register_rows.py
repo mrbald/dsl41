@@ -2897,9 +2897,9 @@ SCENARIO_ROWS: tuple[Row, ...] = (
             surface="event",
             member="OFF_HOLD",
             klass=SUPPORTED,
-            cite="ir-design ss7",
-            effect="releases a hold and re-attempts the start immediately",
-            trigger=_scn(BASE_JIL, "0 OFF_HOLD job=J0"),
+            cite="SEM-21, DL-599",
+            effect="releases a hold, leaving an idle manual command or box ready for STARTJOB",
+            trigger=_scn(BASE_JIL, "0 ON_HOLD job=J0", "1 OFF_HOLD job=J0"),
         ),
         _row(
             surface="event",
@@ -3789,8 +3789,8 @@ TRACE_MARKER_ROWS: tuple[Row, ...] = (
         surface="trace_marker",
         member="OFF_HOLD",
         klass=SUPPORTED,
-        cite="ir-design ss7, oracle.Oracle._record",
-        effect="the hold is released and the start is re-attempted immediately",
+        cite="SEM-21, DL-599",
+        effect="the hold is released, leaving an idle manual command or box ready for STARTJOB",
         trigger=_scn(BASE_JIL, "0 ON_HOLD job=J0", "1 OFF_HOLD job=J0"),
     ),
     _row(
