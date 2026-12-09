@@ -532,6 +532,11 @@ For a `decision` halt, clear qualifies the affected job's decision with its
 original attempt context, current definition and current state (DL-598).
 An undated job becomes eligible for a new input. Clear creates no schedule
 or replacement attempt for it.
+A successful clear of a job in `QUE_WAIT` asks for a full queue scan in the same
+input, as `OFF_HOLD` on a waiter does (DL-600). A cleared waiter that fits leaves
+the queue on the start it already has. A held waiter stays queued. Another waiter
+whose readmission fails in that scan is halted with a receipt in the clear's
+decision. A rejected clear, or the clear of a job outside `QUE_WAIT`, runs no scan.
 
 `DISARM` (DL-158) clears the job's SEM-32 armed latch and does nothing else:
 no status move, no start, no wake, no timer touched. A target with no

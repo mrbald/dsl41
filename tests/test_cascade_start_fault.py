@@ -311,8 +311,13 @@ def test_window_pass_and_queue_scan_halt_the_subject_and_clear_rechecks_it(
                 await engine.run_until_quiescent(OPEN)
                 result = await reply
                 assert result.code == ("schedule_fault_unresolved" if active else None)
-            assert engine.oracle.store.runtime(name).run_number == row.run_number
-            assert engine.oracle.store.runtime(name).schedule_halt is None
+            cleared = engine.oracle.store.runtime(name)
+            # A clear creates no start (DL-598); a cleared waiter that fits leaves the queue on
+            # the clear's scan (DL-600)
+            queued = kind == "readmit"
+            assert cleared.run_number == row.run_number + queued
+            assert cleared.status == ("RUNNING" if queued else row.status)
+            assert cleared.schedule_halt is None
         finally:
             await engine.shutdown()
             engine.journal.close()
@@ -329,3 +334,291 @@ def test_start_after_owed_settlement_recalculates_admission():
             with oracle.batch(event.at, decisions=()) as batch:
                 batch.feed(event)
         assert {job: oracle.store.runtime(job).status for job in statuses} == statuses
+
+
+# ---- the clear of a queued job scans its queue (DL-600)
+
+
+def _resource_queue(amount, **jobs):
+    """Resource R with `amount` units; each job is `name=(units, priority)`, unset as None."""
+    text = f"insert_resource: R\nres_type: R\namount: {amount}\n\n"
+    for name, (units, priority) in jobs.items():
+        text += f"insert_job: {name}\njob_type: c\ncommand: x\nmachine: m1\n"
+        text += f"resources: (R, QUANTITY={units})\n"
+        text += "" if priority is None else f"priority: {priority}\n"
+        text += "\n"
+    return lower_source(text)
+
+
+def _admission_defect(monkeypatch):
+    """The admission of job J fails while global BUG_J is "on": a defect in state alone, which
+    replay and a resume read as the live engine did. Returns the list that names the root job
+    of each queue scan run as a root item, live, on a fork or on replay."""
+    admissible, root_scan = Oracle._admissible, Oracle._root_scan
+    scans = []
+
+    def failing(self, job_ir, *args, **kwargs):
+        if self.store.global_value(f"BUG_{job_ir.name}") == "on":
+            raise KeyError(f"admission of {job_ir.name}")
+        return admissible(self, job_ir, *args, **kwargs)
+
+    def counted(self, job, *, keep_stopped):
+        scans.append(job)
+        return root_scan(self, job, keep_stopped=keep_stopped)
+
+    monkeypatch.setattr(Oracle, "_admissible", failing)
+    monkeypatch.setattr(Oracle, "_root_scan", counted)
+    return scans
+
+
+async def _send(engine, verb, **payload):
+    engine.inject(Event(at=OPEN, kind=verb, payload=payload))
+    await engine.run_until_quiescent(OPEN)
+
+
+async def _clear(engine, job, request, revision=None):
+    if revision is None:
+        revision = engine.oracle.store.runtime(job).state_rev
+    reply = engine.submit(
+        Event(at=OPEN, kind="CLEAR_SCHEDULE_FAULT", payload={"job": job}),
+        Envelope(request_id=request, expect={f"job:{job}": revision}),
+    )
+    await engine.run_until_quiescent(OPEN)
+    return await reply
+
+
+def _rows(engine):
+    """Each job's status, run number, hold and halt."""
+    return {
+        job: (row.status, row.run_number, row.on_hold, row.schedule_halt is not None)
+        for job, row in engine.oracle.store.job.items()
+    }
+
+
+def _queue_run(catalog, root, scenario):
+    """Run `scenario(engine)` on a fresh engine with inert runs, then stop it."""
+    adapters = {"CMD": FakeAdapter(default=None)}
+
+    async def run():
+        engine = start_run(catalog, root, clock=VirtualClock(OPEN), adapters=adapters)
+        try:
+            return await scenario(engine)
+        finally:
+            await engine.shutdown()
+            engine.journal.close()
+
+    return asyncio.run(run())
+
+
+async def _halt_by_release(engine, job):
+    """A scan while the job waits fails its readmission: the job is halted in QUE_WAIT."""
+    await _send(engine, "SET_GLOBAL", name=f"BUG_{job}", value="on")
+    await _send(engine, "ON_HOLD", job=job)
+    await _send(engine, "OFF_HOLD", job=job)
+    row = engine.oracle.store.runtime(job)
+    assert row.status == "QUE_WAIT" and row.schedule_halt.site.decision_kind == "readmit"
+    await _send(engine, "SET_GLOBAL", name=f"BUG_{job}", value="off")
+
+
+def test_dl600_cleared_waiter_that_fits_leaves_the_queue_live_on_replay_and_resume(
+    tmp_path, monkeypatch
+):
+    """The unit is free and the defect is gone: the queued job leaves the queue in the clear's
+    own input, which adds the input, its decision and the run's dispatch. Replay gives the
+    same rows. After a stop and a resume the rows are unchanged, and the exact retry of the
+    clear returns the recorded decision and applies nothing."""
+    catalog = _resource_queue(1, h=(1, None), q=(1, None))
+    scans = _admission_defect(monkeypatch)
+    root = tmp_path / "run"
+    adapters = {"CMD": FakeAdapter(default=None)}
+
+    async def live(engine):
+        await _send(engine, "STARTJOB", job="h")
+        await _send(engine, "STARTJOB", job="q")
+        await _send(engine, "SET_GLOBAL", name="BUG_q", value="on")
+        await _send(engine, "STATUS", job="h", status="SUCCESS")
+        await _send(engine, "SET_GLOBAL", name="BUG_q", value="off")
+        assert _rows(engine)["q"] == ("QUE_WAIT", 0, False, True)
+        revision = engine.oracle.store.runtime("q").state_rev
+        before = len(read_journal(root))
+        scans.clear()
+        result = await _clear(engine, "q", "clear")
+        assert result.decision == "applied" and "q" in scans
+        assert [r["rec"] for r in read_journal(root)[before:]] == ["input", "decision", "dispatch"]
+        assert _rows(engine)["q"] == ("RUNNING", 1, False, False)
+        return revision, result, oracle_rows(engine.oracle)
+
+    revision, cleared, rows = _queue_run(catalog, root, live)
+    replayed = Oracle(catalog)
+    replay_inputs(replayed, read_journal(root))
+    assert oracle_rows(replayed) == rows
+
+    async def resumed():
+        engine = await resume_run(catalog, root, clock=VirtualClock(OPEN), adapters=adapters)
+        try:
+            assert oracle_rows(engine.oracle) == rows
+            await engine.run_until_quiescent(OPEN)
+            settled, log = oracle_rows(engine.oracle), read_journal(root)
+            assert await _clear(engine, "q", "clear", revision) == cleared
+            assert oracle_rows(engine.oracle) == settled
+            assert read_journal(root) == log
+        finally:
+            await engine.shutdown()
+            engine.journal.close()
+
+    asyncio.run(resumed())
+
+
+def test_dl600_cleared_waiter_whose_unit_is_held_starts_when_the_holder_ends(tmp_path, monkeypatch):
+    catalog = _resource_queue(1, h=(1, None), q=(1, None))
+    _admission_defect(monkeypatch)
+
+    async def scenario(engine):
+        await _send(engine, "STARTJOB", job="h")
+        await _send(engine, "STARTJOB", job="q")
+        await _halt_by_release(engine, "q")
+        assert (await _clear(engine, "q", "clear")).decision == "applied"
+        assert _rows(engine)["q"] == ("QUE_WAIT", 0, False, False)
+        await _send(engine, "STATUS", job="h", status="SUCCESS")
+        assert _rows(engine)["q"] == ("RUNNING", 1, False, False)
+
+    _queue_run(catalog, tmp_path / "run", scenario)
+
+
+def test_dl600_a_waiter_failing_in_the_clears_scan_is_halted_in_the_clears_input(
+    tmp_path, monkeypatch
+):
+    """The clear is applied with a readmit receipt for the other waiter, the engine runs and
+    replay reads the receipt (DL-598)."""
+    catalog = _resource_queue(1, h=(1, None), q=(1, None), q2=(1, None))
+    _admission_defect(monkeypatch)
+    root = tmp_path / "run"
+
+    async def scenario(engine):
+        for job in ("h", "q", "q2"):
+            await _send(engine, "STARTJOB", job=job)
+        await _halt_by_release(engine, "q")
+        await _send(engine, "SET_GLOBAL", name="BUG_q2", value="on")
+        assert (await _clear(engine, "q", "clear")).decision == "applied"
+        assert engine.failure.cause is None
+        assert _rows(engine) == {
+            "h": ("RUNNING", 1, False, False),
+            "q": ("QUE_WAIT", 0, False, False),
+            "q2": ("QUE_WAIT", 0, False, True),
+        }
+        log = read_journal(root)
+        [decision] = [r for r in log if r.get("schedule_release")]
+        [receipt] = decision["schedule_faults"]
+        site = receipt["site"]
+        assert (site["job"], site["operation"], site["decision_kind"]) == (
+            "q2",
+            "decision",
+            "readmit",
+        )
+        rows = oracle_rows(engine.oracle)
+        await _send(engine, "SET_GLOBAL", name="BUG_q2", value="off")
+        await _send(engine, "STATUS", job="h", status="SUCCESS")
+        assert _rows(engine)["q"] == ("RUNNING", 1, False, False)
+        return rows, log
+
+    rows, log = _queue_run(catalog, root, scenario)
+    replayed = Oracle(catalog)
+    replay_inputs(replayed, log)
+    assert oracle_rows(replayed) == rows
+
+
+def test_dl600_clear_rejected_by_its_own_readmission_runs_no_scan(tmp_path, monkeypatch):
+    catalog = _resource_queue(1, h=(1, None), q=(1, None))
+    scans = _admission_defect(monkeypatch)
+    root = tmp_path / "run"
+
+    async def scenario(engine):
+        await _send(engine, "STARTJOB", job="h")
+        await _send(engine, "STARTJOB", job="q")
+        await _send(engine, "SET_GLOBAL", name="BUG_q", value="on")
+        await _send(engine, "STATUS", job="h", status="SUCCESS")
+        row, before = engine.oracle.store.runtime("q"), len(read_journal(root))
+        scans.clear()
+        assert (await _clear(engine, "q", "clear")).code == "schedule_fault_unresolved"
+        assert scans == []
+        assert engine.oracle.store.runtime("q") == row
+        assert [r["rec"] for r in read_journal(root)[before:]] == ["input", "decision"]
+
+    _queue_run(catalog, root, scenario)
+
+
+def test_dl600_clear_of_a_job_outside_the_queue_runs_no_scan(tmp_path, monkeypatch):
+    """A clear creates no start (DL-598): a job halted at its own start stays idle, and the
+    waiter beside it is not scanned."""
+    catalog = _resource_queue(2, h=(1, None), w=(2, None), q=(1, None))
+    scans = _admission_defect(monkeypatch)
+    root = tmp_path / "run"
+
+    async def scenario(engine):
+        await _send(engine, "STARTJOB", job="h")
+        await _send(engine, "STARTJOB", job="w")
+        await _send(engine, "SET_GLOBAL", name="BUG_q", value="on")
+        await _send(engine, "STARTJOB", job="q")
+        await _send(engine, "SET_GLOBAL", name="BUG_q", value="off")
+        assert _rows(engine)["q"] == ("INACTIVE", 0, False, True)
+        before = len(read_journal(root))
+        scans.clear()
+        assert (await _clear(engine, "q", "clear")).decision == "applied"
+        assert scans == []
+        assert [r["rec"] for r in read_journal(root)[before:]] == ["input", "decision"]
+        assert _rows(engine) == {
+            "h": ("RUNNING", 1, False, False),
+            "w": ("QUE_WAIT", 0, False, False),
+            "q": ("INACTIVE", 0, False, False),
+        }
+
+    _queue_run(catalog, root, scenario)
+
+
+def test_dl600_clears_scan_keeps_the_queue_order(tmp_path, monkeypatch):
+    """q fits alone but a short waiter of higher priority blocks it (DL-255): the clear's scan
+    leaves q queued, and the queue then admits the jobs in priority order."""
+    catalog = _resource_queue(2, h=(1, None), big=(2, 1), q=(1, 5))
+    _admission_defect(monkeypatch)
+
+    async def scenario(engine):
+        for job in ("h", "big", "q"):
+            await _send(engine, "STARTJOB", job=job)
+        assert _rows(engine)["q"] == ("QUE_WAIT", 0, False, False)
+        await _halt_by_release(engine, "q")
+        assert (await _clear(engine, "q", "clear")).decision == "applied"
+        assert _rows(engine) == {
+            "h": ("RUNNING", 1, False, False),
+            "big": ("QUE_WAIT", 0, False, False),
+            "q": ("QUE_WAIT", 0, False, False),
+        }
+        await _send(engine, "STATUS", job="h", status="SUCCESS")
+        assert _rows(engine)["big"] == ("RUNNING", 1, False, False)
+        assert _rows(engine)["q"] == ("QUE_WAIT", 0, False, False)
+        await _send(engine, "STATUS", job="big", status="SUCCESS")
+        assert _rows(engine)["q"] == ("RUNNING", 1, False, False)
+
+    _queue_run(catalog, tmp_path / "run", scenario)
+
+
+def test_dl600_cleared_waiter_on_hold_stays_queued_and_held(tmp_path, monkeypatch):
+    """A held waiter blocks no one and starts nothing (DL-247): the clear's scan keeps it, and
+    OFF_HOLD then admits it."""
+    catalog = _resource_queue(1, h=(1, None), q=(1, None))
+    scans = _admission_defect(monkeypatch)
+
+    async def scenario(engine):
+        await _send(engine, "STARTJOB", job="h")
+        await _send(engine, "STARTJOB", job="q")
+        await _send(engine, "SET_GLOBAL", name="BUG_q", value="on")
+        await _send(engine, "STATUS", job="h", status="SUCCESS")
+        await _send(engine, "SET_GLOBAL", name="BUG_q", value="off")
+        await _send(engine, "ON_HOLD", job="q")
+        scans.clear()
+        assert (await _clear(engine, "q", "clear")).decision == "applied"
+        assert "q" in scans
+        assert _rows(engine)["q"] == ("QUE_WAIT", 0, True, False)
+        await _send(engine, "OFF_HOLD", job="q")
+        assert _rows(engine)["q"] == ("RUNNING", 1, False, False)
+
+    _queue_run(catalog, tmp_path / "run", scenario)

@@ -29347,3 +29347,23 @@ relitigate an entry; append a new one.
   Observed: such a root resumes without a refusal. The released job replays
   idle at run 0. Its open run is reported unobservable at the restart, and a
   run that ended before the stop sets SUCCESS at run 0.
+- DL-600 A clear of a queued job scans its queue
+  (2026-12-09; owner approval; narrows DL-598; docs: runner-design,
+  control-protocol, incident-triage, protocol-evolution)
+  THE RULE. An applied CLEAR_SCHEDULE_FAULT on a job in QUE_WAIT asks for a
+  full queue scan in the same input, the scan OFF_HOLD on a waiter asks
+  (DL-50). A cleared waiter that fits leaves the queue on the start it
+  already has, so the clear still creates no start. The scan keeps the
+  queue's order and keeps a held waiter queued. A waiter whose readmission
+  fails in this scan is halted with a receipt in the clear's input (DL-598).
+  A rejected clear, or the clear of a job outside QUE_WAIT, runs no scan.
+  THE REASON. The vendor scheduler checks resource availability for waiting
+  jobs on a fixed poll, every 15 seconds by default. dsl41 checks waiters on
+  events, so each event that can make a waiter eligible asks for a scan.
+  Without one, a cleared waiter stays queued beside a free unit, and a later
+  start of another job can take that unit first.
+  REPLAY. Replay asks for the same scan. A state-30 journal from an earlier
+  development build that holds an applied clear of a queued job is not
+  supported. Observed: when no later input depends on that waiter, the root
+  resumes and the waiter starts at the restart. Otherwise replay stops with a
+  divergence refusal at the first input whose revisions differ.

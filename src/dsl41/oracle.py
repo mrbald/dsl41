@@ -803,6 +803,31 @@ class Oracle(OracleWriters):
             raise ScheduleAbort(exc) from exc
         return ScheduleRelease(fault=fault, boundary=boundary, due=due)
 
+    def release_schedule(self, job: str, at: datetime, release: ScheduleRelease) -> None:
+        """Apply a qualified clear: write the job's schedule state without its halt (DL-598).
+        A cleared job in QUE_WAIT then asks for a full queue scan in this input, as OFF_HOLD on
+        a waiter does (DL-50, DL-600)."""
+        row = self.store.runtime(job)
+        if (
+            row.schedule_halt != release.fault
+            or release.fault.site.job != job
+            or release.boundary
+            != max(at, release.fault.site.boundary, self.store.schedule_floor or at)
+            or (release.due is not None and job not in self.store.schedule_specs)
+        ):
+            raise StatechartError(f"{job}: release does not match the outstanding schedule fault")
+        state = None
+        if job in self.store.schedule_specs:
+            pending = (
+                self.store.new_occurrence(release.due)
+                if release.due is not None and row.status not in LIVE_OR_QUEUED
+                else None
+            )
+            state = ScheduleState(boundary=release.boundary, pending=pending)
+        self.store.write_schedule(job, state)
+        if row.status == "QUE_WAIT":
+            self._root_scan(job, keep_stopped=False)
+
     def replace_catalog(
         self,
         catalog: CatalogIR,

@@ -404,7 +404,9 @@ A refused retry says nothing about the original; re-read the target.
   change. Read the job's current revision, then send `CLEAR_SCHEDULE_FAULT` with the
   command above. If the engine reports `schedule_fault_unresolved`, the earlier fault
   is still active. For a job without a schedule, a successful clear lets the next
-  eligible input start the job. For a scheduled job it qualifies future slots. Clear leaves operator hold
+  eligible input start the job. For a scheduled job it qualifies future slots. A job in
+  `QUE_WAIT` gets a queue scan in the clear's input, so it starts at the clear if its units
+  are free and no waiter ahead blocks it (DL-600). Clear leaves operator hold
   and ice in place. [Clear contract](control-protocol.md#3-mutating-verb-sendevent)
 - The engine ignores `ON_HOLD` or `ON_ICE` on a `STARTING` or `RUNNING` job (SEM-21, SEM-20).
 - Send `KILLJOB` to members, not boxes.

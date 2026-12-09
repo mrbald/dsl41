@@ -40,7 +40,6 @@ from dsl41.job_schedule import (
     ScheduleCalculations,
     ScheduleFault,
     ScheduleOperation,
-    ScheduleRelease,
     ScheduleState,
     settle,
 )
@@ -102,26 +101,6 @@ class OracleWriters(OracleCascade):
         result = self.schedule_calculations.evaluate(site, calculate)
         if isinstance(result, ScheduleFault):
             self._halt_schedule(job, state, result)
-
-    def release_schedule(self, job: str, at: datetime, release: ScheduleRelease) -> None:
-        row = self.store.runtime(job)
-        if (
-            row.schedule_halt != release.fault
-            or release.fault.site.job != job
-            or release.boundary
-            != max(at, release.fault.site.boundary, self.store.schedule_floor or at)
-            or (release.due is not None and job not in self.store.schedule_specs)
-        ):
-            raise StatechartError(f"{job}: release does not match the outstanding schedule fault")
-        state = None
-        if job in self.store.schedule_specs:
-            pending = (
-                self.store.new_occurrence(release.due)
-                if release.due is not None and row.status not in LIVE_OR_QUEUED
-                else None
-            )
-            state = ScheduleState(boundary=release.boundary, pending=pending)
-        self.store.write_schedule(job, state)
 
     def rearm_schedule(self, job: str, occurrence: Occurrence | None = None) -> None:
         row = self.store.runtime(job)

@@ -104,6 +104,9 @@ A state-30 journal from an earlier development build that holds an `OFF_HOLD`
 which started an idle manual job is not supported. Snapshots carry the resulting
 job rows in the existing format. The managed cold conversion in §4 continues to
 target state 30.
+Replay of an applied clear of a queued job asks for the same queue scan as the
+live input (DL-600). A state-30 journal from an earlier development build that
+holds such a clear is not supported. The record kinds and versions stay the same.
 The authorizing admission records each first oracle stop against its open attempt
 (DL-593). The same attempt ledger supplies the job's stop eligibility during
 an update stop and while a terminal interpretation is owed. Snapshots carry

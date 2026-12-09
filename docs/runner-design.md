@@ -439,7 +439,9 @@ A member, a condition referencer and a queued job each own their start
 decisions (DL-598). A fault halts the job being evaluated. The box start,
 completion or control input that triggered the evaluation continues. A box
 with a halted, unstarted member can stay running while it waits for that
-member. Clear allows the member's next eligible start.
+member. Clear allows the member's next eligible start. The clear of a queued
+job also asks for a full queue scan in its own input, so a cleared waiter that
+fits leaves the queue at the clear (DL-600).
 
 ## 6. Adapters
 
