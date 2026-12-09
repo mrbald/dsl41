@@ -22,7 +22,7 @@ import pytest
 from dsl41.autocal import compile_calendar
 from dsl41.ir import CalendarIR, CatalogIR, CycleIR, LoweringError, lower_source
 from dsl41.runner_preflight import preflight
-from dsl41.runner_scheduler import Scheduler
+from recurrence_scan import RecurrenceScan
 from dsl41.semantics import resolve
 
 # ------------------------------------------------------------ builders
@@ -413,8 +413,8 @@ def test_scheduler_extended_exclude_over_a_standard_run_calendar() -> None:
         "insert_job: mix1\njob_type: c\ncommand: x\nmachine: m1\n"
         'date_conditions: 1\nrun_calendar: runs\nexclude_calendar: skip_one\nstart_times: "08:00"\n'
     )
-    sched = Scheduler(lower_source(text), start=datetime(2026, 7, 1, 0, 0))
-    due = sched.pop_due(datetime(2026, 7, 15, 0, 0))
+    sched = RecurrenceScan(lower_source(text), start=datetime(2026, 7, 1, 0, 0))
+    due = sched.through(datetime(2026, 7, 15, 0, 0))
     assert [e.at for e in due] == [datetime(2026, 7, 3, 8, 0), datetime(2026, 7, 10, 8, 0)]
 
 
@@ -431,8 +431,8 @@ def test_scheduler_extended_run_and_extended_exclude() -> None:
         "date_conditions: 1\nrun_calendar: workdays_ext\nexclude_calendar: fridays_ext\n"
         'start_times: "08:00"\n'
     )
-    sched = Scheduler(lower_source(text), start=datetime(2026, 7, 1, 0, 0))
-    due = sched.pop_due(datetime(2026, 7, 10, 23, 59))
+    sched = RecurrenceScan(lower_source(text), start=datetime(2026, 7, 1, 0, 0))
+    due = sched.through(datetime(2026, 7, 10, 23, 59))
     assert [e.at for e in due] == [
         datetime(2026, 7, 1, 8, 0),
         datetime(2026, 7, 2, 8, 0),
@@ -456,17 +456,17 @@ def test_scheduler_anchor_and_advance_with_an_extended_calendar() -> None:
     )
     catalog = lower_source(text)
     tick = datetime(2026, 7, 31, 8, 0)
-    sched = Scheduler(catalog, start=tick)
+    sched = RecurrenceScan(catalog, start=tick)
     assert sched.next_occurrence() == tick
-    assert [event.at for event in sched.pop_due(tick)] == [tick]
-    assert sched.next_occurrence() == datetime(2026, 8, 31, 8, 0)
+    assert [event.at for event in sched.through(tick)] == [tick]
+    assert sched.next_occurrence(after=tick) == datetime(2026, 8, 31, 8, 0)
 
 
 def test_scheduler_cycle_bound_extended_run_calendar_goes_dormant_mid_run() -> None:
     """A cycle-bound extended run_calendar (CWRK#L over two periods ending
     Apr 2 and Jul 2 2026) fires exactly twice and then goes dormant --
     popped mid-run (only the first tick due yet), the job is still pending
-    its second; once that fires too, pop_due drops it silently, never an
+    its second; a bounded read beyond the second finds no occurrence or
     error (DL-56/57 dormancy, extended-calendar flavor)."""
     text = (
         "cycle: cyc\nstart_date: 03/28/2026\nend_date: 04/02/2026\n"
@@ -475,15 +475,17 @@ def test_scheduler_cycle_bound_extended_run_calendar_goes_dormant_mid_run() -> N
         "insert_job: cyc_job\njob_type: c\ncommand: x\nmachine: m1\n"
         'date_conditions: 1\nrun_calendar: cwrk_last\nstart_times: "08:00"\n'
     )
-    sched = Scheduler(lower_source(text), start=datetime(2026, 1, 1, 0, 0))
+    sched = RecurrenceScan(lower_source(text), start=datetime(2026, 1, 1, 0, 0))
     assert sched.next_occurrence() == datetime(2026, 4, 2, 8, 0)
-    first = sched.pop_due(datetime(2026, 5, 1, 0, 0))
+    first = sched.through(datetime(2026, 5, 1, 0, 0))
     assert [e.at for e in first] == [datetime(2026, 4, 2, 8, 0)]
-    assert sched.next_occurrence() == datetime(2026, 7, 2, 8, 0)  # still pending mid-run
-    second = sched.pop_due(datetime(2027, 1, 1, 0, 0))
+    first_end = datetime(2026, 5, 1)
+    assert sched.next_occurrence(after=first_end) == datetime(2026, 7, 2, 8)
+    second = sched.through(datetime(2027, 1, 1), after=first_end)
     assert [e.at for e in second] == [datetime(2026, 7, 2, 8, 0)]
-    assert sched.next_occurrence() is None  # dormant: dropped, never an error
-    assert sched.pop_due(datetime(2028, 1, 1, 0, 0)) == []
+    last = datetime(2026, 7, 2, 8)
+    assert sched.next_occurrence(after=last) is None
+    assert sched.through(datetime(2028, 1, 1), after=last) == []
 
 
 # =====================================================================

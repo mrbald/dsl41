@@ -14,7 +14,9 @@ does not carry, is a statechart error (`_unwritten`, `_write_rows`).
 
 from __future__ import annotations
 
-from typing import Final, cast
+from collections.abc import Callable
+from datetime import datetime
+from typing import Final, Literal, cast
 
 from dsl41.capacity import machine_load, to_reservations
 from dsl41.job_chart_events import RELEASE_RESOURCE, Settlement
@@ -33,6 +35,16 @@ from dsl41.oracle_intents import (
     StatusInput,
     StatusLine,
 )
+from dsl41.job_schedule import (
+    Occurrence,
+    ScheduleCalculations,
+    ScheduleFault,
+    ScheduleOperation,
+    ScheduleRelease,
+    ScheduleState,
+    settle,
+)
+from dsl41.job_timer import JobTimer
 from dsl41.oracle_state import LIVE, LIVE_OR_QUEUED, EventKind, FlagState, JobStatus
 from dsl41.state_machine import Outcome, StatechartError
 
@@ -60,6 +72,130 @@ _MEMBER_ROWS: Final[dict[str, bool]] = {"job.106": False, "job.107": True, "job.
 
 class OracleWriters(OracleCascade):
     """`OracleCascade` with a write for each row the chart can fire."""
+
+    _schedule_exit: tuple[str, datetime] | None = None
+    schedule_calculations: ScheduleCalculations
+
+    def invalidate_schedule_start(self, job: str) -> bool:
+        armed = self.store.runtime(job).armed
+        if armed:
+            self._flag(job, "arm_off", "SCHED_DISARM", "job definition changed")
+        postponed = self._cancel_postponed_starts(job)
+        return armed or postponed
+
+    def _halt_schedule(self, job: str, state: ScheduleState, fault: ScheduleFault) -> None:
+        self.store.write_schedule(job, state.model_copy(update={"halt": fault, "pending": None}))
+
+    def probe_schedule(
+        self, job: str, state: ScheduleState, at: datetime, calculate: Callable[[], object]
+    ) -> None:
+        if state.halt is not None:
+            return
+        site = ScheduleOperation(
+            job=job,
+            operation="probe",
+            boundary=state.boundary,
+            inclusive=state.inclusive,
+            occurrence=state.pending,
+            probe_at=at,
+        )
+        result = self.schedule_calculations.evaluate(site, calculate)
+        if isinstance(result, ScheduleFault):
+            self._halt_schedule(job, state, result)
+
+    def release_schedule(self, job: str, at: datetime, release: ScheduleRelease) -> None:
+        row = self.store.runtime(job)
+        if (
+            row.schedule_halt != release.fault
+            or release.fault.site.job != job
+            or release.boundary
+            != max(at, release.fault.site.boundary, self.store.schedule_floor or at)
+            or (release.due is not None and job not in self.store.schedule_specs)
+        ):
+            raise StatechartError(f"{job}: release does not match the outstanding schedule fault")
+        state = None
+        if job in self.store.schedule_specs:
+            pending = (
+                self.store.new_occurrence(release.due)
+                if release.due is not None and row.status not in LIVE_OR_QUEUED
+                else None
+            )
+            state = ScheduleState(boundary=release.boundary, pending=pending)
+        self.store.write_schedule(job, state)
+
+    def rearm_schedule(self, job: str, occurrence: Occurrence | None = None) -> None:
+        row = self.store.runtime(job)
+        state = row.schedule
+        spec = self.store.schedule_specs.get(job)
+        if (
+            spec is not None
+            and state is not None
+            and state.halt is None
+            and state.pending is None
+            and row.status not in LIVE_OR_QUEUED
+        ):
+            site = ScheduleOperation(
+                job=job,
+                operation="rearm",
+                boundary=state.boundary,
+                inclusive=state.inclusive,
+                occurrence=occurrence,
+            )
+            due = self.schedule_calculations.evaluate(
+                site, lambda: JobTimer(spec).next(state.boundary, inclusive=state.inclusive)
+            )
+            if isinstance(due, ScheduleFault):
+                self._halt_schedule(job, state, due)
+            elif due is not None:
+                pending = self.store.new_occurrence(due)
+                self.store.write_schedule(job, state.model_copy(update={"pending": pending}))
+
+    def settle_schedule(
+        self,
+        job: str,
+        through: datetime,
+        reason: Literal["busy", "downtime", "swap"],
+        *,
+        occurrence: Occurrence | None = None,
+    ) -> None:
+        state = self.store.runtime(job).schedule
+        spec = self.store.schedule_specs.get(job)
+        if state is None or state.halt is not None or spec is None or through < state.boundary:
+            return
+        site = ScheduleOperation(
+            job=job,
+            operation=reason,
+            boundary=state.boundary,
+            inclusive=state.inclusive,
+            through=through,
+            occurrence=occurrence or state.pending,
+        )
+        settled = self.schedule_calculations.evaluate(
+            site, lambda: settle(state, spec, through, job=job, reason=reason)
+        )
+        if isinstance(settled, ScheduleFault):
+            self._halt_schedule(job, state, settled)
+            return
+        replacement, accounting = settled
+        self.store.write_schedule(job, replacement)
+        if accounting is not None:
+            self.store.schedule_settlements.append(accounting)
+
+    def _schedule_status(self, job: str, old: JobStatus, new: JobStatus) -> None:
+        was_busy, busy = old in LIVE_OR_QUEUED, new in LIVE_OR_QUEUED
+        state = self.store.runtime(job).schedule
+        if state is None or state.halt is not None or was_busy == busy:
+            return
+        if busy:
+            self.store.write_schedule(job, state.model_copy(update={"pending": None}))
+            return
+        assert self._now is not None
+        observed = self._schedule_exit
+        end = observed[1] if observed is not None and observed[0] == job else self._now
+        self.settle_schedule(job, end, "busy")
+        if (floor := self.store.schedule_floor) is not None and floor > end:
+            self.settle_schedule(job, floor, "downtime")
+        self.rearm_schedule(job)
 
     def _write_rows(self, job: str, outcome: Outcome) -> None:
         """Each fired row's write, in firing order within the microstep, ON_NOEXEC's hold rows
@@ -130,6 +266,7 @@ class OracleWriters(OracleCascade):
         emission."""
         old = self._runtime(job).status
         self.store.transition(job, new, self._now, line.code, clear_exit_code=line.clear)
+        self._schedule_status(job, old, new)
         self._record(job, f"{old}->{new}", line.cause, run_number=line.run)
         if line.kill:
             self._kill_emissions.append(len(self._emitted))
@@ -245,6 +382,8 @@ class OracleWriters(OracleCascade):
         window, a postponed start is queued, or a skip that moves nothing writes its line
         (`_window_side`)."""
         attempt = cast(StartFacts, outcome.event.payload)
+        if attempt.halted:
+            return
         if attempt.rescan:
             self._defer_to_next_opening(self.catalog.jobs[job], attempt.cause)
             return

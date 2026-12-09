@@ -27,9 +27,10 @@ import pytest
 from dsl41.canon import ARTIFACT_FORMAT_VERSION, canonical_bytes, decode
 from dsl41.ir import lower_source
 from dsl41.oracle_state import Event
+from dsl41.runner import Engine
 from dsl41.runner_adapters import WATCH_LOG, FileWatcherAdapter, read_watch_log
 from dsl41.runner_clock import EngineError, VirtualClock
-from dsl41.runner_journal import read_journal
+from dsl41.runner_journal import read_journal, read_records
 from dsl41.runner_startup import resume_run, start_run
 
 T0 = datetime(2026, 7, 1, 8, 0)
@@ -823,14 +824,33 @@ def test_watch_scalar_poll_after_sample_refuses(tmp_path: Path) -> None:
         for existence in ("stable", "immediate")
         for restart_at in ("empty", "sample", "replacement", "disappearance")
     ]
-    + [("immediate", "start")],
+    + [("immediate", "start"), ("immediate", "start-before-payment")],
 )
 def test_fw_glob_waiting_restart_preserves_progress(
-    tmp_path: Path, existence: str, restart_at: str
+    tmp_path: Path, existence: str, restart_at: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     watch = tmp_path / "a.csv"
     root = tmp_path / "run"
     catalog = _catalog(tmp_path / "*.csv", min_size=0)
+    before_first_poll = restart_at in ("start", "start-before-payment")
+
+    class BeforePayment(RuntimeError):
+        pass
+
+    def cut_before_owed(engine: Engine) -> None:
+        assert engine.journal is not None
+        [(attempt, plan)] = engine.journal.open.plans.items()
+        [pending] = [item for _, _, item in engine._queue if item.step == (attempt, 0)]
+        assert plan.plan == "complete" and pending.ev is not None and pending.ev.source == "adapter"
+        raise BeforePayment()
+
+    async def reopen(at: datetime) -> Engine:
+        return await resume_run(
+            catalog,
+            root,
+            clock=VirtualClock(start=at),
+            adapters={"FW": FileWatcherAdapter(existence=existence)},
+        )
 
     async def scenario():
         engine = start_run(
@@ -839,17 +859,19 @@ def test_fw_glob_waiting_restart_preserves_progress(
             clock=VirtualClock(start=T0),
             adapters={"FW": FileWatcherAdapter(existence=existence)},
         )
-        engine.inject(Event(at=T0, kind="STARTJOB", payload={"job": "w"}))
-        await engine.run_until_quiescent(T0)
         stop_at = T0
-        if restart_at not in ("empty", "start"):
-            watch.write_text("data")
-            stop_at += timedelta(seconds=60)
-            await engine.run_until_quiescent(stop_at)
-        assert engine.oracle.store.job["w"].status == "RUNNING"
-        await _close(engine)
+        try:
+            engine.inject(Event(at=T0, kind="STARTJOB", payload={"job": "w"}))
+            await engine.run_until_quiescent(T0)
+            if restart_at != "empty" and not before_first_poll:
+                watch.write_text("data")
+                stop_at += timedelta(seconds=60)
+                await engine.run_until_quiescent(stop_at)
+            assert engine.oracle.store.job["w"].status == "RUNNING"
+        finally:
+            await _close(engine)
         prefix = _log_path(root).read_bytes()
-        if restart_at == "start":
+        if before_first_poll:
             prefix = prefix.splitlines(keepends=True)[0]
             _log_path(root).write_bytes(prefix)
             assert read_watch_log(_log_path(root).parent).watch_seq == 1
@@ -862,37 +884,59 @@ def test_fw_glob_waiting_restart_preserves_progress(
             watch.unlink()
         elif restart_at == "empty":
             watch.write_text("data")
-        engine = await resume_run(
-            catalog,
-            root,
-            clock=VirtualClock(start=stop_at),
-            adapters={"FW": FileWatcherAdapter(existence=existence)},
-        )
-        if restart_at == "start":
-            await engine.run_until_quiescent(stop_at)
+        engine = await reopen(stop_at)
+        if restart_at == "start-before-payment":
+            try:
+                with monkeypatch.context() as scoped:
+                    scoped.setattr(Engine, "perform_owed_plans", cut_before_owed)
+                    with pytest.raises(BeforePayment):
+                        await engine.run_until_quiescent(stop_at)
+            finally:
+                await _close(engine)
+            engine = await reopen(stop_at)
+        try:
+            if before_first_poll:
+                await engine.run_until_quiescent(stop_at)
+                assert engine.oracle.store.job["w"].status == "SUCCESS"
+                assert engine.oracle.store.job["w"].exit_code == 0
+                assert [r["kind"] for r in _lines(root)] == ["start", "sample"]
+            else:
+                await engine.run_until_quiescent(stop_at + timedelta(seconds=59))
+                assert _log_path(root).read_bytes() == prefix
+                await engine.run_until_quiescent(stop_at + timedelta(seconds=60))
+                assert engine.oracle.store.job["w"].status == (
+                    "SUCCESS" if restart_at == "sample" else "RUNNING"
+                )
+            if restart_at == "disappearance":
+                watch.write_text("data")
+                await engine.run_until_quiescent(stop_at + timedelta(seconds=120))
+                assert engine.oracle.store.job["w"].status == "RUNNING"
+            await engine.run_until_quiescent(stop_at + timedelta(seconds=180))
             assert engine.oracle.store.job["w"].status == "SUCCESS"
-            assert engine.oracle.store.job["w"].exit_code == 0
-            assert [r["kind"] for r in _lines(root)] == ["start", "sample"]
-        else:
-            await engine.run_until_quiescent(stop_at + timedelta(seconds=59))
-            assert _log_path(root).read_bytes() == prefix
-            await engine.run_until_quiescent(stop_at + timedelta(seconds=60))
-            assert engine.oracle.store.job["w"].status == (
-                "SUCCESS" if restart_at == "sample" else "RUNNING"
-            )
-        if restart_at == "disappearance":
-            watch.write_text("data")
-            await engine.run_until_quiescent(stop_at + timedelta(seconds=120))
-            assert engine.oracle.store.job["w"].status == "RUNNING"
-        await engine.run_until_quiescent(stop_at + timedelta(seconds=180))
-        assert engine.oracle.store.job["w"].status == "SUCCESS"
-        await _close(engine)
+        finally:
+            await _close(engine)
         assert _log_path(root).read_bytes().startswith(prefix)
         lines = _lines(root)
         assert sum(r["kind"] == "start" for r in lines) == 1
         dispatches = [r for r in _journal_records(root) if r["rec"] == "dispatch"]
         assert len(dispatches) == 1
         assert {r["run_id"] for r in lines} == {dispatches[0]["run_id"]}
+        if before_first_poll:
+            journal = read_records(root)
+            [(seq, completion)] = [
+                (seq, record)
+                for seq, record in journal
+                if record.kind == "input" and record.payload.get("kind") == "STATUS"
+            ]
+            assert completion.payload["source"] == (
+                "reconcile" if restart_at == "start-before-payment" else "adapter"
+            )
+            [done] = [
+                record.payload
+                for _, record in journal
+                if record.kind == "follow_up" and record.payload.get("event") == "done"
+            ]
+            assert done["seq"] == seq and done["attempt"] == dispatches[0]["run_id"]
 
     asyncio.run(scenario())
 

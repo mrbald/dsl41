@@ -312,6 +312,13 @@ def _without_seed(record: Mapping[str, Any]) -> dict[str, Any]:
     return {**record, "job": job}
 
 
+def own_definition_changed(old: JobIR, new: JobIR) -> bool:
+    """Compare the job's lowered definition, with its seed and source positions left out."""
+    before = _without_seed({"job": _job_record(old)})
+    after = _without_seed({"job": _job_record(new)})
+    return before != after
+
+
 def retyped_jobs(live: CatalogIR, candidate: CatalogIR) -> frozenset[str]:
     """The names in both catalogs whose job type differs."""
     return frozenset(

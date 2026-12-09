@@ -78,6 +78,8 @@ class AttemptFacts:
     #: when the engine took its stop, ISO-8601: a command that outlives its KILL keeps the
     #: attempt STOPPING, shown with this time (DL-576)
     stop_began: str | None = None
+    #: The outcome is a spool observation of an open attempt at its catch-up step (DL-593).
+    reconciled: bool = False
 
 
 class Observer:

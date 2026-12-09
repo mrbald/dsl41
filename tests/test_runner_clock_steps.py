@@ -312,9 +312,12 @@ def test_real_clock_step_keeps_a_ticking_scheduler_and_timers_live(
             await engine.run_until_quiescent(clock.now())
             assert engine.oracle.store.job["tick"].run_number == 1
             clock.at += timedelta(minutes=1)
+            engine.inject(
+                Event(at=clock.now(), kind="SET_GLOBAL", payload={"name": "frontier", "value": "1"})
+            )
             await engine.run_until_quiescent(clock.now())
             assert engine.frontiers.at == T0 + timedelta(minutes=1)
-            assert scheduler.next_occurrence() == T0 + timedelta(minutes=2)
+            assert not engine.upcoming_schedule()
 
             clock.at = T0 + timedelta(seconds=30)
             engine.inject(
@@ -328,18 +331,22 @@ def test_real_clock_step_keeps_a_ticking_scheduler_and_timers_live(
             assert len(_warnings(stderr)) == 1
             assert engine.frontiers.at == T0 + timedelta(minutes=1)
             assert engine.oracle.store.job["tick"].status == "RUNNING"
-            assert scheduler.next_occurrence() == T0 + timedelta(minutes=2)
+            assert not engine.upcoming_schedule()
 
             clock.at = T0 + timedelta(minutes=2)
+            engine.inject(
+                Event(at=clock.now(), kind="SET_GLOBAL", payload={"name": "after", "value": "1"})
+            )
             await engine.run_until_quiescent(clock.now())
             row = engine.oracle.store.job["tick"]
-            assert (row.status, row.run_number) == ("RUNNING", 2)
-            assert engine.exit_code is None
-            assert engine.refused_inputs == []
-            ticks = [r for r in read_journal(journal.store) if r.get("source") == "scheduler"]
-            assert [r["at"] for r in ticks] == [
-                (T0 + timedelta(minutes=m)).isoformat() for m in (0, 1, 2)
-            ]
+            assert (row.status, row.run_number) == ("TERMINATED", 1)
+            assert row.schedule.pending.due == T0 + timedelta(hours=1)
+            assert engine.exit_code is None and engine.refused_inputs == []
+            wires = read_journal(journal.store)
+            ticks = [r for r in wires if r.get("schedule", {}).get("action") == "tick"]
+            assert [r["schedule"]["occurrence"]["due"] for r in ticks] == [T0.isoformat()]
+            [skipped] = [item for r in wires for item in r.get("schedule_settlements", [])]
+            assert skipped["count"] == 2 and skipped["last"] == clock.now().isoformat()
             assert len(_warnings(stderr)) == 1
         finally:
             await engine.shutdown()

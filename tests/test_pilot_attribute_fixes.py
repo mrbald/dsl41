@@ -18,7 +18,7 @@ from dsl41.reload_diff import definition_hash
 from dsl41.reload_plan import RereadRefused, reread
 from dsl41.runner_adapters import FakeAdapter, LocalCommandAdapter, read_watch_log
 from dsl41.runner_admission import Envelope
-from dsl41.runner_clock import VirtualClock
+from dsl41.runner_clock import EngineError, VirtualClock
 from dsl41.runner_control import ControlServer
 from dsl41.runner_startup import active_configuration, resume_run, start_run, wire_from_profile
 from dsl41.runner_update import UpdateRequest, settings_of
@@ -277,13 +277,13 @@ def test_interval_revision_update_restart_and_unchanged_hashes(tmp_path):
 
     async def scenario():
         clock = VirtualClock(start=T0)
-        wires = wire_from_profile(initial.catalog, profile, start=T0)
+        wires = wire_from_profile(profile)
         engine = start_run(
             initial.catalog,
             root,
             clock=clock,
             adapters=wires.adapters,
-            scheduler=wires.scheduler,
+            enable_schedules=True,
             launched=profile,
             source_capture=main.encoded_parts(initial),
         )
@@ -342,13 +342,22 @@ def test_interval_revision_update_restart_and_unchanged_hashes(tmp_path):
             engine.journal.close()
         applied = active_configuration(root)
         clock = VirtualClock(start=T0 + timedelta(seconds=12))
-        wires = wire_from_profile(applied.catalog, applied.profile, start=clock.now())
+        assert wire_from_profile(profile).adapters["FW"].default_interval_s == 7
+        with pytest.raises(EngineError, match="runtime-profile mismatch on fw_default_interval_us"):
+            await resume_run(
+                applied.catalog,
+                root,
+                clock=clock,
+                adapters=wire_from_profile(profile).adapters,
+                declared=applied.profile,
+            )
+        wires = wire_from_profile(applied.profile)
         resumed = await resume_run(
             applied.catalog,
             root,
             clock=clock,
             adapters=wires.adapters,
-            scheduler=wires.scheduler,
+            enable_schedules=True,
             declared=applied.profile,
         )
         try:

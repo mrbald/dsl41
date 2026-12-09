@@ -27,6 +27,7 @@ from fork_harness import (
     ORACLE_COPIED,
     ORACLE_FRESH,
     ORACLE_IDLE,
+    ORACLE_REBUILT,
     ORACLE_SHARED,
     STORE_COPIED,
     STORE_REBUILT,
@@ -123,7 +124,9 @@ def test_the_fork_copies_every_mutable_attribute_and_shares_only_fixed_ones() ->
     the oracle and its fork (DL-350); and the fork's `job_instance` is
     rebound to the fork."""
     oracle = Oracle(lower_source(_JIL))
-    assert set(vars(oracle)) == ORACLE_COPIED | ORACLE_FRESH | ORACLE_IDLE | ORACLE_SHARED
+    assert set(vars(oracle)) == (
+        ORACLE_COPIED | ORACLE_FRESH | ORACLE_IDLE | ORACLE_REBUILT | ORACLE_SHARED
+    )
     assert set(vars(oracle.store)) == STORE_COPIED | STORE_REBUILT | STORE_SHARED
     oracle.feed(_start())
     assert oracle._trace and oracle._emitted  # history to leave behind
@@ -133,6 +136,8 @@ def test_the_fork_copies_every_mutable_attribute_and_shares_only_fixed_ones() ->
         assert getattr(twin, name) is getattr(oracle, name), name
     for name in ORACLE_FRESH:
         assert getattr(twin, name) == [], name
+        assert getattr(twin, name) is not getattr(oracle, name), name
+    for name in ORACLE_REBUILT:
         assert getattr(twin, name) is not getattr(oracle, name), name
     for name in ORACLE_IDLE:
         assert not getattr(oracle, name) and not getattr(twin, name), name
@@ -146,7 +151,7 @@ def test_the_fork_copies_every_mutable_attribute_and_shares_only_fixed_ones() ->
     for name in STORE_COPIED:
         value = getattr(oracle.store, name)
         assert getattr(twin.store, name) == value, name
-        if not isinstance(value, (bool, int, str)):
+        if not isinstance(value, (bool, int, str, type(None), datetime)):
             assert getattr(twin.store, name) is not value, name
     for name in STORE_REBUILT:  # the twin's own executor
         assert getattr(twin.store, name) is not getattr(oracle.store, name), name

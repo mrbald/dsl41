@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import copy
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import date, datetime, timedelta, tzinfo
 
 from dsl41.autocal import CompiledCalendar
@@ -29,6 +29,15 @@ from dsl41.conditions import (
     StatusAtom,
     compare_int,
     compare_value,
+)
+from dsl41.job_schedule import (
+    DecisionKind,
+    DecisionContext,
+    ScheduleCalculations,
+    ScheduleFault,
+    StartInputs,
+    StartPhase,
+    ORDINARY_START,
 )
 from dsl41.ir import CatalogIR, JobIR
 from dsl41.runtime_policy import hook_alarm_flag
@@ -61,6 +70,32 @@ _N_FALSE_STATUSES: frozenset[str] = frozenset({"STARTING", "RUNNING"})
 
 class OracleReads:
     """The store, the trace and the reads of one CatalogIR (ir-design ss7)."""
+
+    # A job decision identifies its raw store reads and failed phase (DL-596, DL-598).
+    _start_inputs = ORDINARY_START
+    schedule_calculations: ScheduleCalculations
+
+    def job_decision[T](
+        self,
+        job: str,
+        kind: DecisionKind,
+        phase: StartPhase,
+        calculate: Callable[[], T],
+        context: Callable[[], DecisionContext] | None = None,
+    ) -> T | ScheduleFault:
+        previous = self._start_inputs
+        self._start_inputs = StartInputs(job=job)
+        try:
+            assert self._now is not None
+            return self.schedule_calculations.decision(
+                job,
+                self._now,
+                kind,
+                lambda: self._start_inputs.calculate(phase, calculate),
+                context,
+            )
+        finally:
+            self._start_inputs = previous
 
     def __init__(
         self,
@@ -275,7 +310,7 @@ class OracleReads:
         )
 
     def _runtime(self, job: str) -> JobRuntime:
-        return self.store.runtime(job)  # DL-82: the store owns creation too
+        return self._start_inputs.read(lambda: self.store.runtime(job))
 
     def _status(self, job: str) -> str:
         return self._runtime(job).status
@@ -387,7 +422,7 @@ class OracleReads:
 
     def _atom_true(self, atom: StatusAtom | ExitCodeAtom, evaluator: str) -> bool:
         name = atom.job.key
-        rt = self.store.job.get(name)
+        rt = self._start_inputs.read(lambda: self.store.job.get(name))
         if rt is None:
             return False  # SEM-06: undefined -> permanently, silently false
         if rt.on_ice:
@@ -433,7 +468,7 @@ class OracleReads:
             # of the job first. It then examines the last end time of the condition job"), so an
             # n() predecessor bounced to INACTIVE does not read its non-end transition as a
             # fresh run.
-            anchor_rt = self.store.job.get(evaluator)
+            anchor_rt = self._start_inputs.read(lambda: self.store.job.get(evaluator))
             anchor = None if anchor_rt is None else anchor_rt.last_end_at
             if anchor is None:
                 # Q2b resolved (DL-58): a never-ended evaluator has no anchor and the atom is
@@ -453,7 +488,7 @@ class OracleReads:
         if isinstance(cond, Paren):
             return self._cond_true(cond.inner, evaluator)
         if isinstance(cond, GlobalAtom):
-            actual = self.store.global_value(cond.name)
+            actual = self._start_inputs.read(lambda: self.store.global_value(cond.name))
             if actual is None:
                 return False
             return compare_value(actual, cond.op, cond.value)
@@ -487,7 +522,7 @@ class OracleReads:
         Force lives on the event, not the row: a forced job that queues on a named resource is
         readmitted like any other.
         """
-        rows, consumed = self.store.job, self.store.consumed
+        rows, consumed = self._start_inputs.read(lambda: (self.store.job, self.store.consumed))
         # DL-256: a job's own held units are available to it, and only to it
         own = job_ir.name
         if self._pool.resource_blocked(job_ir, rows, consumed, self._counts_as_waiter):

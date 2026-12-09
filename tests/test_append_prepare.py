@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -37,6 +38,7 @@ from dsl41.runner_config import runtime_profile_from_cli
 from dsl41.runner_preflight import PreflightItem
 from dsl41.canon import canonical_bytes
 from dsl41.ir import lower_source
+from dsl41.job_schedule import ScheduleResume
 from dsl41.runner import outcome_record, plan_record
 from dsl41.runner_adapters import FakeAdapter
 from dsl41.oracle import Oracle
@@ -97,6 +99,19 @@ def _input(index: int, at: datetime, **fields: Any) -> Record:
     return _rec("input", body | fields, at=at)
 
 
+def _resume(at: datetime, floor: datetime) -> tuple[Record, Record]:
+    attempt = Attempt(
+        at=at,
+        index=1,
+        request_id="engine:1",
+        fingerprint="f",
+        source="scheduler",
+        schedule=ScheduleResume(opening=T0, admission_floor=at, floor=floor),
+    )
+    result = apply_attempt(Oracle(lower_source(_SOLO_JIL)), attempt).result
+    return input_record(attempt), decision_record(attempt, result)
+
+
 def _decision(index: int, **fields: Any) -> Record:
     body = {
         "index": index,
@@ -136,11 +151,11 @@ def _without(record: Record, key: str) -> Record:
 
 
 def _seed(journal: Journal) -> None:
-    """Committed records that leave every part of the journal's state set: a frontier with a
-    tick, an open attempt, a pending start, an open plan, an update stopping an attempt."""
-    tick = {"kind": "STARTJOB", "payload": {"job": "j1"}, "source": "scheduler"}
+    """Seed the position, an open attempt, a pending start, a plan and a stopping update."""
     journal.append(_applied())
-    journal.append(_input(1, T0, **tick), _decision(1))
+    journal.append(
+        _input(1, T0, kind="STARTJOB", payload={"job": "j1"}, source="control"), _decision(1)
+    )
     journal.append(_dispatch("j1", A1, 4))
     journal.append(pending_record("p", 1, T0, T0))
     ended = {"exit_code": 0, "ended_at": "2026-07-01T08:00:30+00:00"}
@@ -183,16 +198,16 @@ def _companions() -> list[Record]:
 def test_a_drop_dated_yesterday_is_refused_and_the_next_append_takes_its_seq(
     tmp_path: Path,
 ) -> None:
-    """The first probe: a drop whose `at` is not a timestamp failed in the position's fold after
-    it had committed seq 1. Now nothing is committed and the next valid append takes seq 1."""
-    journal = _store(tmp_path)
-    bad = _rec("drop", {"at": "yesterday", "kind": "STARTJOB", "payload": {}, "reason": "r"})
-    with pytest.raises(AppendRefused, match="the position's fold: ValueError") as refused:
-        journal.append(bad)
-    assert refused.value.seq == 1 and journal.store.last_seq() == 0 and journal.last_seq == 0
-    assert journal.failure.cause is refused.value  # DL-563: the caller's fault, as before
-    assert journal.append(_applied()) == 1
-    journal.close()
+    """A drop with an invalid timestamp leaves the next sequence available (DL-584)."""
+    with closing(_store(tmp_path)) as journal:
+        bad = _rec(
+            "drop", {"at": "yesterday", "kind": "STARTJOB", "payload": {"job": "j"}, "reason": "r"}
+        )
+        with pytest.raises(AppendRefused, match="failed its check: ValueError: drop at") as refused:
+            journal.append(bad)
+        assert refused.value.seq == 1 and journal.store.last_seq() == 0 and journal.last_seq == 0
+        assert journal.failure.cause is refused.value
+        assert journal.append(_applied()) == 1
     assert [seq for seq, _ in read_records(tmp_path)] == [1]
 
 
@@ -228,7 +243,7 @@ def test_an_input_with_no_fingerprint_is_refused_before_a_replay_meets_it(
 # ---------------------------------------------------------------- every kind at every step
 
 #: (kind, step, the record that fails there). A kind with no fault at a step is absent: an
-#: input, a decision, a pending record, a drop and a preflight have no check of their own; only
+#: input, a decision, a pending record and a preflight have no check of their own; only
 #: a dispatch, an outcome, a pending record, a plan, a config record and an engine record change
 #: the open table; only an input, a drop, a dispatch and an applied config move the position; a
 #: dispatch's wire fields are its check's; a drop's and a preflight's wire is their body; the
@@ -267,14 +282,14 @@ _FAULTS: list[tuple[str, str, Callable[[int], Record]]] = [
     ("input", POSITION, lambda seq: _with(_input(2, T0), at="yesterday")),
     (
         "drop",
-        POSITION,
+        CHECK,
         lambda seq: _rec(
-            "drop", {"at": "yesterday", "kind": "STARTJOB", "payload": {}, "reason": ""}
+            "drop", {"at": "yesterday", "kind": "STARTJOB", "payload": {"job": "j"}, "reason": ""}
         ),
     ),
     (
         "drop",
-        POSITION,
+        CHECK,
         lambda seq: _rec(
             "drop", {"at": T9.isoformat(), "kind": "STARTJOB", "payload": {}, "reason": ""}
         ),
@@ -290,7 +305,9 @@ _FAULTS: list[tuple[str, str, Callable[[int], Record]]] = [
     (
         "drop",
         LINE,
-        lambda seq: _rec("drop", {"at": T0.isoformat(), "kind": "STATUS", "payload": {"x": T0}}),
+        lambda seq: _rec(
+            "drop", {"at": T0.isoformat(), "kind": "STATUS", "payload": {"x": T0}, "reason": "r"}
+        ),
     ),
     ("preflight", LINE, lambda seq: _rec("preflight", {"items": [{"at": T0}]})),
     ("config", LINE, lambda seq: _applied(catalog_hash=T0)),
@@ -334,19 +351,18 @@ def test_a_content_fault_at_any_step_refuses_the_whole_batch(
     """One content fault, first or last in a batch whose other records are valid and change the
     open table, the position and the feed: the batch is refused at that step, nothing of it is
     committed, and what the journal shows is byte-identical."""
-    journal = _store(tmp_path)
-    _seed(journal)
-    feed = journal.subscribe(Executor())
-    before = _seen(journal, feed)
-    offset = 0 if where == "first" else len(_companions())
-    bad = make(journal.next_seq() + offset)
-    batch = [bad, *_companions()] if where == "first" else [*_companions(), bad]
-    with pytest.raises(AppendRefused) as refused:
-        journal.append(*batch)
-    assert refused.value.step == step
-    assert refused.value.seq == journal.next_seq() + offset
-    assert _seen(journal, feed) == before
-    journal.close()
+    with closing(_store(tmp_path)) as journal:
+        _seed(journal)
+        feed = journal.subscribe(Executor())
+        before = _seen(journal, feed)
+        offset = 0 if where == "first" else len(_companions())
+        bad = make(journal.next_seq() + offset)
+        batch = [bad, *_companions()] if where == "first" else [*_companions(), bad]
+        with pytest.raises(AppendRefused) as refused:
+            journal.append(*batch)
+        assert refused.value.step == step
+        assert refused.value.seq == journal.next_seq() + offset
+        assert _seen(journal, feed) == before
 
 
 def test_a_refused_outcome_leaves_no_end_for_a_later_plan(tmp_path: Path) -> None:
@@ -375,8 +391,9 @@ def test_a_named_refusal_names_the_record_its_seq_and_the_step(tmp_path: Path) -
         journal.append(*batch)
     assert str(refused.value) == (
         "append refused, nothing written: record 3 of 3 (engine, for seq 4) failed its check:"
-        " engine record 'paused': this binary knows ['clean_shutdown', 'drain_interrupted',"
-        " 'draining', 'shutdown_during_startup', 'snapshot', 'started', 'unclean_shutdown']"
+        " engine record 'paused': this binary knows ['attempt_stop_accepted', 'clean_shutdown',"
+        " 'drain_interrupted', 'draining', 'shutdown_during_startup', 'snapshot', 'started',"
+        " 'unclean_shutdown']"
     )
     assert isinstance(refused.value.__cause__, EngineError) and refused.value.code is None
     journal.close()
@@ -421,13 +438,12 @@ def test_a_fault_that_is_not_the_record_s_leaves_as_it_is(
 
 def test_a_later_record_reads_the_staged_effect_of_an_earlier_one(tmp_path: Path) -> None:
     """In one batch: a dispatch, its outcome and its plan (the plan carries the outcome's end); a
-    pending start and its discharge; a scheduler tick that moves the frontier and a drop at the
-    same instant (both ticks are kept). What is installed equals a fold of the stored records."""
+    pending start and its discharge; a RESUME with a later downtime floor, and a drop after its
+    admission. The fold stores the latest record instant."""
     journal = _store(tmp_path)
     journal.append(_applied())
     ended = {"ended_at": "2026-07-01T08:00:30+00:00"}
     step = _rerun()
-    tick = {"kind": "STARTJOB", "payload": {"job": "j1"}, "source": "scheduler"}
     first = journal.next_seq()
     journal.append(
         _dispatch("j3", A3, first),
@@ -435,13 +451,15 @@ def test_a_later_record_reads_the_staged_effect_of_an_earlier_one(tmp_path: Path
         plan_record(A3, "j3", 1, "rerun", [step], T0),
         pending_record("p", 1, T0, T0),
         discharged_record(first + 3, T0),
-        _input(1, T1, **tick),
-        _rec("drop", {"at": T1.isoformat(), "kind": "STARTJOB", "payload": {"job": "j2"}}),
+        *_resume(T0, T9),
+        _rec(
+            "drop",
+            {"at": T1.isoformat(), "kind": "STARTJOB", "payload": {"job": "j2"}, "reason": "r"},
+        ),
     )
     assert journal.open.plans[A3].ended == "2026-07-01T08:00:30"
     assert journal.open.attempts == {} and journal.open.pending == {}
-    assert journal.position.frontier == T1
-    assert journal.position.ticks == {("j1", T1.isoformat()), ("j2", T1.isoformat())}
+    assert journal.position.to_payload() == {"last_at": T1.isoformat()}
     _assert_equals_replay(journal)
     journal.close()
 
@@ -461,20 +479,15 @@ def test_a_replacement_that_disagrees_with_its_staged_first_attempt_is_refused(
     journal.close()
 
 
-def test_a_frontier_that_moves_replaces_the_ticks_and_one_that_stays_adds_to_them(
-    tmp_path: Path,
-) -> None:
-    """Two appends: a tick at the frontier adds to the committed ticks; a later frontier
-    replaces them."""
-    journal = _store(tmp_path)
-    tick = {"kind": "STARTJOB", "source": "scheduler"}
-    journal.append(_input(1, T0, payload={"job": "a"}, **tick))
-    journal.append(_input(2, T0, payload={"job": "b"}, **tick))
-    assert journal.position.ticks == {("a", T0.isoformat()), ("b", T0.isoformat())}
-    journal.append(_input(3, T1, payload={"job": "c"}, **tick))
-    assert journal.position.ticks == {("c", T1.isoformat())}
-    _assert_equals_replay(journal)
-    journal.close()
+def test_the_downtime_floor_and_older_drops_do_not_move_the_durable_stamp(tmp_path: Path) -> None:
+    """A RESUME records a separate downtime floor. The position follows committed times."""
+    with closing(_store(tmp_path)) as journal:
+        journal.append(*_resume(T0, T9))
+        assert journal.position.last_at == T0
+        journal.append(_input(2, T1), _decision(2))
+        journal.drop(Event(at=T0, kind="STATUS", payload={"job": "j1"}), "pre-admission refusal")
+        assert journal.position.to_payload() == {"last_at": T1.isoformat()}
+        _assert_equals_replay(journal)
 
 
 # ---------------------------------------------------------------- the check runs once
@@ -570,7 +583,7 @@ def _batches(draw: st.DrawFn) -> tuple[list[list[Record]], Oracle]:
     attempts dispatched and not ended, ended attempts with no plan, open plans, pending starts,
     an update in STOPPING. An admission is applied to a live oracle, as the engine applies it,
     and its decision is the one the oracle gave; the oracle comes back with the batches.
-    Instants repeat, so ticks share a frontier; an input's instant never goes back."""
+    Instants repeat; an input's instant never goes back."""
     oracle = Oracle(lower_source(_ABC_JIL))
     batches: list[list[Record]] = []
     seq = 1
@@ -752,7 +765,7 @@ def test_a_refused_append_in_the_restart_s_catch_up_is_exit_1_and_the_store_stay
     def record_start(engine: Engine, *args: Any) -> None:
         real(engine, *args)
         assert engine.journal is not None
-        # a tick past the frontier with no job: the position's fold cannot note it
+        # A malformed pre-admission refusal cannot enter the current journal.
         engine.journal.drop(Event(at=datetime(2100, 1, 1), kind="STARTJOB", payload={}), "test")
 
     with monkeypatch.context() as patched:
@@ -760,7 +773,9 @@ def test_a_refused_append_in_the_restart_s_catch_up_is_exit_1_and_the_store_stay
     rows = len(read_records(root))
     monkeypatch.setattr(runner_startup, "_record_start", record_start)
     assert _run(root, resume=True) == 1
-    assert "failed the position's fold: KeyError: 'job'" in capsys.readouterr().err
+    assert (
+        "failed its check: ValueError: STARTJOB drop must name its job" in capsys.readouterr().err
+    )
     assert len(read_records(root)) > rows
     assert all(r.kind != "drop" for _, r in read_records(root))
 

@@ -2302,6 +2302,7 @@ _DISPOSITION_WORDS: dict[tuple[str | None, str], str] = {
     ("readmit", "cancel"): "a queue scan now: cancels it, its box is not running",
     ("readmit", "leave"): "a queue scan now: takes it out of the queue, its recheck fails",
     (None, "running"): "running",
+    (None, "halted"): "starts blocked by a schedule fault",
 }
 
 
@@ -2309,12 +2310,27 @@ def _at_suffix(at: Any) -> str:
     return f" at {format_local_at(at)}" if isinstance(at, str) else ""
 
 
-def _disposition_lines(reply: Mapping[str, Any]) -> list[PaneLine]:
+def _disposition_lines(reply: Mapping[str, Any], row: Mapping[str, Any]) -> list[PaneLine]:
     """The disposition in words, then the deciding gate, the open gates and the context
     facts, each marked as such (DL-535). A running file watch says what it watches."""
     attempt, disposition = reply.get("attempt"), str(reply.get("disposition"))
     words = _DISPOSITION_WORDS.get((attempt, disposition), f"{attempt}: {disposition}")
-    lines = [_pane_line(words, style="bold")]
+    lines: list[PaneLine] = []
+    fault = reply.get("schedule_halt")
+    if isinstance(fault, Mapping) and isinstance(cause := fault.get("cause"), str) and cause:
+        site = fault.get("site")
+        decision = isinstance(site, Mapping) and site.get("operation") == "decision"
+        label = "Start decision fault" if decision else "Schedule fault"
+        if isinstance(status := row.get("status"), str):
+            words = f"{status} with an unresolved {label.lower()}"
+        operation = site.get("operation") if isinstance(site, Mapping) else None
+        subject = f" for {reply['job']}" if isinstance(reply.get("job"), str) else ""
+        context = f" during {operation}" if isinstance(operation, str) else ""
+        if decision and isinstance(site, Mapping):
+            context = f" during {site.get('start_phase')}"
+        lines.append(_pane_line(f"  {label}{subject}{context}", style="yellow"))
+        lines.append(_pane_line(f"  {cause}", key="schedule-fault"))
+    lines.insert(0, _pane_line(words, style="bold"))
     gates = [gate for gate in reply.get("gates") or [] if isinstance(gate, Mapping)]
     for state in ("deciding", "open", "context"):
         for gate in gates:
@@ -2368,7 +2384,7 @@ def _condition_lines(reply: Mapping[str, Any]) -> list[PaneLine]:
     condition = reply.get("condition")
     if condition is None:
         return [_pane_line("no condition", style="dim")]
-    truth = "true" if reply.get("satisfied") else "false"
+    truth = {True: "true", False: "false", None: "not evaluated"}[reply.get("satisfied")]
     lines = [_pane_line(f"condition: {condition} ({truth})", style="bold")]
     for atom in reply.get("atoms") or []:
         if not isinstance(atom, Mapping):
@@ -2524,7 +2540,7 @@ def explain_lines(reply: Mapping[str, Any], row: Mapping[str, Any]) -> list[Pane
     lines = [_pane_line(f"as of {format_local_at(reply.get('as_of'))}", style="dim")]
     if reply.get("recovering"):
         lines.append(_pane_line(f"recovering: {reply['recovering']}", style="yellow"))
-    lines += _disposition_lines(reply)
+    lines += _disposition_lines(reply, row)
     lines += _condition_lines(reply)
     lines += _capacity_lines(reply.get("capacity"))
     lines += _dispatch_lines(reply.get("dispatch"))
@@ -5135,7 +5151,9 @@ class RunnerApp(App[None]):
         radius, DL-65), source from `spec`, and a short local log tail."""
         try:
             spec = await self._client.request({"cmd": "spec", "job": job})
-            status = await self._read_status({"cmd": "status", "job": job})
+            status = await self._read_status(
+                {"cmd": "status", "job": job, "schedule_accounting": True}
+            )
             deps = await self._client.request({"cmd": "deps", "job": job})
             timers = await self._client.request({"cmd": "timers"})
         except ControlClientError as exc:
@@ -5238,7 +5256,27 @@ class RunnerApp(App[None]):
         screen = SpecScreen(job, head + body)
         self.push_screen(screen)
         self._release(hold)
-        if row and type(row.get("run_number")) is int:
+        accounting = row.get("schedule_accounting") if row else None
+        if isinstance(accounting, Mapping):
+            totals: dict[str, int] = {}
+            retained = accounting.get("retained")
+            for interval in retained if isinstance(retained, list) else ():
+                if isinstance(interval, Mapping) and type(interval.get("count")) is int:
+                    reason = interval.get("reason")
+                    if reason in ("busy", "downtime", "swap"):
+                        totals[reason] = totals.get(reason, 0) + interval["count"]
+            schedule = Text()
+            if totals:
+                schedule.append(
+                    "stored schedule counts: "
+                    + ", ".join(f"{name} {count}" for name, count in totals.items())
+                    + "\n"
+                )
+            active = accounting.get("open_busy")
+            if active is None or type(active) is int and active:
+                schedule.append(f"open busy slots: {active if active is not None else 'unknown'}\n")
+            screen.show(head + schedule + body)
+        elif row and type(row.get("run_number")) is int:
             # DL-541: the popup is open before its history is read, and says the total is
             # loading. Its row, read header and history all come from its own status answer.
             header, named = status.get("baseline_id"), status.get("history")

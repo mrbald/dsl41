@@ -279,6 +279,7 @@ def follow_up_plan(
     mint: Callable[[], str] = lambda: str(uuid.uuid4()),
     quarantined: str | None = None,
     cmd_semantics: Semantics | None = None,
+    schedule_halted: bool = False,
 ) -> FollowUp:
     """The interruption rule (DL-424), as a plan for the outcome of attempt `attempt` of run
     `run_number` of `job`.
@@ -303,6 +304,9 @@ def follow_up_plan(
     `quarantined` is the reason a restart could not read the attempt: it forces `hold` wherever
     the job would rerun, whatever its marking, and the evidence carries the reason (spec-restart
     §7, DL-433). The oracle's own end still stands.
+
+    A schedule halt replaces a newly chosen rerun with a completion. A stopped attempt
+    feeds its observed result, or interruption failure if its result could not be read.
     """
     n_retrys = 0 if cmd_semantics is None else cmd_semantics.n_retrys
     live = live_run is not None and live_run[0] == run_number and live_run[1] in LIVE_STATUSES
@@ -313,6 +317,7 @@ def follow_up_plan(
             and in_catalog
             and live
             and cmd_semantics is not None
+            and not schedule_halted
             and attempt <= n_retrys
             and type(result) is int
             and not cmd_semantics.exit_is_success(result)
@@ -351,6 +356,16 @@ def follow_up_plan(
         # one oracle transition: the FAILURE holds the job before its own start or a dependent's
         # is evaluated, so a marked job never runs again on its own failure (DL-424)
         return FollowUp("hold", (FollowUpStep(SET_ON_HOLD, evidence),))
+    if schedule_halted:
+        observed_record = outcome.record
+        result = (
+            outcome_from_status(_status_of(observed_record))
+            if observed_record is not None
+            and observed_record.launched
+            and observed_record.wrapper_outcome in ("exited", "signaled", "terminated")
+            else Failed("interrupted")
+        )
+        return FollowUp("complete", (FollowUpStep(FEED_STATUS, result),))
     return FollowUp("rerun", (FollowUpStep(DISPATCH, Replacement(mint(), attempt + 1)),))
 
 

@@ -207,10 +207,10 @@ engine was down 2026-07-01T09:00:00 to 2026-07-01T11:05:00; 4 scheduled starts w
 ```
 
 Times use the engine host's local display (DL-473). `dsl41 run --ui` prints
-the report before the terminal UI attaches. No remaining missed starts means no report.
+the report after RESUME commits, before the UI opens. With no missed slots to report, this output is silent.
 See [outage bounds](deploy.md#recover-after-the-engine-or-box-dies) for what
 `from` and `to` mean after an unclean stop or a backward clock step.
-The engine records each missed tick as a `drop` in `engine.db`.
+The RESUME decision in `engine.db` records each affected job with its count and first and last missed slot (DL-591).
 Catch-up needs an explicit `FORCE_STARTJOB` after checking downstream effects.
 
 **Outside `run_window`.** `"$DSL41" query spec -S "$S" --job NAME` shows the loaded window.
@@ -392,10 +392,18 @@ A refused retry says nothing about the original; re-read the target.
 
 - `FORCE_STARTJOB` clears a non-live job's hold or ice first; the flag stays cleared (SEM-23).
   A force on `STARTING`, `RUNNING` or `QUE_WAIT` starts nothing: the command exits `0` and the trace shows `START_REFUSED`.
+  A job with a schedule fault rejects the start and keeps those flags.
 - `OFF_ICE` re-evaluates nothing; the condition must recur (SEM-20).
   A member of a `RUNNING` box that has not run in that run sits the run out; `FORCE_STARTJOB` still starts it.
   That is the default `next-run` value of the [`off-ice-in-running-box` switch](runner-design.md#8a-semantic-switches).
 - `OFF_HOLD` re-evaluates the job's start: a job whose start conditions hold starts at once, and an armed job starts through the schedule gate (SEM-21).
+- A job with `schedule_halt` keeps its ordinary run status. Read the fault in the status
+  answer and repair the reported cause. Apply an update for any definition or calendar
+  change. Read the job's current revision, then send `CLEAR_SCHEDULE_FAULT` with the
+  command above. If the engine reports `schedule_fault_unresolved`, the earlier fault
+  is still active. For a job without a schedule, a successful clear lets the next
+  eligible input start the job. For a scheduled job it qualifies future slots. Clear leaves operator hold
+  and ice in place. [Clear contract](control-protocol.md#3-mutating-verb-sendevent)
 - The engine ignores `ON_HOLD` or `ON_ICE` on a `STARTING` or `RUNNING` job (SEM-21, SEM-20).
 - Send `KILLJOB` to members, not boxes.
 - `CHANGE_STATUS` cannot set `QUE_WAIT`; the engine reports `status_not_injectable`.

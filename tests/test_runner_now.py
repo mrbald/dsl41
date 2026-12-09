@@ -21,7 +21,7 @@ from dsl41.ir import lower_source
 from dsl41.oracle_state import Event
 from dsl41.reload_plan import reread
 from dsl41.reload_update import Admitted
-from dsl41.runner import INSTANT_BUDGET_FLOOR
+from dsl41.runner import INSTANT_BUDGET_FLOOR, Engine
 from dsl41.runner_adapters import FakeAdapter, LocalCommandAdapter
 from dsl41.runner_admission import Envelope
 from dsl41.runner_clock import RealClock, VirtualClock
@@ -411,7 +411,7 @@ def test_long_running_check_uses_held_engine_time_without_remembering(tmp_path):
 
 def test_valid_zero_delta_deadline_is_lazy_with_horizon_below_wall(tmp_path):
     async def scenario():
-        clock = Wall(T0 + timedelta(seconds=1))
+        clock = Wall(T0)
         catalog = lower_source(
             JIL + 'date_conditions: 1\ndays_of_week: all\nstart_times: "08:00"\n'
             "must_complete_times: +0\n"
@@ -424,11 +424,16 @@ def test_valid_zero_delta_deadline_is_lazy_with_horizon_below_wall(tmp_path):
             adapters={"CMD": FakeAdapter(default=None)},
         )
         try:
+            clock.set(T0 + timedelta(seconds=1))
             async with asyncio.timeout(3):
                 await engine.run_until_quiescent(T0)
             assert engine.oracle.store.job["j"].status == "RUNNING"
             assert engine.oracle.next_timer_due() == T0
-            assert [r["at"] for r in records(engine) if r["rec"] == "input"] == [T0.isoformat()]
+            assert [
+                r["at"]
+                for r in records(engine)
+                if r["rec"] == "input" and r.get("kind") == "STARTJOB"
+            ] == [T0.isoformat()]
         finally:
             await close(engine)
 
@@ -498,7 +503,7 @@ def test_recovered_end_ahead_of_wall_is_fed_at_now(tmp_path):
 
 
 @pytest.mark.parametrize("ended_minutes", [3, 5, 10])
-def test_recovered_feed_remembers_only_a_binding_cap(short_root, ended_minutes):
+def test_recovered_feed_remembers_only_a_binding_cap(short_root, ended_minutes, monkeypatch):
     """Existing restart helpers supply the wrapper end; only the wall readings stand in."""
     root = short_root / "run"
     text = JIL.replace("term_run_time: 10\n", "")
@@ -513,40 +518,41 @@ def test_recovered_feed_remembers_only_a_binding_cap(short_root, ended_minutes):
     )
 
     async def scenario():
-        given_before_step = []
-
-        class RecoveryWall(Wall):
-            def now(self):
-                if len(self.readings) == 1:
-                    given_before_step.append(engine._now_given)
-                return super().now()
-
-        clock = RecoveryWall(T0 + timedelta(minutes=1))
+        clock = Wall(T0 + timedelta(minutes=1))
         engine = await resume_run(
             lower_source(text), root, clock=clock, adapters={"CMD": FakeAdapter()}
         )
         server = ControlServer(engine, root / "control.sock")
         await server.start()
         try:
-            capped = ended_minutes > 5
-            after = T0 + timedelta(minutes=2) if capped else ended + timedelta(seconds=30)
-            clock.readings.extend(
-                [
-                    T0 + timedelta(minutes=1),
-                    T0 + timedelta(minutes=1),
-                    T0 + timedelta(minutes=5),
-                    after,
-                ]
-            )
+            observed = T0 + timedelta(minutes=5)
+            capped = ended > observed
+            after = T0 + timedelta(minutes=2) if capped else observed + timedelta(seconds=30)
+            later = observed + timedelta(minutes=3)
+            given_after_plan = []
+            perform_plan = engine.perform_plan
+
+            def perform_in_later_wall(attempt):
+                clock.set(later)
+                try:
+                    perform_plan(attempt)
+                    given_after_plan.append(engine._now_given)
+                finally:
+                    clock.set(after)
+
+            # The authenticated outcome fixes the feed time before owed work reads the wall.
+            clock.set(observed)
+            monkeypatch.setattr(engine, "perform_plan", perform_in_later_wall)
             await engine.run_until_quiescent(datetime.max)
             assert clock.at == after
-            remembered = T0 + timedelta(minutes=5 if capped else 1)
-            assert given_before_step == [remembered]
+            assert given_after_plan == [observed]
             journal = records(engine)
             (outcome,) = [r for r in journal if r["rec"] == "outcome"]
+            (plan,) = [r for r in journal if r["rec"] == "follow_up" and r["event"] == "plan"]
             (feed,) = [r for r in journal if r.get("source") == "reconcile"]
-            assert outcome["at"] == (T0 + timedelta(minutes=1)).isoformat()
-            stamp = T0 + timedelta(minutes=5) if capped else ended
+            assert outcome["at"] == plan["at"] == observed.isoformat()
+            stamp = min(ended, observed)
+            assert plan["time_before_terminal"] == stamp.isoformat()
             assert feed["at"] == stamp.isoformat()
             assert feed["payload"]["ended_at"] == ended.isoformat()
             (started,) = [
@@ -806,3 +812,30 @@ def test_random_wall_walk_keeps_now_records_and_arrival_order(tmp_path, steps):
 
     with tempfile.TemporaryDirectory(dir=tmp_path) as directory:
         asyncio.run(scenario(Path(directory) / "estate"))
+
+
+def test_finite_real_horizon_returns_with_a_live_adapter_and_no_deadline():
+    """A busy command without a due timer may outlive a finite run call (DL-591)."""
+
+    class HorizonWall(Wall):
+        seen = []
+
+        async def wait_until(self, at, interrupt=None):
+            self.seen.append(at)
+            self.set(at)
+
+    async def scenario():
+        at = T0 + timedelta(minutes=5)
+        clock = HorizonWall(T0)
+        catalog = lower_source(JIL.replace("term_run_time: 10\n", ""))
+        engine = Engine(catalog, clock=clock, adapters={"CMD": FakeAdapter(default=None)})
+        try:
+            engine.inject(Event(at=T0, kind="STARTJOB", payload={"job": "j"}))
+            await engine.run_until_quiescent(at)
+            assert clock.seen == [at]
+            assert engine.oracle.store.job["j"].status == "RUNNING"
+            assert engine.oracle.next_timer_due() is None
+        finally:
+            await engine.shutdown()
+
+    asyncio.run(scenario())

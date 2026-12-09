@@ -597,7 +597,7 @@ def test_a_store_with_no_root_id_or_another_state_version_refuses_by_name(
             db.execute("DELETE FROM meta WHERE key = 'root_id'")
         else:
             db.execute("UPDATE meta SET value = '26' WHERE key = 'state_version'")
-    match = "no root_id" if damage == "no_root_id" else "state version 26, this binary runs 29"
+    match = "no root_id" if damage == "no_root_id" else "state version 26, this binary runs 30"
     with pytest.raises(EngineError, match=match):
         asyncio.run(_resume(run_root, text))
     assert rows(run_root) == before

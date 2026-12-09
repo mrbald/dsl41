@@ -47,6 +47,7 @@ from dsl41.runner_journal import (
     check_record,
     STORE_NAME,
     Journal,
+    OpenTable,
     StoredStateRefused,
     Tail,
     decode_snapshot,
@@ -1219,9 +1220,10 @@ def test_the_watch_lookback_reads_the_configuration_records_alone(
     journal.close()
     _damage(tmp_path, "journal", old, lambda body: b"\xff")  # unrelated, covered, unreadable
     with closing(SqliteStore(path, read_only=True)) as store:
-        everything = read_tail(store, old, where="engine.db")
+        with pytest.raises(EngineError, match="journal suffix requires its snapshot's open table"):
+            read_tail(store, old, where="engine.db")
+        everything = read_tail(store, old, where="engine.db", open_table=_open_watch(store))
         tail = Tail([], [], everything.open, everything.position)
-        tail.open.attempts.update(_open_watch(store))
 
         def no_scan(self: SqliteStore, seq: int) -> Iterator[tuple[int, Record]]:
             raise AssertionError("the lookback reads no record but `config` ones")
@@ -1243,14 +1245,12 @@ def test_the_watch_lookback_reads_the_configuration_records_alone(
             _watch_changes(store, tail, later, catalog, "engine.db")
 
 
-def _open_watch(store: SqliteStore) -> dict[str, Any]:
+def _open_watch(store: SqliteStore) -> OpenTable:
     """The open table's watch attempt, read from its dispatch record (seq 2)."""
-    from dsl41.runner_journal import OpenTable
-
     table = OpenTable()
     for seq, record in store.read_kind("dispatch", 0, 2):
         table.note(seq, record)
-    return dict(table.attempts)
+    return table
 
 
 def test_a_record_before_the_snapshot_that_a_start_reads_is_refused_by_name(

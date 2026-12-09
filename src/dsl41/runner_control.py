@@ -118,7 +118,7 @@ from dsl41.runner_admission import (
 )
 from dsl41.runner_clock import EngineError
 from dsl41.runner_codes import UNKNOWN_OUTCOME_CODES, Code
-from dsl41.runner_journal import Journal, best_effort_report, read_backfill
+from dsl41.runner_journal import Journal, best_effort_report, read_backfill, schedule_settlements
 from dsl41.time_watchdog import time_watchdog
 from dsl41.reload_diff import catalog_hash_v2, catalog_payload
 from dsl41.reload_update import Admitted, Refused
@@ -152,6 +152,7 @@ JOB_EVENT_VERBS: frozenset[EventKind] = frozenset(
     {
         "STARTJOB",
         "FORCE_STARTJOB",
+        "CLEAR_SCHEDULE_FAULT",
         "KILLJOB",
         "ON_ICE",
         "OFF_ICE",
@@ -1403,6 +1404,8 @@ class ControlServer:
         }
         if result.reason is not None:
             answer["error"] = result.reason
+        if result.stop_noop is not None:
+            answer["stop_noop"] = result.stop_noop.model_dump(mode="json")
         if result.code is not None:
             # the STORED code (period-model ss2.3), so an exact retry answers what the first
             # did; a record from before codes existed has none and the field is omitted
@@ -1588,6 +1591,20 @@ class ControlServer:
                 "job_type": job_ir.job_type if job_ir is not None else None,
                 "box_name": job_ir.box.box_name if job_ir is not None else None,
             }
+            if rt.schedule is not None and rt.schedule.due is not None:
+                jobs[name]["next_scheduled_at"] = rt.schedule.due.isoformat()
+            if rt.schedule_halt is not None:
+                jobs[name]["schedule_halt"] = rt.schedule_halt.model_dump(mode="json")
+            if job is not None and request.get("schedule_accounting") is True:
+                journal = self.engine.journal
+                jobs[name]["schedule_accounting"] = {
+                    "retained": []
+                    if journal is None
+                    else schedule_settlements(journal.store, job=name),
+                    "open_busy": self.engine.open_schedule_skips(
+                        name, self.engine.now_present(remember=False)
+                    ),
+                }
             if name in marks:
                 jobs[name]["reread"] = dict(marks[name])
             if job_ir is not None:
@@ -1798,10 +1815,18 @@ class ControlServer:
         engine = self.engine
         oracle = reading(engine.oracle, engine.now_present(remember=False))
         job_ir = oracle.catalog.jobs[job]
+        schedule = oracle.store.runtime(job).schedule
+        start_fault = (
+            schedule is not None
+            and schedule.halt is not None
+            and schedule.halt.site.start_phase is not None
+        )
         attr = job_ir.sem.condition
         reply: dict[str, Any] = {"ok": True, "job": job}
         if attr is None:
             reply |= {"condition": None, "satisfied": True, "atoms": []}
+        elif start_fault:
+            reply |= {"condition": cond_to_source(attr.cond), "satisfied": None, "atoms": []}
         else:
             # oracle._cond_true is package-private on purpose: explain uses the ORACLE's truth
             # (ice bypass, lookback, instances), never a copy
@@ -1810,9 +1835,13 @@ class ControlServer:
                 "satisfied": oracle._cond_true(attr.cond, job),
                 "atoms": atom_entries(oracle, job, attr.cond, truth=True),
             }
-        tick = None if engine.scheduler is None else engine.scheduler.next_tick(job)
+        tick = None if schedule is None else schedule.due
         reply |= start_answer(oracle, job)
-        reply["wake"] = wake(oracle, job, tick)
+        if schedule is not None and schedule.halt is not None:
+            reply["schedule_halt"] = schedule.halt.model_dump(mode="json")
+            reply["wake"] = []
+        else:
+            reply["wake"] = wake(oracle, job, tick)
         if engine.recovery is not None:
             # DL-534: a start can be owed with no record of it until recovery ends (DL-102)
             reply["recovering"] = RECOVERING
@@ -1907,11 +1936,10 @@ class ControlServer:
             {"due": due.isoformat(), "job": job, "kind": kind}
             for due, job, kind in self.engine.oracle.pending_timers()
         ]
-        if self.engine.scheduler is not None:
-            entries.extend(
-                {"due": tick.isoformat(), "job": job, "kind": "schedule"}
-                for tick, job in self.engine.scheduler.upcoming()
-            )
+        entries.extend(
+            {"due": tick.isoformat(), "job": job, "kind": "schedule"}
+            for tick, job, _ in self.engine.upcoming_schedule()
+        )
         entries.sort(key=lambda e: (e["due"], e["job"]))
         catalog = self.engine.oracle.catalog
         for name in sorted(self.engine.live_jobs()):

@@ -417,10 +417,11 @@ def _engine_wakes_b(catalog: CatalogIR) -> str:
     async def scenario() -> str:
         engine = Engine(catalog, clock=VirtualClock(start=T0), adapters={"CMD": FakeAdapter()})
         engine.inject(_event("FORCE_STARTJOB", "a"))
-        await engine.run_until_quiescent(T0 + timedelta(seconds=1))
-        status = engine.oracle.store.job["b"].status
-        await engine.shutdown()
-        return status
+        try:
+            await engine.run_until_quiescent(T0 + timedelta(seconds=1))
+            return engine.oracle.store.job["b"].status
+        finally:
+            await engine.shutdown()
 
     return asyncio.run(scenario())
 
@@ -446,7 +447,8 @@ def test_sem10_without_the_headroom_the_deepest_condition_does_not_evaluate(
     monkeypatch.setattr(oracle, "RECURSION_LIMIT", 1000)
     gc.collect()
     sys.setrecursionlimit(1000)
-    assert _engine_wakes_b(catalog) == "INACTIVE"
+    with pytest.raises(RecursionError):
+        _engine_wakes_b(catalog)
 
 
 def _deepest_stored() -> int:
@@ -770,11 +772,11 @@ def test_sem10_an_engine_made_input_at_the_cap_is_quarantined_and_replays_alike(
     invoke = CliRunner().invoke
     rehearse = ["rehearse", str(tmp_path / "estate.jil"), "--start", START, "--hours", "1"]
     capped = "an instant cascade reached the item cap of 500 for an estate of 200 jobs"
-    quarantined = "rejected input 1 (STARTJOB for job q0 from scheduler): engine_apply_faulted:"
+    quarantined = "rejected input 2 (STARTJOB for job q0 from scheduler): engine_apply_faulted:"
     root = tmp_path / "run"
     played = invoke(app, [*rehearse, "--run-root", str(root)])
     assert played.exit_code == 1, played.output
-    assert "quarantined input 1: quarantined: applying STARTJOB for job q0" in played.output
+    assert "quarantined input 2: quarantined: applying STARTJOB for job q0" in played.output
     assert f"{capped}; its root item was STARTJOB (STARTJOB event (scheduler)) on q0" in (
         played.output
     )
@@ -790,7 +792,71 @@ def test_sem10_an_engine_made_input_at_the_cap_is_quarantined_and_replays_alike(
         died = invoke(app, [*rehearse, "--run-root", str(old)])
     assert died.exit_code == 1, died.output
     assert f"rehearse failed: {capped}" in died.output
-    assert not [r for r in read_journal(old) if r["rec"] in ("input", "advance", "decision")]
+    assert [
+        r["schedule"]["action"] for r in read_journal(old) if r["rec"] in ("input", "advance")
+    ] == ["resume"]
     recovered = invoke(app, ["journal", str(old)])
     assert recovered.exit_code == 0, recovered.output
     assert recovered.output == ""
+
+
+def test_a_bounded_tick_is_consumed_while_its_healthy_sibling_runs(tmp_path, monkeypatch):
+    from contextlib import closing
+    from copy import deepcopy
+
+    from dsl41.runner_config import oracle_reading
+    from dsl41.runner_journal import (
+        load_configuration,
+        open_reader,
+        oracle_rows,
+        replay_inputs,
+        replay_store,
+    )
+    from dsl41.state_machine import StatechartError
+
+    _capped(monkeypatch, 500)
+    due = T0 + timedelta(minutes=5)
+    catalog = lower_source(_box_chain(200)[0] + "\n" + _cmd("zz_healthy", extra=TICK))
+
+    async def run():
+        root = tmp_path / "run"
+        engine = start_run(
+            catalog,
+            root,
+            clock=VirtualClock(T0),
+            adapters={"CMD": FakeAdapter()},
+            enable_schedules=True,
+        )
+        try:
+            await engine.run_until_quiescent(due + timedelta(minutes=1))
+            assert engine.oracle.store.job["q0"].run_number == 0
+            current = engine.oracle.store.job["q0"].schedule
+            assert current.boundary == due and current.pending.due > due
+            assert engine.oracle.store.job["zz_healthy"].status == "SUCCESS"
+            rows = read_journal(root)
+            ticks = [row for row in rows if row.get("schedule", {}).get("action") == "tick"]
+            assert [tick["payload"]["job"] for tick in ticks] == ["q0", "zz_healthy"]
+            [verdict] = [row for row in rows if row.get("code") == "engine_apply_faulted"]
+            assert verdict["index"] == ticks[0]["seq"]
+            assert [row["job"] for row in rows if row["rec"] == "dispatch"] == ["zz_healthy"]
+            with closing(open_reader(root)) as reader:
+                replay = replay_store(reader, where="bounded tick")
+                assert oracle_rows(replay.oracle) == oracle_rows(engine.oracle)
+                assert replay.replay.frontiers == engine.frontiers
+                cfg = load_configuration(reader, 1, where="bounded tick")
+                corrupted = deepcopy(rows)
+                [first] = [row for row in corrupted if row.get("seq") == verdict["index"]]
+                occurrence = first["schedule"]["occurrence"]
+                occurrence["token"] += 1
+                refused = Oracle(cfg.catalog, **oracle_reading(cfg.profile))
+                with pytest.raises(StatechartError, match="quarantined tick does not own"):
+                    replay_inputs(refused, corrupted)
+                pending = refused.store.job["q0"].schedule.pending
+                assert pending.due == due and pending.token == occurrence["token"] - 1
+                assert refused.store.job["zz_healthy"].run_number == 0
+                assert read_journal(root) == rows
+        finally:
+            await engine.shutdown()
+            engine.journal.close()
+
+    asyncio.run(run())

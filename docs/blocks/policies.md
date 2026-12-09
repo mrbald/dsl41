@@ -6,11 +6,11 @@ This page is not a block card. It gives each policy one paragraph: what it decid
 
 ## Scheduler frontier
 
-The [scheduler frontier](../glossary.md#scheduler-frontier) decides which calendar ticks the store has already admitted or dropped, so that a resume neither fires a tick twice nor loses one without a record.
-It is a calculation, not a state machine.
-`Position` in `runner_journal.py` folds it from the store's record kinds and stamps in seq order, a snapshot carries it, and the ticks after it are computed from the calendars.
-No mode is stored. The steps in the scheduler card's flowchart are steps of that computation.
-Its rules are in [the scheduler card](scheduler.md) and [runner-design §7](../runner-design.md#7-journal-and-recovery-e1-prod-grade).
+The [scheduler frontier](../glossary.md#scheduler-frontier) is read during v29
+conversion. In v30 the job's boundary and its pending token settle work, and an
+admitted RESUME supplies the downtime floor (DL-591). The engine's durable
+admission position is separate. See the [scheduler card](scheduler.md).
+
 
 ## Work choice
 

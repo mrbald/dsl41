@@ -19,7 +19,13 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Literal, cast
 from zoneinfo import ZoneInfo
 
-from dsl41.autocal import CalendarRuleError, CompiledCalendar, compile_calendar, standard_rows
+from dsl41.autocal import (
+    CalendarRuleError,
+    CompiledCalendar,
+    ReplacementWalkExhausted,
+    compile_calendar,
+    standard_rows,
+)
 from dsl41.ir import CalendarIR, CatalogIR
 from dsl41.semantics import DEFAULTS, SemanticSwitches, WekrFirstWeek
 from dsl41.timezones import (
@@ -43,6 +49,10 @@ class JobTimerError(RuntimeError):
     """A trigger whose calendar or timezone cannot be read (DL-56, DL-57, SEM-35)."""
 
 
+class CalendarEvaluationRefused(JobTimerError):
+    """An accepted calendar's bounded replacement walk found no eligible day (SEM-38)."""
+
+
 def eligible_weekdays(days: Sequence[str] | None) -> frozenset[int]:
     """Normalize the SEM-31 weekday source, with Monday numbered zero."""
     if days is None or "all" in days:
@@ -57,6 +67,37 @@ def read_day_source(
     if calendar.kind == "extended":
         return compile_calendar(calendar, catalog, semantics)
     return standard_rows(calendar)
+
+
+def next_eligible_day(
+    run: frozenset[date] | CompiledCalendar,
+    exclude: frozenset[date] | CompiledCalendar | None,
+    anchor: date,
+) -> date | None:
+    """Earliest run-source day at or after `anchor` surviving exclusion (DL-57). Two years of
+    exclusions reads as never-fires: a probe bound, not a semantics claim."""
+
+    def excluded(day: date) -> bool:
+        if exclude is None:
+            return False
+        if isinstance(exclude, CompiledCalendar):
+            return day in exclude.days_between(day, day)
+        return day in exclude
+
+    if isinstance(run, frozenset):
+        for day in sorted(run):
+            if day >= anchor and not excluded(day):
+                return day
+        return None
+    cur = anchor
+    for _ in range(732):
+        hit = run.first_on_or_after(cur)
+        if hit is None:
+            return None
+        if not excluded(hit):
+            return hit
+        cur = hit + timedelta(days=1)
+    return None
 
 
 def resolve_zone(name: str, owner: str, aliases: Mapping[str, str] | None) -> _Zone:
@@ -220,8 +261,8 @@ class _CalCache:
             lo = date.fromordinal(block * 366)
             try:
                 self._blocks[block] = self.compiled.days_between(lo, lo + timedelta(days=365))
-            except CalendarRuleError as exc:
-                raise JobTimerError(str(exc)) from exc
+            except ReplacementWalkExhausted as exc:
+                raise CalendarEvaluationRefused(str(exc)) from exc
         return day in self._blocks[block]
 
 
@@ -249,6 +290,26 @@ class JobTimer:
     def spec(self) -> TimerSpec:
         return self._spec
 
+    def probe_calendar(self, at: datetime) -> None:
+        """Qualify the same day-generation operation used by accepted preflight."""
+        spec = self.spec
+        run = spec.run_days.compiled if isinstance(spec.run_days, _ExtendedDays) else spec.run_days
+        exclude = (
+            spec.exclude_days.compiled
+            if isinstance(spec.exclude_days, _ExtendedDays)
+            else spec.exclude_days
+        )
+        anchor = to_local(at, spec.tz).date()
+        try:
+            if run is not None and (
+                isinstance(run, CompiledCalendar) or isinstance(exclude, CompiledCalendar)
+            ):
+                next_eligible_day(run, exclude, anchor)
+            elif run is None and isinstance(exclude, CompiledCalendar):
+                exclude.days_between(anchor, anchor + timedelta(days=731))
+        except ReplacementWalkExhausted as exc:
+            raise CalendarEvaluationRefused(str(exc)) from exc
+
     def next(self, t: datetime, *, inclusive: bool = False) -> datetime | None:
         """The first tick after `t`, or at `t` when inclusive, or None on exhaustion."""
         # Walk local dates. Sort after UTC conversion since a spring gap can move a
@@ -268,17 +329,20 @@ class JobTimer:
             "no scheduler occurrence within a year (unreachable: validated block)"
         )
 
-    def count(self, lo: datetime, hi: datetime) -> tuple[int, datetime | None, datetime | None]:
-        """The number, first and last of the distinct ticks in (lo, hi]."""
+    def count(
+        self, lo: datetime, hi: datetime, *, inclusive: bool = False
+    ) -> tuple[int, datetime | None, datetime | None]:
+        """Return the count, first and last of the distinct ticks through `hi`."""
         first = last = None
         count = 0
-        while lo < hi:
-            tick = self.next(lo)
+        while lo < hi or (inclusive and lo == hi):
+            tick = self.next(lo, inclusive=inclusive)
             if tick is None or tick > hi:
                 break
             first = first or tick
             last = lo = tick
             count += 1
+            inclusive = False
         return count, first, last
 
     def _span(self, anchor: date) -> int:

@@ -23,6 +23,8 @@ from textual import events
 from textual.widgets import Input, Static
 
 from dsl41.display_time import format_local_at
+from dsl41.oracle_state import Event
+from dsl41.runner_adapters import LocalCommandAdapter
 from dsl41.runner_control import ControlClientError
 from dsl41.runner_tui import (
     ConfirmScreen,
@@ -503,10 +505,10 @@ class _Client:
 
 
 @contextlib.asynccontextmanager
-async def _pane_app(short_root, text: str, order: list[str]):
+async def _pane_app(short_root, text: str, order: list[str], *, adapter=None):
     """The real app over `text` on a real engine and socket, the table focused, the poll
     stopped and no journal wake-ups."""
-    engine, server, loop_task = await _serve(short_root / "run", text)
+    engine, server, loop_task = await _serve(short_root / "run", text, adapter=adapter)
     try:
         app = RunnerApp(server.path)
 
@@ -598,6 +600,96 @@ async def _enter_held(pilot, app: RunnerApp, client: _Client, target: str) -> No
     await pilot.press("enter")
     await _wait_for_ui(pilot, lambda: client.waiting("status") == 1)
     assert app._hop is not None and app._hop.target == target and app._selected == target
+
+
+def test_pilot_explain_shows_fault_separately_from_the_run_status(short_root, monkeypatch) -> None:
+    from dsl41.oracle import Oracle
+
+    condition = Oracle._cond_true
+
+    def checked_condition(self, cond, job):
+        if job == "d_halted":
+            raise KeyError("condition unavailable")
+        return condition(self, cond, job)
+
+    monkeypatch.setattr(Oracle, "_cond_true", checked_condition)
+    text = "".join(
+        f"insert_job: {job}\njob_type: c\ncommand: {command}\nmachine: localhost\n\n"
+        for job, command in (
+            ("a_stopped", "true"),
+            ("b_live", "exec /bin/sleep 30"),
+            ("c_dormant", "true"),
+        )
+    )
+    text += "insert_job: d_halted\njob_type: c\ncommand: true\nmachine: localhost\ncondition: s(c_dormant)\n"
+    jobs = ["a_stopped", "b_live", "c_dormant", "d_halted"]
+    cause = "extended calendar 'workdays' found no valid day within a year"
+
+    async def scenario():
+        async with _pane_app(
+            short_root, text, jobs, adapter=LocalCommandAdapter(grace_seconds=1)
+        ) as (app, pilot, table, server, client):
+            # Supply the optional schedule facts on the existing explain replies.
+            # The status rows and the live wrapper are from the real engine.
+            client.crafted["a_stopped"] = lambda: _reply(
+                job="a_stopped",
+                attempt=None,
+                disposition="halted",
+                schedule_halt={"site": {"operation": "rearm"}, "cause": cause},
+            )
+            client.crafted["b_live"] = lambda: _reply(
+                job="b_live",
+                attempt=None,
+                disposition="running",
+                schedule_halt={"site": {"operation": "probe"}, "cause": cause},
+            )
+            client.crafted["c_dormant"] = lambda: _reply(
+                job="c_dormant",
+                disposition="ignored",
+                wake=[{"kind": "tick", "text": "none scheduled", "at": None}],
+            )
+            engine = server.engine
+            engine.inject(
+                Event(at=engine.clock.now(), kind="STARTJOB", payload={"job": "d_halted"})
+            )
+            engine.inject(
+                Event(
+                    at=engine.clock.now(),
+                    kind="STATUS",
+                    payload={"job": "a_stopped", "status": "SUCCESS"},
+                )
+            )
+            engine.inject(
+                Event(at=engine.clock.now(), kind="FORCE_STARTJOB", payload={"job": "b_live"})
+            )
+            await _wait_for_ui(
+                pilot, lambda: (short_root / "run/runs/b_live.1/1/spawn.json").is_file()
+            )
+            app._poll()
+            await _pick(pilot, app, "b_live")
+            await _wait_for_ui(
+                pilot, lambda: "RUNNING with an unresolved schedule fault" in _pane_text(app)
+            )
+            assert "Schedule fault for b_live during probe" in _pane_text(app)
+            assert cause in _pane_text(app)
+            await pilot.press("up")
+            await _wait_for_ui(
+                pilot, lambda: "SUCCESS with an unresolved schedule fault" in _pane_text(app)
+            )
+            assert "Schedule fault for a_stopped during rearm" in _pane_text(app)
+            assert cause in _pane_text(app)
+            assert "None: halted" not in _pane_text(app)
+            await pilot.press("down", "down")
+            await _wait_for_ui(pilot, lambda: "no scheduled tick" in _pane_text(app))
+            assert "schedule fault" not in _pane_text(app).lower()
+            await pilot.press("down")
+            await _wait_for_ui(
+                pilot,
+                lambda: "Start decision fault for d_halted during condition" in _pane_text(app),
+            )
+            assert "s(c_dormant) (not evaluated)" in _pane_text(app)
+
+    asyncio.run(scenario())
 
 
 def test_pilot_dl535_a_hop_unfolds_two_boxes_selects_the_job_on_screen_and_h_holds_it(

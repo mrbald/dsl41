@@ -52,8 +52,10 @@ from dsl41.oracle_state import GLOBAL_DELETE, Event, seeded_status
 from dsl41.runner import Engine
 from dsl41.runner_adapters import FakeAdapter
 from dsl41.runner_clock import EngineError, VirtualClock, ZeroDelayCycleError
-from dsl41.runner_scheduler import Scheduler
-from dsl41.semantics import DEFAULTS, SemanticSwitches, iced_atom_truth
+from dsl41.job_schedule import capture_specs
+from dsl41.job_timer import JobTimer, JobTimerError
+from dsl41.runner_config import RuntimeProfile
+from dsl41.semantics import DEFAULTS, REGISTRY, SemanticSwitches, iced_atom_truth
 
 #: the check-mode scenario event allowlist (DL-184): injected starts carry a +1 budget on their
 #: target, and a scripted STATUS would forge the counts under test
@@ -258,21 +260,21 @@ def scheduled_ticks(
     horizon: datetime,
     reading: Interpretation = Interpretation(),
 ) -> dict[str, int]:
-    """Per-job tick counts in [start, horizon] from a fresh Scheduler and its job timers.
-    Reset includes the start and pop_due includes the horizon. The scheduler queries
-    the successor of each counted tick, including one at the horizon."""
-    sched = Scheduler(
-        catalog,
-        start=start,
-        default_tz=reading.default_tz,
-        tz_aliases=reading.tz_aliases,
-        semantics=reading.semantics,
-    )
-    counts: dict[str, int] = {}
-    for ev in sched.pop_due(horizon):
-        job = str(ev.payload["job"])
-        counts[job] = counts.get(job, 0) + 1
-    return counts
+    """Count detached recurrences across the inclusive rehearsal interval (DL-591)."""
+    try:
+        specs = capture_specs(
+            catalog,
+            default_tz=reading.default_tz,
+            tz_aliases=reading.tz_aliases,
+            semantics=reading.semantics or DEFAULTS,
+        )
+        return {
+            job: count
+            for job, spec in specs.items()
+            if (count := JobTimer(spec).count(start, horizon, inclusive=True)[0])
+        }
+    except JobTimerError as exc:
+        raise EngineError(str(exc)) from exc.__cause__
 
 
 def scenario_budgets(events: Iterable[Event]) -> tuple[dict[str, int], dict[str, int]]:
@@ -1203,17 +1205,14 @@ def play_once(
     (DL-184). A ZeroDelayCycleError is caught and returned on the result -- the check's own
     finding; every other EngineError propagates as the shell failure it is."""
     clock = VirtualClock(start)
-    scheduler = Scheduler(
-        catalog,
-        start=start,
-        default_tz=reading.default_tz,
-        tz_aliases=reading.tz_aliases,
-        semantics=reading.semantics,
+    switches = reading.semantics or DEFAULTS
+    profile = RuntimeProfile(
+        default_tz=reading.default_tz or "UTC",
+        tz_aliases=dict(reading.tz_aliases or {}),
+        semantics={name: switches.value(name) for name in REGISTRY},
     )
     adapters = {"CMD": adapter, "FW": adapter}
-    engine = Engine(
-        catalog, clock=clock, adapters=adapters, scheduler=scheduler, semantics=reading.semantics
-    )
+    engine = Engine(catalog, clock=clock, adapters=adapters, profile=profile, enable_schedules=True)
     before = {name: engine.oracle.store.runtime(name).run_number for name in catalog.jobs}
     for ev in events:
         engine.inject(ev, source="control")

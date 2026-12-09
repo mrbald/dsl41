@@ -12,6 +12,22 @@ from typing import Any, Final, Literal, Protocol
 
 from dsl41.state_machine import Context, Effects, StatechartError
 
+type StartVerdict = Literal[
+    "refused",
+    "ignored",
+    "arm",
+    "bounded",
+    "settle_first",
+    "bypass",
+    "on_held",
+    "queue",
+    "admit",
+    "skip",
+    "skip_member",
+    "skip_inactive_member",
+]
+
+
 # ---- events
 
 #: The oracle's inputs that move a job row.
@@ -195,6 +211,8 @@ class StartAttempt(Protocol):
     @property
     def dated(self) -> bool: ...
     @property
+    def halted(self) -> bool: ...
+    @property
     def armed(self) -> bool: ...
     @property
     def box(self) -> BoxGate: ...
@@ -235,6 +253,8 @@ class Readmission(Protocol):
     def box(self) -> Literal["none", "running", "idle"]: ...
     @property
     def keep_stopped(self) -> bool: ...
+    @property
+    def halted(self) -> bool: ...
     @property
     def admissible(self) -> bool: ...
     @property

@@ -54,12 +54,21 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from dsl41.canon import CanonError, canonical_bytes, decode, hash_over, is_wire_int, naive_utc
-from dsl41.engine_charts import UPDATE_STOP
+from dsl41.engine_charts import ORACLE_KILL, UPDATE_STOP
 from dsl41.oracle import Oracle, update_seeds, update_wakes
-from dsl41.oracle_state import CarriedRows, Event, TraceEntry, check_carried_rows
+from dsl41.job_schedule import ScheduleResume, ScheduleSettlement, fault_payload, read_faults
+from dsl41.oracle_state import (
+    LIVE_OR_QUEUED,
+    CarriedRows,
+    Event,
+    ProtectedRun,
+    RuntimeState,
+    TraceEntry,
+    check_carried_rows,
+)
 from dsl41.runner_admission import (
     RUN_NUMBER_END,
     RUN_NUMBER_MIN,
@@ -67,6 +76,7 @@ from dsl41.runner_admission import (
     Attempt,
     DecisionIndex,
     Frontiers,
+    OwedTerminal,
     TimeHalfStop,
     apply_attempt,
     describe_input,
@@ -147,11 +157,17 @@ ENGINE_EVENTS: Final[frozenset[str]] = frozenset(
         "shutdown_during_startup",
         "drain_interrupted",
         "snapshot",
+        "attempt_stop_accepted",
     }
 )
 
 #: The `config` record's events: an update's `intent` while it stops, and an applied rev.
 CONFIG_EVENTS: Final[frozenset[str]] = frozenset({"intent", "applied"})
+
+
+class StopProjectionError(ValueError):
+    """An authentic stop receipt required by replay disagrees with its ledger."""
+
 
 #: The keys of the wire's `segment` record (control-protocol ss5), which an `applied` record
 #: carries beside the application it describes.
@@ -187,7 +203,7 @@ UNWRITTEN_REMEDY: Final = (
 
 def check_dispatch(body: Mapping[str, Any]) -> None:
     """Require the durable invocation and literal paths of state version 28 (DL-447)."""
-    from dsl41.runner_environment import NAME, STREAM_ATTRIBUTES, GENERATED_NAMES, INSTANCE_NAMES
+    from dsl41.runner_environment import GENERATED_NAMES, INSTANCE_NAMES, NAME, STREAM_ATTRIBUTES
 
     try:
         for key in ("first_dispatch_seq", "run_number", "ordinal", "rev"):
@@ -341,6 +357,12 @@ def check_intent(intent: Mapping[str, Any]) -> None:
             raise ValueError(f"{where}.attempt {attempt!r} is outside the ss11a uuid4 grammar")
         if not isinstance(entry.get("cause"), (str, type(None))):
             raise ValueError(f"{where}.cause is {entry.get('cause')!r}, not text")
+        if "protects_stop" in entry and (
+            entry["protects_stop"] is not True
+            or attempt is None
+            or entry.get("cause") != UPDATE_STOP
+        ):
+            raise ValueError(f"{where}.protects_stop must name a first observed update stop")
     held = intent.get("filter", [])
     if not isinstance(held, list) or not all(isinstance(name, str) for name in held):
         raise ValueError(f"config intent filter is {held!r}, not a list of job names")
@@ -388,6 +410,14 @@ def check_plan(body: Mapping[str, Any]) -> None:
         evidence = body["evidence"]
         if not isinstance(evidence, dict) or evidence.get("kind") not in OUTCOMES:
             raise EngineError(f"follow_up plan evidence {evidence!r} names no interruption kind")
+    if "stop_cause" in body and body["stop_cause"] not in (ORACLE_KILL, UPDATE_STOP):
+        raise ValueError("follow_up plan stop_cause does not name an accepted first stop")
+    if "time_before_terminal" in body:
+        if plan not in ("complete", "hold") or "stop_cause" in body:
+            raise ValueError(
+                "follow_up time_before_terminal requires a terminal plan without a first stop"
+            )
+        _naive(body["time_before_terminal"], "time_before_terminal")
     for step in steps:
         _check_step(step, STEP_OF_PLAN[plan], body.get("job"), body.get("run_number"))
 
@@ -461,14 +491,54 @@ def check_restart_boxes(intent: Mapping[str, Any]) -> None:
     raise EngineError("config intent restart_boxes must be a sorted list of unique names (DL-489)")
 
 
+def _check_drop(body: Mapping[str, Any]) -> None:
+    """The wire record of an input refused before admission (DL-89, DL-585)."""
+    _naive(body.get("at"), "drop at")
+    kind, payload, reason = body.get("kind"), body.get("payload"), body.get("reason")
+    if not isinstance(kind, str) or not kind:
+        raise ValueError("drop kind must be nonempty text")
+    if not isinstance(payload, Mapping):
+        raise ValueError("drop payload must be an object")
+    if not isinstance(reason, str):
+        raise ValueError("drop reason must be text")
+    if kind == "STARTJOB" and not (isinstance(job := payload.get("job"), str) and job):
+        raise ValueError("STARTJOB drop must name its job")
+
+
 def check_record(record: Record) -> None:
     """Refuse, by name, a record this binary does not know: a kind outside `KINDS`, an engine
     event outside `ENGINE_EVENTS`, an outcome outside `OUTCOMES`, a plan outside `PLANS`
     (protocol-evolution: an unknown kind refuses by name). The writer checks before the append
     and every reader before it acts on the record."""
     kind, body = record.kind, record.payload
+    if kind == "drop":
+        _check_drop(body)
     if kind == "config" and body.get("event") == "intent":
         check_restart_boxes(body)
+    if kind == "engine" and body.get("event") == "attempt_stop_accepted":
+        job, run, attempt = body.get("job"), body.get("run_number"), body.get("attempt")
+        if (
+            not isinstance(job, str)
+            or not job
+            or not is_wire_int(run)
+            or run < 1
+            or not is_wire_int(body.get("input_index"))
+            or body["input_index"] < 1
+            or not isinstance(attempt, str)
+            or not is_valid_run_id(attempt)
+            or body.get("cause") != ORACLE_KILL
+        ):
+            raise ValueError("invalid accepted stop identity")
+        signals = body.get("signals")
+        if signals is not None:
+            fresh_event(
+                Event(
+                    at=record.at_utc, kind="KILLJOB", payload={"job": job, "kill_signals": signals}
+                )
+            )
+    if kind == "decision" or (kind == "config" and body.get("event") == "applied"):
+        if "schedule_halts" in body or "schedule_faults" in body:
+            read_faults(body)
     if kind == "dispatch":
         check_dispatch(body)
     if kind == "follow_up" and body.get("event") == "plan":
@@ -795,6 +865,17 @@ def _project(record: Record) -> dict[str, Any] | None:
             "code": body.get("code"),
             "revisions": body.get("revisions") or {},
             "legacy_batch": False,
+            **{
+                key: body[key]
+                for key in (
+                    "schedule_settlements",
+                    "schedule_halts",
+                    "schedule_faults",
+                    "schedule_release",
+                    "stop_noop",
+                )
+                if key in body
+            },
         }
     if kind == "dispatch":
         wire = {
@@ -811,17 +892,86 @@ def _project(record: Record) -> dict[str, Any] | None:
         return wire
     if kind in ("drop", "preflight"):
         return {"rec": kind, **body}
+    if kind == "config" and body.get("event") == "intent" and isinstance(body.get("stop"), list):
+        owners = [
+            _stop_fact(entry, phase="stopping", cause=entry["cause"])
+            for entry in body["stop"]
+            if entry.get("protects_stop")
+        ]
+        if owners:
+            return _stop_projection(owners, waiting=True)
+    if (
+        kind == "follow_up"
+        and body.get("event") == "plan"
+        and body.get("plan") in ("rerun", "none")
+        and (cause := body.get("stop_cause")) is not None
+    ):
+        return _stop_projection([_stop_fact(body, phase="terminal", cause=cause)], waiting=False)
     if kind == "config" and body.get("event") == "applied":
         # the segment's own keys: an update's application details stay in the store, but for the
         # attempts it owes and the globals it sets, which a replay of the segment makes (DL-564,
         # DL-579)
         segment: dict[str, Any] = {"rec": "segment"}
         segment |= {key: body[key] for key in SEGMENT_KEYS if key in body}
+        for key in (
+            "schedule_revisions",
+            "schedule_settlements",
+            "schedule_halts",
+            "schedule_faults",
+        ):
+            if key in body:
+                segment[key] = body[key]
         for key in ("woken", "seeded"):
             if body.get(key):
                 segment[key] = list(body[key])
         return segment
     return None
+
+
+def _stop_fact(
+    body: Mapping[str, Any], *, phase: Literal["stopping", "terminal"], cause: str | None
+) -> ProtectedRun:
+    return ProtectedRun(
+        job=body["job"],
+        run_number=body["run_number"],
+        attempt=body["attempt"],
+        phase=phase,
+        stop_cause=cause,
+    )
+
+
+def _stop_projection(owners: Sequence[ProtectedRun], *, waiting: bool) -> dict[str, Any]:
+    return {
+        "rec": "job_stop",
+        "waiting": waiting,
+        "owners": [owner.model_dump(mode="json") for owner in owners],
+    }
+
+
+def _read_stop_projection(record: Mapping[str, Any]) -> tuple[tuple[ProtectedRun, ...], bool]:
+    waiting = record["waiting"]
+    owners = tuple(ProtectedRun.model_validate(value) for value in record["owners"])
+    if type(waiting) is not bool or any(
+        fact.stop_cause is None or fact.phase != ("stopping" if waiting else "terminal")
+        for fact in owners
+    ):
+        raise ValueError("job stop projection disagrees with its first-stop facts")
+    return owners, waiting
+
+
+def _project_stop_owners(
+    oracle: Oracle, owners: Iterable[ProtectedRun], affected: Iterable[ProtectedRun]
+) -> None:
+    store = oracle.store
+    matching = {
+        fact.job
+        for fact in affected
+        if (row := store.job.get(fact.job)) is not None and row.run_number == fact.run_number
+    }
+    if matching:
+        store.begin_input()
+        store.project_stop_eligibility(owners, affected=matching)
+        store.commit_input()
 
 
 def _wire_size(wire: Mapping[str, Any]) -> int:
@@ -855,6 +1005,9 @@ def _check_replay(record: Record, wire: dict[str, Any] | None, inputs: dict[Any,
             )
     elif wire is not None and rec == "dispatch":
         dispatched_runs([wire])
+    elif record.kind == "engine" and body.get("event") == "attempt_stop_accepted":
+        if body["input_index"] not in inputs:
+            raise ValueError("accepted stop follows no input of that index in its transaction")
     elif wire is not None and rec == "segment":
         int(wire["rev"])
         datetime.fromisoformat(wire["at"])
@@ -898,6 +1051,28 @@ class OpenAttempt:
     #: records; the restart adopts the attempt with it (DL-426)
     stop: str | None = None
     dispatch: dict[str, Any] = field(default_factory=dict)
+    protects_stop: bool = False
+
+
+def accepted_stop_record(
+    attempt: OpenAttempt, signals: tuple[int, ...] | None, at: datetime, index: int
+) -> Record:
+    return Record(
+        at,
+        "engine",
+        None,
+        None,
+        {
+            "event": "attempt_stop_accepted",
+            "at": at.isoformat(),
+            "job": attempt.job,
+            "run_number": attempt.run_number,
+            "attempt": attempt.attempt,
+            "input_index": index,
+            "cause": ORACLE_KILL,
+            "signals": None if signals is None else list(signals),
+        },
+    )
 
 
 @dataclass(frozen=True)
@@ -938,6 +1113,14 @@ class OpenPlan:
     #: the end its `outcome` record holds (the wrapper's, or the completion's instant), which a
     #: restart stamps the plan's steps with; None when the outcome holds none
     ended: str | None = None
+    stop_cause: str | None = None
+    time_before_terminal: str | None = None
+
+    def terminal(self) -> OwedTerminal:
+        payload = dict(self.steps[0]["payload"])
+        if self.ended is not None:
+            payload["ended_at"] = self.ended
+        return OwedTerminal(attempt=self.attempt, seq=self.seq, payload=payload)
 
 
 def _open_plan(seq: int, body: Mapping[str, Any], ended: object) -> OpenPlan:
@@ -954,7 +1137,52 @@ def _open_plan(seq: int, body: Mapping[str, Any], ended: object) -> OpenPlan:
         raise ValueError(f"plan run_number is {run_number!r}, not an integer from 1")
     end = None if ended is None else _naive(ended, "plan ended")
     steps = [dict(step) for step in body["steps"]]
-    return OpenPlan(seq, attempt, job, run_number, str(body["plan"]), steps, ended=end)
+    before = body.get("time_before_terminal")
+    return OpenPlan(
+        seq,
+        attempt,
+        job,
+        run_number,
+        str(body["plan"]),
+        steps,
+        ended=end,
+        stop_cause=body.get("stop_cause"),
+        time_before_terminal=None if before is None else _naive(before, "time_before_terminal"),
+    )
+
+
+def _protected_runs(
+    attempts: Iterable[OpenAttempt],
+    plans: Iterable[OpenPlan],
+) -> tuple[ProtectedRun, ...]:
+    stopping = (
+        ProtectedRun(
+            job=a.job,
+            run_number=a.run_number,
+            attempt=a.attempt,
+            phase="stopping",
+            stop_cause=a.stop if a.protects_stop else None,
+        )
+        for a in attempts
+        if a.stop is not None
+    )
+    terminal = (
+        ProtectedRun(
+            job=p.job,
+            run_number=p.run_number,
+            attempt=p.attempt,
+            phase="terminal",
+            stop_cause=p.stop_cause,
+            time_before_terminal=(
+                datetime.fromisoformat(p.time_before_terminal)
+                if p.time_before_terminal is not None
+                else None
+            ),
+        )
+        for p in plans
+        if p.plan in ("complete", "hold")
+    )
+    return tuple(sorted((*terminal, *stopping), key=lambda fact: (fact.job, fact.run_number)))
 
 
 class OpenTable:
@@ -968,11 +1196,14 @@ class OpenTable:
         self.dispatches: dict[str, dict[str, Any]] = {}
         self.pending: dict[int, PendingDispatch] = {}
         self.plans: dict[str, OpenPlan] = {}
+        #: Applied changes that still affect an open watch after the v29 journal cut (DL-594).
+        self.watch_changes: dict[str, int] = {}
         #: the update in STOPPING: its `config intent` record's body with the record's seq, until
         #: a `config applied` names its token (the restart resumes it); None when no update stops
         self.update: dict[str, Any] | None = None
         #: the end of the outcome just noted, which the plan committed with it carries
         self._ended: dict[str, str | None] = {}
+        self._ended_owner: OpenAttempt | None = None
 
     def note(self, seq: int, record: Record) -> None:
         """Fold one record at `seq`, after its check: staged, then installed (DL-584)."""
@@ -991,6 +1222,32 @@ class OpenTable:
             seqs.append(int(self.update["seq"]))
         return min(seqs, default=None)
 
+    def protected_runs(self) -> tuple[ProtectedRun, ...]:
+        return _protected_runs(self.attempts.values(), self.plans.values())
+
+    def terminal_for(self, job: str, run: int) -> OwedTerminal | None:
+        candidates = [
+            plan
+            for plan in self.plans.values()
+            if (plan.job, plan.run_number) == (job, run) and plan.plan in ("complete", "hold")
+        ]
+        if len(candidates) > 1:
+            raise StatechartError(f"{job}.{run}: multiple unfinished terminal steps")
+        return candidates[0].terminal() if candidates else None
+
+    def _stop_owner_hash(self) -> str | None:
+        attempts = [
+            (a.attempt, a.job, a.run_number, a.stop)
+            for a in self.attempts.values()
+            if a.protects_stop
+        ]
+        plans = [
+            (p.attempt, p.job, p.run_number, p.plan, p.stop_cause, p.time_before_terminal)
+            for p in self.plans.values()
+            if p.stop_cause is not None or p.time_before_terminal
+        ]
+        return hash_over([sorted(attempts), sorted(plans)]) if attempts or plans else None
+
     def to_payload(self) -> dict[str, Any]:
         """The table as the snapshot holds it: three lists, each in seq order."""
         body = {
@@ -1008,6 +1265,7 @@ class OpenTable:
                     "after": a.after,
                     "stop": a.stop,
                     "dispatch": dict(a.dispatch),
+                    **({"protects_stop": True} if a.protects_stop else {}),
                 }
                 for a in sorted(self.attempts.values(), key=lambda a: a.seq)
             ],
@@ -1030,6 +1288,12 @@ class OpenTable:
                     "steps": [dict(step) for step in p.steps],
                     "done": [[step, seq] for step, seq in sorted(p.done.items())],
                     "ended": p.ended,
+                    **({"stop_cause": p.stop_cause} if p.stop_cause is not None else {}),
+                    **(
+                        {"time_before_terminal": p.time_before_terminal}
+                        if p.time_before_terminal is not None
+                        else {}
+                    ),
                 }
                 for p in sorted(self.plans.values(), key=lambda p: p.seq)
             ],
@@ -1042,6 +1306,15 @@ class OpenTable:
                 ],
             }
         )
+        if (stop_owner_hash := self._stop_owner_hash()) is not None:
+            body["stop_owner_hash"] = stop_owner_hash
+        watch_changes = {
+            attempt.job: last
+            for attempt in self.attempts.values()
+            if (last := self.watch_changes.get(attempt.job, 0)) > attempt.seq
+        }
+        if watch_changes:
+            body["watch_changes"] = watch_changes
         return body
 
     @classmethod
@@ -1081,6 +1354,11 @@ class OpenTable:
                 )
             ):
                 raise ValueError("snapshot attempt disagrees with its dispatch")
+            protected = a.get("protects_stop", False)
+            if type(protected) is not bool or (
+                protected and a.get("stop") not in (ORACLE_KILL, UPDATE_STOP)
+            ):
+                raise ValueError("snapshot attempt protects_stop names no accepted first stop")
             latest = table.dispatches[a["job"]]
             if (
                 latest["run_number"] == a["run_number"]
@@ -1099,6 +1377,7 @@ class OpenTable:
                 after=a.get("after"),
                 stop=a.get("stop"),
                 dispatch=dict(body),
+                protects_stop=protected,
             )
         for p in payload.get("pending") or ():
             table.pending[p["seq"]] = _pending(
@@ -1109,6 +1388,16 @@ class OpenTable:
             plan = _open_plan(p["seq"], p, p.get("ended"))
             plan.done = {int(step): seq for step, seq in p["done"]}
             table.plans[plan.attempt] = plan
+        changes = payload.get("watch_changes", {})
+        if not isinstance(changes, dict) or any(
+            not is_wire_int(seq)
+            or not any(a.job == job and a.seq < seq for a in table.attempts.values())
+            for job, seq in changes.items()
+        ):
+            raise ValueError("snapshot watch change names no earlier open attempt")
+        table.watch_changes = dict(changes)
+        if payload.get("stop_owner_hash") != table._stop_owner_hash():
+            raise ValueError("snapshot first stop owner hash disagrees with its open work")
         return table
 
 
@@ -1125,6 +1414,18 @@ class _Staged[K, V]:
 
     def get(self, key: K) -> V | None:
         return self._latest[key] if key in self._latest else self._table.get(key)
+
+    def values(self) -> Iterator[V]:
+        for key in self._table.keys() | self._latest.keys():
+            if (value := self.get(key)) is not None:
+                yield value
+
+    def changed_values(self) -> Iterator[V]:
+        for key, after in self._latest.items():
+            if (before := self._table.get(key)) is not None:
+                yield before
+            if after is not None:
+                yield after
 
     def __setitem__(self, key: K, value: V | None) -> None:
         self._latest[key] = value
@@ -1148,24 +1449,51 @@ class _OpenStage:
 
     def __init__(self, table: OpenTable) -> None:
         self.table = table
+        self._omitted_terminal: dict[str, tuple[str, int]] = {}
         self.attempts = _Staged(table.attempts)
         self.dispatches = _Staged(table.dispatches)
         self.pending = _Staged(table.pending)
         self.plans = _Staged(table.plans)
         self.update = table.update
         self._ended = table._ended
+        self._ended_owner = table._ended_owner
+        self._terminal_payment: tuple[int, str] | None = None
+        self._required_payment: tuple[int, str] | None = None
+
+    def check_terminal_payment(self) -> None:
+        if self._required_payment is not None:
+            seq, attempt = self._required_payment
+            raise StopProjectionError(
+                f"input record at seq {seq} omitted terminal payment for {attempt}"
+            )
+
+    def check_stop_eligibility(self, oracle: Oracle) -> None:
+        affected = {
+            attempt.job for attempt in self.attempts.changed_values() if attempt.protects_stop
+        }
+        affected.update(
+            plan.job for plan in self.plans.changed_values() if plan.stop_cause is not None
+        )
+        rows = {job: row for job in affected if (row := oracle.store.job.get(job)) is not None}
+        if rows:
+            RuntimeState.check_stop_eligibility(
+                rows, _protected_runs(self.attempts.values(), self.plans.values())
+            )
 
     def install(self) -> None:
         for staged in (self.attempts, self.dispatches, self.pending, self.plans):
             staged.install()
         self.table.update = self.update
         self.table._ended = self._ended
+        self.table._ended_owner = self._ended_owner
 
     def fold(self, seq: int, record: Record) -> None:
         """The record at `seq`, whose check has passed, folded over what the records before it
         left."""
         body = record.payload
-        if record.kind == "dispatch":
+        if record.kind == "input":
+            self._check_input_work(seq, body)
+        elif record.kind == "dispatch":
             _check_dispatch_seq(body, seq, self.dispatches.get(body["job"]), history=False)
             self.dispatches[str(body["job"])] = {**body, "seq": seq}
             attempt = OpenAttempt(
@@ -1185,8 +1513,18 @@ class _OpenStage:
                 self.pending.discard(body["discharges"])
         elif record.kind == "outcome":
             attempt_id = str(body["attempt"])
+            self._ended_owner = self.attempts.get(attempt_id)
             self.attempts.discard(attempt_id)
             self._ended = {attempt_id: outcome_end(body)}
+        elif record.kind == "engine" and body.get("event") == "attempt_stop_accepted":
+            held = self.attempts.get(body["attempt"])
+            if held is None:
+                raise ValueError("accepted stop has no open attempt")
+            if (held.job, held.run_number) != (body["job"], body["run_number"]):
+                raise ValueError("accepted stop disagrees with its open attempt")
+            if held.stop is not None:
+                raise ValueError("attempt already has an accepted first stop")
+            self.attempts[held.attempt] = replace(held, stop=ORACLE_KILL, protects_stop=True)
         elif record.kind == "engine" and body.get("event") in _STOP_RECORDS:
             self._note_stops(body)
         elif record.kind == "dispatch_pending":
@@ -1201,6 +1539,81 @@ class _OpenStage:
         elif record.kind == "config":
             self._note_config(seq, body)
 
+    def omit_damaged_terminal_source(self, record: Record) -> None:
+        """An offline diagnostic can still honor an admitted protection for this dispatch."""
+        body = record.payload
+        if record.kind != "outcome" and not (
+            record.kind == "follow_up" and body.get("event") == "plan"
+        ):
+            return
+        job, run, attempt = body.get("job"), body.get("run_number"), body.get("attempt")
+        if not isinstance(job, str) or not is_wire_int(run) or not isinstance(attempt, str):
+            return
+        dispatch = self.dispatches.get(job)
+        if dispatch is not None and (dispatch["run_number"], dispatch["attempt"]) == (run, attempt):
+            self._omitted_terminal[attempt] = (job, run)
+
+    def _check_input_work(self, seq: int, body: Mapping[str, Any]) -> None:
+        self.check_terminal_payment()
+        self._terminal_payment = None
+        facts = tuple(ProtectedRun.model_validate(raw) for raw in body.get("protected_runs", ()))
+        for fact in facts:
+            if fact.phase == "terminal":
+                plan = self.plans.get(fact.attempt)
+                if plan is None:
+                    identity = self._omitted_terminal.get(fact.attempt)
+                    valid = identity is not None
+                else:
+                    identity = (plan.job, plan.run_number)
+                    valid = plan.plan in ("complete", "hold")
+                    valid &= fact.stop_cause == plan.stop_cause
+                    before = fact.time_before_terminal
+                    valid &= (
+                        None if before is None else before.isoformat()
+                    ) == plan.time_before_terminal
+            else:
+                attempt = self.attempts.get(fact.attempt)
+                valid = attempt is not None and attempt.stop is not None
+                identity = None if attempt is None else (attempt.job, attempt.run_number)
+                if attempt is not None:
+                    valid &= fact.stop_cause == (attempt.stop if attempt.protects_stop else None)
+                    valid &= fact.time_before_terminal is None
+            if not valid or identity != (fact.job, fact.run_number):
+                raise StopProjectionError("protected run disagrees with its open attempt work")
+        committed = {a.attempt for a in self.attempts.values() if a.protects_stop}
+        committed.update(
+            p.attempt
+            for p in self.plans.values()
+            if (p.stop_cause is not None or p.time_before_terminal is not None)
+            and p.plan in ("complete", "hold")
+        )
+        if committed - {
+            fact.attempt
+            for fact in facts
+            if fact.stop_cause is not None or fact.time_before_terminal is not None
+        }:
+            raise StopProjectionError(
+                "input omits an accepted first stop or terminal ordering owner"
+            )
+        if (raw := body.get("clear_terminal")) is not None:
+            terminal = OwedTerminal.model_validate(raw)
+            plan = self.plans.get(terminal.attempt)
+            if plan is None or plan.plan not in ("complete", "hold") or terminal != plan.terminal():
+                raise ValueError("clear terminal step disagrees with its exact open plan")
+            self._terminal_payment = (seq, terminal.attempt)
+        if (payment := body.get("terminal_step")) is not None:
+            terminal = OwedTerminal.model_validate(payment)
+            plan = self.plans.get(terminal.attempt)
+            if (
+                plan is None
+                or plan.stop_cause is None
+                or plan.plan not in ("complete", "hold")
+                or terminal != plan.terminal()
+            ):
+                raise StopProjectionError("terminal payment disagrees with its exact open plan")
+            self._terminal_payment = (seq, terminal.attempt)
+            self._required_payment = self._terminal_payment
+
     def _note_config(self, seq: int, body: Mapping[str, Any]) -> None:
         """An update's intent opens it and gives each attempt it stops the cause of its first
         stop, as the intent names it (`update_stop` unless the attempt took another first), to
@@ -1209,9 +1622,16 @@ class _OpenStage:
             self.update = {**body, "seq": seq}
             for entry in body.get("stop") or ():
                 held = self.attempts.get(str(entry.get("attempt")))
+                protects = entry.get("protects_stop", False)
+                if protects and (
+                    held is None
+                    or held.stop is not None
+                    or (held.job, held.run_number) != (entry["job"], entry["run_number"])
+                ):
+                    raise StopProjectionError("config first stop does not match the open attempt")
                 if held is not None and held.stop is None:
                     cause = str(entry.get("cause") or UPDATE_STOP)
-                    self.attempts[held.attempt] = replace(held, stop=cause)
+                    self.attempts[held.attempt] = replace(held, stop=cause, protects_stop=protects)
         elif self.update is not None and body.get("token") == self.update.get("token"):
             self.update = None
 
@@ -1227,15 +1647,39 @@ class _OpenStage:
             stops = {a: stops.get(a, "engine_stop") for a in unsettled}
         for run_id, cause in stops.items():
             held = self.attempts.get(run_id)
+            if held is not None and held.protects_stop and cause != held.stop:
+                raise StopProjectionError("lifecycle stop changes the accepted first stop cause")
             if held is not None and (held.stop is None or not draining):
                 self.attempts[run_id] = replace(held, stop=str(cause))
 
     def _note_follow_up(self, seq: int, body: Mapping[str, Any]) -> None:
         attempt = str(body["attempt"])
         if body.get("event") == "plan":
+            if self.plans.get(attempt) is not None:
+                raise ValueError("follow-up plan is already committed")
+            owner = self._ended_owner
+            expected = (
+                owner.stop
+                if owner is not None and owner.attempt == attempt and owner.protects_stop
+                else None
+            )
+            if body.get("stop_cause") != expected:
+                raise StopProjectionError("follow-up first stop disagrees with its attempt")
+            if expected is not None and (
+                owner is None or (owner.job, owner.run_number) != (body["job"], body["run_number"])
+            ):
+                raise StopProjectionError("follow-up first stop disagrees with its job or run")
             if body.get("steps"):
                 self.plans[attempt] = _open_plan(seq, body, self._ended.get(attempt))
+            self._ended_owner = None
             return
+        plan = self.plans.get(attempt)
+        if plan is not None and plan.stop_cause is not None and plan.plan in ("complete", "hold"):
+            witnessed = (body.get("seq"), attempt)
+            if witnessed != self._terminal_payment:
+                raise StopProjectionError("terminal done mark lacks its authorized input receipt")
+            self._required_payment = None
+            self._terminal_payment = None
         self.plans.discard(attempt)
 
 
@@ -1272,88 +1716,54 @@ def _instant(value: object, field: str) -> datetime | None:
 
 @dataclass
 class Position:
-    """Where the records leave time (ss6, ss7): the last instant they prove the engine reached,
-    and the scheduler's durable frontier with the ticks adjudicated at it.
-
-    `last_at` reads the configuration's opening, each input, dispatch and drop. The scheduler
-    frontier is semantic, not the newest timestamp (PR-25a): the opening, the admitted scheduler
-    ticks, the drops and the time observations. `ticks` are the (job, instant) pairs the records
-    adjudicated at the frontier, which a restart's inclusive re-anchor must not act on again
-    (DL-45, DL-166)."""
+    """The latest durable input, dispatch, drop or configuration instant (DL-493, DL-591)."""
 
     last_at: datetime | None = None
-    frontier: datetime | None = None
-    ticks: set[tuple[str, str]] = field(default_factory=set)
 
     def note(self, record: Record) -> None:
-        """Fold one record: staged, then installed (DL-584)."""
+        """Fold a record (DL-584)."""
         staged = _PositionStage(self)
         staged.fold(record)
         staged.install()
 
     def to_payload(self) -> dict[str, Any]:
-        return {
-            "last_at": None if self.last_at is None else self.last_at.isoformat(),
-            "frontier": None if self.frontier is None else self.frontier.isoformat(),
-            "ticks": [list(tick) for tick in sorted(self.ticks)],
-        }
+        return {"last_at": None if self.last_at is None else self.last_at.isoformat()}
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any]) -> Position:
-        return cls(
-            last_at=_instant(payload.get("last_at"), "position last_at"),
-            frontier=_instant(payload.get("frontier"), "position frontier"),
-            ticks={(str(job), str(at)) for job, at in payload.get("ticks") or ()},
-        )
+        if not isinstance(payload, Mapping) or payload.keys() != {"last_at"}:
+            raise ValueError("position must contain only last_at")
+        value = payload["last_at"]
+        if value is None:
+            return cls()
+        if not isinstance(value, str):
+            raise ValueError(f"position last_at {value!r} is not an ISO 8601 timestamp")
+        stamp = _parsed(value, "position last_at")
+        if stamp.tzinfo is not None:
+            raise ValueError("position last_at must be a naive UTC timestamp")
+        return cls(last_at=stamp)
 
 
 class _PositionStage:
-    """What a batch's records change in a `Position`, staged in order and installed after the
-    commit (DL-584): the two instants, and the ticks at the frontier, which a frontier that
-    moves replaces and a tick at the frontier adds to."""
+    """Stage the observed instant until its records commit (DL-584)."""
 
     def __init__(self, position: Position) -> None:
         self.position = position
         self.last_at = position.last_at
-        self.frontier = position.frontier
-        #: whether the frontier moved: `ticks` then replaces the position's, else adds to them
-        self.moved = False
-        self.ticks: set[tuple[str, str]] = set()
 
     def install(self) -> None:
-        position = self.position
-        position.last_at, position.frontier = self.last_at, self.frontier
-        if self.moved:
-            position.ticks = self.ticks
-        else:
-            position.ticks |= self.ticks
+        self.position.last_at = self.last_at
 
     def fold(self, record: Record) -> None:
-        """The position's one fold, over what the records before it left."""
         body = record.payload
         kind = record.kind
         stamp: datetime | None = None
-        semantic = False
-        if kind == "config" and body.get("event") == "applied":
-            stamp, semantic = _instant(body.get("at"), "at"), True
-        elif kind == "input":
+        if kind == "config" and body.get("event") == "applied" or kind in {"input", "drop"}:
             stamp = _instant(body.get("at"), "at")
-            semantic = body.get("kind") is None or body.get("source") == "scheduler"
-        elif kind == "drop":
-            stamp, semantic = _instant(body.get("at"), "at"), True
         elif kind == "dispatch":
             stamp = _instant(body.get("started_at"), "started_at")
-        if stamp is None:
-            return
-        if self.last_at is None or stamp > self.last_at:
+        if stamp is not None and (self.last_at is None or stamp > self.last_at):
             self.last_at = stamp
-        if not semantic:
-            return
-        if self.frontier is None or stamp > self.frontier:
-            self.frontier, self.moved, self.ticks = stamp, True, set()
-        if stamp == self.frontier and body.get("kind") == "STARTJOB":
-            job = body["payload"]["job"]
-            self.ticks.add((job, stamp.isoformat()))
 
 
 # ---------------------------------------------------------------- the snapshot
@@ -1383,12 +1793,15 @@ def oracle_rows(oracle: Oracle) -> dict[str, Any]:
         globals_=dict(store.globals_),
         timers=tuple(store.timers()),
         timer_seq=store.timer_seq,
+        schedule_seq=store.schedule_seq,
+        schedule_floor=store.schedule_floor,
         consumed=dict(store.consumed),
         enqueue_counter=store.enqueue_counter,
         tombstones=dict(store.tombstones),
         global_tombstones=dict(store.global_tombstones),
         wake_owed=oracle._wake_owed,
         woken=dict(oracle._woken),
+        edited_jobs=dict(oracle._edited_jobs),
         seeded=dict(oracle._seeded),
         ghosts=oracle.ghost_resources(),
         now=oracle._now,
@@ -1396,7 +1809,11 @@ def oracle_rows(oracle: Oracle) -> dict[str, Any]:
     # the owed attempts' key is written only while one is owed, so a snapshot owing none reads
     # on a build that does not know it (DL-564); the deleted globals' key and the owed seeds'
     # likewise (SEM-08, DL-579)
-    empty = {key for key in ("woken", "seeded", "global_tombstones") if not getattr(rows, key)}
+    empty = {
+        key
+        for key in ("woken", "edited_jobs", "seeded", "global_tombstones")
+        if not getattr(rows, key)
+    }
     dumped = _canon_ready(rows.model_dump(exclude=empty or None))
     assert isinstance(dumped, dict)
     return dumped
@@ -1548,13 +1965,42 @@ def decode_snapshot(seq: int, data: bytes, *, where: str, remedy: str = STORED_R
         for key in ("committed_index", "applied_index"):
             if not is_wire_int(front[key]) or front[key] < 0:
                 raise ValueError(f"frontiers.{key} is {front[key]!r}, not an integer of at least 0")
-        check_carried_rows(raw["oracle"])
+        saved = raw["oracle"]
+        check_carried_rows(saved)
+        for key in ("schedule_seq", "schedule_floor"):
+            if key not in saved:
+                raise ValueError(f"missing v30 snapshot oracle.{key}")
+        rows = CarriedRows.model_validate(saved)
+        tokens = set()
+        for name, row in rows.jobs.items():
+            if (halt := row.schedule_halt) is not None and (
+                halt.site.job != name
+                or (rows.schedule_floor is None and halt.site.operation != "decision")
+                or (
+                    halt.site.occurrence is not None
+                    and halt.site.occurrence.token > rows.schedule_seq
+                )
+            ):
+                raise ValueError(f"invalid schedule halt for {name!r}")
+            if row.schedule is None or (pending := row.schedule.pending) is None:
+                continue
+            if (
+                rows.schedule_floor is None
+                or pending.token in tokens
+                or pending.token > rows.schedule_seq
+                or row.status in LIVE_OR_QUEUED
+            ):
+                raise ValueError(f"invalid pending schedule occurrence for {name!r}")
+            tokens.add(pending.token)
         opened = OpenTable.from_payload(raw["open"])
+        RuntimeState.check_stop_eligibility(rows.jobs, opened.protected_runs())
         if any(d["seq"] > seq for d in opened.dispatches.values()):
             raise ValueError("snapshot dispatch lies beyond its sequence")
+        if any(last > seq for last in opened.watch_changes.values()):
+            raise ValueError("snapshot watch change lies beyond its sequence")
         return Snapshot(
             seq=seq,
-            rows=CarriedRows.model_validate(raw["oracle"]),
+            rows=rows,
             frontiers=Frontiers(
                 committed_index=front["committed_index"],
                 applied_index=front["applied_index"],
@@ -1751,9 +2197,22 @@ class OfflineRead:
 
 
 def _replayed(record: Record) -> bool:
-    """Whether a replay reads `record`: an input, a decision, a configuration's application."""
-    return record.kind in ("input", "decision") or (
-        record.kind == "config" and record.payload.get("event") == "applied"
+    """Whether a replay reads the record's state changes."""
+    body = record.payload
+    stop = body.get("stop")
+    return (
+        record.kind in ("input", "decision")
+        or (
+            record.kind == "config"
+            and (
+                body.get("event") == "applied"
+                or (
+                    isinstance(stop, list)
+                    and any(isinstance(item, dict) and "protects_stop" in item for item in stop)
+                )
+            )
+        )
+        or (record.kind == "follow_up" and ("stop_cause" in body or "time_before_terminal" in body))
     )
 
 
@@ -1769,7 +2228,12 @@ def check_seeded(body: Mapping[str, Any], configuration: Configuration) -> None:
 
 
 def read_offline(
-    store: Store, after: int, *, where: str, configs: Configurations | None = None
+    store: Store,
+    after: int,
+    *,
+    where: str,
+    configs: Configurations | None = None,
+    open_table: OpenTable | None = None,
 ) -> OfflineRead:
     """The records after `after` for a replay that starts nothing (`dsl41 journal`, `dsl41
     runs`), each read through the prepare's steps as a restart reads its tail
@@ -1778,7 +2242,8 @@ def read_offline(
     (`StoredStateRefused`): the replay cannot do without them. With `configs`, each
     application's seeded names are checked against its revision (`check_seeded`). Any other
     record that does not read is left out and named, and the read goes on (DL-585)."""
-    prepared = _Prepared(_OpenStage(OpenTable()), _PositionStage(Position()))
+    opened = _tail_open_table(after, open_table, where=where)
+    prepared = _Prepared(_OpenStage(opened), _PositionStage(Position()))
     damaged: list[tuple[int, str]] = []
     try:
         for offset, (seq, record) in enumerate(store.read_from(after)):
@@ -1795,10 +2260,14 @@ def read_offline(
                 continue
             step, cause = failed
             what = f"journal record at seq {seq} ({record.kind})"
-            if _replayed(record):
+            if _replayed(record) or isinstance(cause, StopProjectionError):
                 raise StoredStateRefused(where, what, cause, step=step) from cause
             del prepared.wires[kept:]
+            prepared.open.omit_damaged_terminal_source(record)
             damaged.append((seq, f"{_unreadable(where, what, cause, step)}; left out"))
+        prepared.open.check_terminal_payment()
+    except StopProjectionError as exc:
+        raise StoredStateRefused(where, "terminal payment", exc) from exc
     except UnreadableRecord as exc:
         raise StoredStateRefused(where, f"journal record at seq {exc.seq}", exc) from exc
     return OfflineRead([wire for wire, _ in prepared.wires], damaged)
@@ -1846,7 +2315,7 @@ def read_tail(
     `where`, its seq, its kind and the step, and the table and the position are left as they
     were. Any other exception (the store's I/O) leaves as it is. The restart and the offline
     replay read a tail here (DL-584, DL-585)."""
-    open_table = OpenTable() if open_table is None else open_table
+    open_table = _tail_open_table(after, open_table, where=where)
     position = Position() if position is None else position
     prepared = _Prepared(_OpenStage(open_table), _PositionStage(position))
     records: list[tuple[int, Record]] = []
@@ -1858,11 +2327,20 @@ def read_tail(
                 what = f"journal record at seq {seq} ({record.kind})"
                 raise StoredStateRefused(where, what, exc, step=step) from exc
             records.append((seq, record))
+        prepared.open.check_terminal_payment()
+    except StopProjectionError as exc:
+        raise StoredStateRefused(where, "terminal payment", exc) from exc
     except UnreadableRecord as exc:
         raise StoredStateRefused(where, f"journal record at seq {exc.seq}", exc) from exc
     prepared.open.install()
     prepared.position.install()
     return Tail(records, [wire for wire, _ in prepared.wires], open_table, position)
+
+
+def _tail_open_table(after: int, opened: OpenTable | None, *, where: str) -> OpenTable:
+    if after and opened is None:
+        raise EngineError(f"{where}: a journal suffix requires its snapshot's open table")
+    return OpenTable() if opened is None else opened
 
 
 class Journal:
@@ -1940,6 +2418,7 @@ class Journal:
         rev: int | None = None,
         produced_by: int = 0,
         config: ConfigRow | None = None,
+        stop_oracle: Oracle | None = None,
     ) -> int:
         """Append `records` in one transaction; answer the last seq. `transitions` are the
         trace entries the record at offset `produced_by` produced, the first by default,
@@ -1963,6 +2442,22 @@ class Journal:
             prepared = self._prepare(records)
             openings = run_openings(transitions, rev)
             self.prove()
+            if stop_oracle is not None:
+                affected = tuple(
+                    fact
+                    for wire, _size in prepared.wires
+                    if wire["rec"] == "job_stop"
+                    for fact in _read_stop_projection(wire)[0]
+                )
+                if affected:
+                    _project_stop_owners(
+                        stop_oracle,
+                        _protected_runs(
+                            prepared.open.attempts.values(), prepared.open.plans.values()
+                        ),
+                        affected,
+                    )
+                prepared.open.check_stop_eligibility(stop_oracle)
             last = self.store.append(
                 *records,
                 transitions=[entry.model_dump() for entry in transitions],
@@ -1994,6 +2489,7 @@ class Journal:
                 raise AppendRefused(
                     record, offset, len(records), first + offset, step, exc
                 ) from exc
+        prepared.open.check_terminal_payment()
         return prepared
 
     def next_seq(self) -> int:
@@ -2010,6 +2506,7 @@ class Journal:
         *also: Record,
         transitions: Sequence[TraceEntry] = (),
         rev: int | None = None,
+        stop_oracle: Oracle | None = None,
     ) -> int:
         """One admission (concurrency-model ss4 steps 4-7) as one transaction: the attempt, its
         decision, the records the caller appends with them (a plan step's done mark), and the
@@ -2027,6 +2524,7 @@ class Journal:
             *also,
             transitions=transitions,
             rev=rev,
+            stop_oracle=stop_oracle,
         )
 
     def drop(self, ev: Event, reason: str) -> None:
@@ -2111,6 +2609,15 @@ def input_record(attempt: Attempt) -> Record:
     }
     if attempt.kind is not None:
         body |= {"kind": attempt.kind, "payload": attempt.payload, "source": attempt.source}
+    if attempt.schedule is not None:
+        body["schedule"] = attempt.schedule.model_dump(mode="json")
+        body["source"] = attempt.source
+    if attempt.protected_runs:
+        body["protected_runs"] = [fact.model_dump(mode="json") for fact in attempt.protected_runs]
+    if attempt.clear_terminal is not None:
+        body["clear_terminal"] = attempt.clear_terminal.model_dump(mode="json")
+    if attempt.terminal_step is not None:
+        body["terminal_step"] = attempt.terminal_step.model_dump(mode="json")
     if attempt.expect is not None:
         body["expect"] = attempt.expect
     if attempt.claimed_actor is not None:
@@ -2133,6 +2640,26 @@ def decision_record(attempt: Attempt, result: ApplyResult) -> Record:
             "reason": result.reason,
             "code": result.code,
             "revisions": result.revisions,
+            **(
+                {"stop_noop": result.stop_noop.model_dump(mode="json")}
+                if result.stop_noop is not None
+                else {}
+            ),
+            **(
+                {"schedule_release": result.schedule_release.model_dump(mode="json")}
+                if result.schedule_release is not None
+                else {}
+            ),
+            **fault_payload(result.schedule_faults),
+            **(
+                {
+                    "schedule_settlements": [
+                        item.model_dump(mode="json") for item in result.schedule_settlements
+                    ]
+                }
+                if result.schedule_settlements
+                else {}
+            ),
         },
     )
 
@@ -2341,6 +2868,17 @@ def read_records(path: Path | str, after: int = 0) -> list[tuple[int, Record]]:
         store.close()
 
 
+def schedule_settlements(store: Store, *, job: str | None = None) -> list[dict[str, Any]]:
+    """The schedule accounting in the retained decisions and configuration swaps (DL-591)."""
+    return [
+        entry
+        for _, record in store.read_from(0)
+        if record.kind in {"decision", "config"}
+        for entry in record.payload.get("schedule_settlements", ())
+        if job is None or entry["job"] == job
+    ]
+
+
 def read_journal(path: Path | Store) -> list[dict[str, Any]]:
     """The wire projection of every retained record (`wire_record`), in seq order: what a
     subscriber with `since: 0` receives. `path` is a run root, its store file, or a store."""
@@ -2436,6 +2974,10 @@ def _attempt_of(record: Mapping[str, Any]) -> Attempt | None:
         source=record.get("source"),
         expect=record.get("expect"),
         claimed_actor=record.get("claimed_actor"),
+        schedule=record.get("schedule"),
+        protected_runs=record.get("protected_runs") or (),
+        clear_terminal=record.get("clear_terminal"),
+        terminal_step=record.get("terminal_step"),
     )
 
 
@@ -2447,6 +2989,10 @@ def _result_of(record: Mapping[str, Any]) -> ApplyResult:
         reason=record.get("reason"),
         code=record.get("code"),
         revisions=record.get("revisions") or {},
+        schedule_settlements=record.get("schedule_settlements") or (),
+        schedule_faults=read_faults(record),
+        schedule_release=record.get("schedule_release"),
+        stop_noop=record.get("stop_noop"),
     )
 
 
@@ -2563,7 +3109,19 @@ def apply_configuration(
         **oracle_reading(configuration.profile),
         woken=update_wakes(segment.get("woken") or (), rev),
         seeded=update_seeds(segment.get("seeded") or (), configuration.catalog, rev),
+        schedule_at=datetime.fromisoformat(segment["at"]),
+        schedule_faults=read_faults(segment),
     )
+    settlements = tuple(
+        ScheduleSettlement.model_validate(item)
+        for item in (segment.get("schedule_settlements") or ())
+    )
+    if settlements != tuple(oracle.store.schedule_settlements):
+        raise EngineError(
+            f"replay diverged at configuration rev {rev}: schedule settlement changed"
+        )
+    if (segment.get("schedule_revisions") or {}) != oracle.schedule_swap_revisions:
+        raise EngineError(f"replay diverged at configuration rev {rev}: schedule revisions changed")
     return removed
 
 
@@ -2609,6 +3167,10 @@ def replay_inputs(
     # run the snapshot holds plans no second start (DL-234)
     dispatched = {job: rt.run_number for job, rt in oracle.store.job.items() if rt.run_number}
     for record in records:
+        if record.get("rec") == "job_stop":
+            owners, waiting = _read_stop_projection(record)
+            _project_stop_owners(oracle, owners if waiting else (), owners)
+            continue
         if record.get("rec") == "segment":
             found = int(record["rev"])
             if replay.rev is None:
@@ -2642,6 +3204,9 @@ def replay_inputs(
                 f"input {attempt.index} has no decision: an attempt and its decision are one"
                 " transaction, so the store disagrees with itself"
             )
+        resume = attempt.schedule if isinstance(attempt.schedule, ScheduleResume) else None
+        if resume is not None and resume.configuration not in (None, replay.rev):
+            raise EngineError(f"RESUME probe configuration differs at input {attempt.index}")
         try:
             applied = apply_attempt(oracle, attempt, decided=durable)
         except StatechartError as exc:
@@ -2662,7 +3227,9 @@ def replay_inputs(
             dispatched[job] = max(dispatched.get(job, 0), run_number)
             replay.spawns.add((job, run_number))
             replay.unended[(job, run_number)] = None
-        replay.frontiers = replay.frontiers.admit(attempt.at).record(attempt.index)
+        replay.frontiers = replay.frontiers.admit(attempt.at, resume=resume).record(
+            attempt.index, resume=resume
+        )
     return replay
 
 
@@ -2709,6 +3276,9 @@ def replay_store(store: Store, *, where: str, fallback: Configuration | None = N
     row yet. The records are read as a restart reads its tail (`read_offline`): a record the
     replay needs that does not read is refused by name, any other is left out and named in
     `damaged` (DL-585)."""
+    version = store.meta().get("state_version")
+    if version is not None and version != str(STATE_MACHINE_VERSION):
+        raise EngineError(f"{where}: state version {version} requires its own replay build")
     try:
         first = next(iter(store.read_from(0)), None)
     except UnreadableRecord as exc:
@@ -2727,7 +3297,13 @@ def replay_store(store: Store, *, where: str, fallback: Configuration | None = N
     def configs(found: int) -> Configuration:
         return load_configuration(store, found, where=where)
 
-    read = read_offline(store, after, where=where, configs=configs)
+    read = read_offline(
+        store,
+        after,
+        where=where,
+        configs=configs,
+        open_table=None if anchor is None else anchor.open,
+    )
     records = read.wires
     # the first record has passed its check above when the replay starts at genesis
     rev = first_rev(store) if anchor is None else anchor.config_rev

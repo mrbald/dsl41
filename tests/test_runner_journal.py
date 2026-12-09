@@ -28,6 +28,7 @@ import pytest
 from dispatch_fixtures import dispatch_record
 from typer.testing import CliRunner
 
+from dsl41.canon import canonical_bytes, decode
 from dsl41.cli import app
 from dsl41.ir import lower_source
 from dsl41.oracle import Oracle
@@ -50,6 +51,7 @@ from dsl41.runner_journal import (
     follow_up_done,
     read_backfill,
     read_journal,
+    read_snapshot,
     replay_inputs,
     replay_store,
     wire_record,
@@ -289,19 +291,27 @@ def test_dispatch_record_carries_job_run_number_run_id_run_dir_started_at(
     }
 
 
-def test_drop_record_carries_at_kind_payload_reason_and_no_seq(tmp_path: Path) -> None:
-    """(runner-design ss7): drop records an input refused before admission, a scheduler tick
-    missed across downtime (E9); it carries no seq -- it never fed the oracle."""
-    journal = _journal(tmp_path)
-    journal.drop(ev("STATUS", 3, job="j1", run_number=0, exit_code=0), "run_number mismatch")
-    journal.close()
+@pytest.mark.parametrize(
+    ("kind", "payload"),
+    [
+        ("STARTJOB", {"job": "j1"}),
+        ("STATUS", {"job": "j1", "run_number": 0, "exit_code": 0}),
+        ("SET_GLOBAL", {"name": "flag", "value": "v"}),
+    ],
+)
+def test_drop_record_carries_at_kind_payload_reason_and_no_seq(
+    tmp_path: Path, kind: EventKind, payload: dict[str, object]
+) -> None:
+    """A pre-admission refusal preserves the event body and consumes no admission index."""
+    with closing(_journal(tmp_path)) as journal:
+        journal.drop(ev(kind, 3, **payload), "pre-admission refusal")
     drop = next(r for r in read_journal(tmp_path) if r["rec"] == "drop")
     assert drop == {
         "rec": "drop",
         "at": (T0 + timedelta(minutes=3)).isoformat(),
-        "kind": "STATUS",
-        "payload": {"job": "j1", "run_number": 0, "exit_code": 0},
-        "reason": "run_number mismatch",
+        "kind": kind,
+        "payload": payload,
+        "reason": "pre-admission refusal",
     }
 
 
@@ -406,7 +416,7 @@ def test_the_open_table_follows_an_attempt_a_pending_start_and_a_plan() -> None:
 
 
 def test_a_snapshot_round_trips_and_a_foreign_one_is_refused_by_name() -> None:
-    """The snapshot holds the oracle's rows, the log's position, the scheduler's position, the
+    """The snapshot holds the oracle's rows, including its schedule state, the log's position, the
     configuration rev and the open table; a snapshot that does not read is refused naming
     where it was read."""
     oracle = Oracle(lower_source(_SOLO_JIL))
@@ -422,12 +432,44 @@ def test_a_snapshot_round_trips_and_a_foreign_one_is_refused_by_name() -> None:
     )
     snapshot = decode_snapshot(7, data, where="here")
     assert snapshot.seq == 7 and snapshot.config_rev == 1
-    assert snapshot.frontiers.applied_index == 1 and snapshot.position.frontier == T0
+    assert snapshot.frontiers.applied_index == 1
+    assert snapshot.position.to_payload() == {"last_at": T0.isoformat()}
     assert snapshot.rows.jobs["j1"].status == oracle.store.job["j1"].status
     with pytest.raises(EngineError, match="here: unreadable snapshot at seq 7"):
         decode_snapshot(7, b"[]", where="here")
     with pytest.raises(EngineError, match="here: unreadable snapshot at seq 7"):
         decode_snapshot(7, b"{}", where="here")
+
+
+@pytest.mark.parametrize(
+    "position",
+    [
+        [],
+        {},
+        {"last_at": 1},
+        {"last_at": "yesterday"},
+        {"last_at": "2026-07-01T08:00:00Z"},
+        {"last_at": None, "ticks": []},
+    ],
+)
+def test_a_v30_snapshot_refuses_a_malformed_position(tmp_path: Path, position: object) -> None:
+    oracle = Oracle(lower_source(_SOLO_JIL))
+    good = encode_snapshot(
+        oracle, frontiers=Frontiers(), position=Position(T0), config_rev=1, open_table=OpenTable()
+    )
+    damaged = decode(good)
+    damaged["position"] = position
+    bad = canonical_bytes(damaged)
+    with closing(_journal(tmp_path)) as journal:
+        seq = journal.engine("started", T0)
+        journal.store.put_snapshot(seq, STATE_MACHINE_VERSION, bad)
+        before = list(journal.store.read_from(0))
+        with pytest.raises(EngineError, match="here: unreadable snapshot at seq 1.*position"):
+            read_snapshot(journal.store, where="here")
+        assert list(journal.store.read_from(0)) == before
+        snapshot = journal.store.latest_snapshot()
+        assert snapshot is not None and snapshot.data == bad and snapshot.seq == seq
+    assert decode_snapshot(seq, good, where="here").position.last_at == T0
 
 
 _MALFORMED = "config intent restart_boxes must be a sorted list"

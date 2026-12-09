@@ -34,8 +34,6 @@ In fix order. BUG-20 is measured first.
 
 #### Product
 
-- **BUG-120**: A tick's arm outlives an update that moves the job's time. Shown at the oracle: `X` has `start_times: "09:00"` and `condition: s(Y)`; the 09:00 tick arms `X` behind the false condition; an update moves the time to 18:00; `Y` succeeds at 09:05 and `X` starts then, on the old arm (`src/dsl41/oracle.py`, `replace_catalog`). DL-564 gives a dated member no attempt for this reason.
-- **BUG-121**: A member whose date conditions an update removes is not looked at again when its `condition:` did not change. Box `P` runs, `X` waits for its 18:00 tick with a condition that already reads true, an update removes the date conditions: no tick comes, nothing wakes `X`, and `P` stays RUNNING. DL-564 looks only at a member whose condition changed (`src/dsl41/reload_update.py`, `woken_members`).
 
 - **BUG-122**: During a drain, `reread` starts its planning process, and a fresh `update` prepares and writes `plans/<token>` before its admission answers `engine_draining`. The handler ends the worker and no job is launched; the cost is one planning pass and its disk writes per request (`src/dsl41/runner_control.py`, the reread and update handlers; found in the review of DL-565).
 - **BUG-125**: `reread` forecasts `rerun` for a command an update will stop when that command's attempt is at the attempt limit, and the application then holds the job. The forecast does not read the attempt's ordinal; a file watch's forecast does since DL-566 (`src/dsl41/reread_worker.py`, `preview`). A fix must read the attempt the stop selects, its own run and ordinal, not the job's open attempt.

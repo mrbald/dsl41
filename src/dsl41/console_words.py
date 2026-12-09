@@ -74,6 +74,12 @@ VERB_ROWS: tuple[VerbRow, ...] = (
         "NAME=value",
     ),
     VerbRow("DISARM", None, False, "clear the job's armed latch (flag A); nothing else"),
+    VerbRow(
+        "CLEAR_SCHEDULE_FAULT",
+        None,
+        False,
+        "clear a repaired schedule fault and enable future slots",
+    ),
     VerbRow("RELEASE_RESOURCE", None, False, "free the resource units a job holds after its run"),
 )
 

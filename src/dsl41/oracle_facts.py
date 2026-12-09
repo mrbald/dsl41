@@ -21,21 +21,37 @@ the store, the trace, the timers or the resolutions.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from dsl41.capacity import DemandEntry, to_reservations
 from dsl41.conditions import Cond, GlobalAtom, iter_atoms
 from dsl41.ir import JobIR
+from dsl41.job_schedule import (
+    ORDINARY_START,
+    START_FLAGS,
+    DecisionContext,
+    ScheduleFault,
+    StartInputs,
+)
 from dsl41.job_chart_events import BoxGate, JobData, Release, WindowSide
 from dsl41.oracle_state import FAILED, TERMINAL, JobStatus, unreleased
 from dsl41.state_machine import Context, Effects, StatechartError
 
 if TYPE_CHECKING:
+    from dsl41.job_chart import ReadmitVerdict, StartVerdict
     from dsl41.oracle_cascade import OracleCascade
     from dsl41.oracle_intents import AdmissionFacts
 
 #: A box rule's verdict: the status it decides, or none.
 type Target = Literal["SUCCESS", "FAILURE"] | None
+
+
+@dataclass(frozen=True)
+class PreparedStart:
+    verdict: StartVerdict
+    facts: dict[str, Any]
 
 
 class StartFacts:
@@ -69,6 +85,9 @@ class StartFacts:
         "_job",
         "_job_ir",
         "_known",
+        "_qualification",
+        "_prepared",
+        "decision",
     )
 
     def __init__(
@@ -87,6 +106,8 @@ class StartFacts:
         decided: bool = False,
         refusal: str | None = None,
         known: dict[str, Any] | None = None,
+        inputs: StartInputs = ORDINARY_START,
+        prepared: PreparedStart | None = None,
     ) -> None:
         self.force = force
         self.explicit = explicit
@@ -103,6 +124,9 @@ class StartFacts:
         self._job = job
         self._job_ir = job_ir
         self._known: dict[str, Any] = {} if known is None else known
+        self._qualification = inputs
+        self._prepared = prepared
+        self.decision: StartVerdict | ScheduleFault | None = None
 
     def __repr__(self) -> str:
         known = ", ".join(f"{name}={value!r}" for name, value in self._known.items())
@@ -125,7 +149,48 @@ class StartFacts:
 
     def relayed(self, *, force: bool) -> StartFacts:
         """`StartAttempt.relayed`: the attempt a relay passes on."""
-        return self._again(force=force, explicit=True, scheduled=True)
+        prepared = self._prepared
+        return self._again(
+            force=force,
+            explicit=True,
+            scheduled=True,
+            known=None if prepared is None else dict(prepared.facts),
+            prepared=prepared,
+        )
+
+    @property
+    def _inputs(self) -> StartInputs:
+        return (
+            self._oracle._start_inputs
+            if self._qualification is ORDINARY_START
+            else self._qualification
+        )
+
+    def resolve(self, ctx: Context, calculate: Callable[[Context], StartVerdict]) -> StartVerdict:
+        if self._prepared is not None:
+            return self._prepared.verdict
+        if not self._oracle.schedule_calculations.owns_decisions or ctx.quiet:
+            return calculate(ctx)
+        if self.decision is None:
+            if StartInputs(job=self._job).read(lambda: self.halted):
+                return "ignored"
+            self.decision = self._oracle.job_decision(
+                self._job,
+                "start",
+                "verdict",
+                lambda: calculate(ctx),
+                lambda: DecisionContext(
+                    flags=tuple(flag for flag in START_FLAGS if getattr(self, flag)),
+                    source=self.source,
+                    cause=self.cause,
+                    ancestry=tuple((str(key), event) for key, event in ctx.ancestry),
+                ),
+            )
+        assert self.decision is not None
+        return "ignored" if isinstance(self.decision, ScheduleFault) else self.decision
+
+    def prepare(self, verdict: StartVerdict) -> PreparedStart:
+        return PreparedStart(verdict, dict(self._known))
 
     def settled(self) -> StartFacts:
         """The same attempt after its run's owed settlement (`start_settles_first`, DL-340): the
@@ -150,6 +215,12 @@ class StartFacts:
         return cast(bool, self._known["armed"])
 
     @property
+    def halted(self) -> bool:
+        if self._inputs.retry is not None and self._inputs.job == self._job:
+            return False
+        return self._oracle._runtime(self._job).schedule_halt is not None
+
+    @property
     def box(self) -> BoxGate:
         """The member's gate on its box's run (SEM-10, SEM-20)."""
         if "box" not in self._known:
@@ -171,14 +242,19 @@ class StartFacts:
         """The job's condition holds, or it has none (`_cond_true`)."""
         if "condition" not in self._known:
             gate = self._job_ir_known().sem.condition
-            self._known["condition"] = gate is None or self._oracle._cond_true(gate.cond, self._job)
+            self._known["condition"] = gate is None or self._inputs.calculate(
+                "condition", lambda: self._oracle._cond_true(gate.cond, self._job)
+            )
         return cast(bool, self._known["condition"])
 
     @property
     def window(self) -> WindowSide:
         """The SEM-33 closer-edge side of the job's window (`_window_side`)."""
         if "window" not in self._known:
-            side, next_open = self._oracle._window_side(self._job_ir_known())
+            job_ir = self._job_ir_known()
+            side, next_open = self._inputs.calculate(
+                "window", lambda: self._oracle._window_side(job_ir)
+            )
             self._known["window"] = side
             self._known["next_open"] = next_open
         return cast(WindowSide, self._known["window"])
@@ -208,8 +284,9 @@ class StartFacts:
         """`_admissible` over the demand vector."""
         if "admissible" not in self._known:
             job_ir = self._job_ir_known()
-            self._known["admissible"] = self._oracle._admissible(
-                job_ir, self.vector(), force=self.force
+            self._known["admissible"] = self._inputs.calculate(
+                "admission",
+                lambda: self._oracle._admissible(job_ir, self.vector(), force=self.force),
             )
         return cast(bool, self._known["admissible"])
 
@@ -344,7 +421,16 @@ class ReadmitFacts:
     by the same rule, as `StartFacts`' does (`oracle_explain`, DL-534).
     """
 
-    __slots__ = ("keep_stopped", "units", "_oracle", "_job", "_job_ir", "_known", "_admission")
+    __slots__ = (
+        "keep_stopped",
+        "units",
+        "_oracle",
+        "_job",
+        "_job_ir",
+        "_known",
+        "_admission",
+        "decision",
+    )
 
     def __init__(
         self,
@@ -362,6 +448,7 @@ class ReadmitFacts:
         self._job_ir = job_ir
         self._known: dict[str, Any] = {} if known is None else known
         self._admission: AdmissionFacts | None = None
+        self.decision: ReadmitVerdict | ScheduleFault | None = None
 
     def __repr__(self) -> str:
         known = (f"{name}={value!r}" for name, value in self._known.items())
@@ -370,6 +457,10 @@ class ReadmitFacts:
     def known(self, name: str) -> Any:
         """A fact if it was computed, else None."""
         return self._known.get(name)
+
+    @property
+    def halted(self) -> bool:
+        return self._oracle._runtime(self._job).schedule_halt is not None
 
     @property
     def box(self) -> Literal["none", "running", "idle"]:
@@ -388,6 +479,27 @@ class ReadmitFacts:
                 self._job_ir, self.vector(), force=False
             )
         return cast(bool, self._known["admissible"])
+
+    def resolve(
+        self, ctx: Context, calculate: Callable[[Context], ReadmitVerdict]
+    ) -> ReadmitVerdict:
+        if not self._oracle.schedule_calculations.owns_decisions or ctx.quiet:
+            return calculate(ctx)
+        if self.decision is None:
+            if StartInputs(job=self._job).read(lambda: self.halted):
+                return "cancel" if self.box == "idle" and not self.keep_stopped else "keep"
+            self.decision = self._oracle.job_decision(
+                self._job,
+                "readmit",
+                "admission",
+                lambda: calculate(ctx),
+                lambda: DecisionContext(
+                    flags=("keep_stopped",) if self.keep_stopped else (),
+                    ancestry=tuple((str(key), event) for key, event in ctx.ancestry),
+                ),
+            )
+        assert self.decision is not None
+        return "keep" if isinstance(self.decision, ScheduleFault) else self.decision
 
     @property
     def recheck_fails(self) -> bool:

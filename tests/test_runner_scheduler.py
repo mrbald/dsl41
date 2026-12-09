@@ -33,8 +33,12 @@ from dsl41.runner_preflight import (
     preflight,
     resolve_machine,
 )
+from recurrence_scan import RecurrenceScan
+from dsl41.job_timer import JobTimerError
 from dsl41.runner_scheduler import Scheduler
-from dsl41.runner_startup import _missed_start_lines, resume_run, start_run
+from dsl41.runner_startup import resume_run, start_run
+from dsl41.job_schedule import ScheduleSettlement
+from dsl41.start_refusals import missed_start_lines
 from dsl41.runner_store import Record
 from dsl41.semantics import resolve as resolve_switches
 from dsl41.timezones import parse_timezone_map
@@ -56,8 +60,8 @@ def test_days_of_week_filters_to_weekdays_only() -> None:
         "insert_job: weekday_job\njob_type: c\ncommand: x\nmachine: m1\n"
         'date_conditions: 1\ndays_of_week: mo,tu,we,th,fr\nstart_times: "08:00"\n'
     )
-    sched = Scheduler(lower_source(text), start=datetime(2026, 7, 3, 0, 0))
-    due = sched.pop_due(datetime(2026, 7, 6, 23, 59))
+    sched = RecurrenceScan(lower_source(text), start=datetime(2026, 7, 3, 0, 0))
+    due = sched.through(datetime(2026, 7, 6, 23, 59))
     assert [e.at for e in due] == [datetime(2026, 7, 3, 8, 0), datetime(2026, 7, 6, 8, 0)]
 
 
@@ -68,8 +72,8 @@ def test_start_times_ordering_within_a_day() -> None:
         "insert_job: order_job\njob_type: c\ncommand: x\nmachine: m1\n"
         'date_conditions: 1\ndays_of_week: all\nstart_times: "09:00, 08:00, 08:30"\n'
     )
-    sched = Scheduler(lower_source(text), start=datetime(2026, 7, 1, 0, 0))
-    due = sched.pop_due(datetime(2026, 7, 1, 23, 59))
+    sched = RecurrenceScan(lower_source(text), start=datetime(2026, 7, 1, 0, 0))
+    due = sched.through(datetime(2026, 7, 1, 23, 59))
     assert [e.at for e in due] == [
         datetime(2026, 7, 1, 8, 0),
         datetime(2026, 7, 1, 8, 30),
@@ -83,8 +87,8 @@ def test_start_mins_hourly_ticks() -> None:
         "insert_job: mins_job\njob_type: c\ncommand: x\nmachine: m1\n"
         "date_conditions: 1\ndays_of_week: all\nstart_mins: 15,45\n"
     )
-    sched = Scheduler(lower_source(text), start=datetime(2026, 7, 1, 7, 50))
-    due = sched.pop_due(datetime(2026, 7, 1, 10, 50))
+    sched = RecurrenceScan(lower_source(text), start=datetime(2026, 7, 1, 7, 50))
+    due = sched.through(datetime(2026, 7, 1, 10, 50))
     assert [e.at for e in due] == [
         datetime(2026, 7, 1, 8, 15),
         datetime(2026, 7, 1, 8, 45),
@@ -101,7 +105,7 @@ def test_all_keyword_matches_weekends_too() -> None:
         "insert_job: all_job\njob_type: c\ncommand: x\nmachine: m1\n"
         'date_conditions: 1\ndays_of_week: all\nstart_times: "08:00"\n'
     )
-    sched = Scheduler(lower_source(text), start=datetime(2026, 7, 4, 0, 0))  # Saturday
+    sched = RecurrenceScan(lower_source(text), start=datetime(2026, 7, 4, 0, 0))  # Saturday
     assert sched.next_occurrence() == datetime(2026, 7, 4, 8, 0)
 
 
@@ -112,27 +116,38 @@ def test_absent_days_of_week_defaults_to_every_day() -> None:
         "insert_job: absent_job\njob_type: c\ncommand: x\nmachine: m1\n"
         'date_conditions: 1\nstart_times: "08:00"\n'
     )
-    sched = Scheduler(lower_source(text), start=datetime(2026, 7, 4, 0, 0))  # Saturday
+    sched = RecurrenceScan(lower_source(text), start=datetime(2026, 7, 4, 0, 0))  # Saturday
     assert sched.next_occurrence() == datetime(2026, 7, 4, 8, 0)
 
 
 def test_first_tick_counts_at_the_anchor_and_consuming_it_advances() -> None:
-    """(ss5, the `Scheduler.reset` and `pop_due` docstrings -- one half
-    each): the anchor counts a tick exactly at `start`, and `pop_due` then
-    advances strictly past the tick it consumed, so the same instant is
-    never handed out twice (DL-166)."""
-    text = (
+    catalog = lower_source(
         "insert_job: incl_job\njob_type: c\ncommand: x\nmachine: m1\n"
         'date_conditions: 1\ndays_of_week: all\nstart_times: "08:00"\n'
     )
-    catalog = lower_source(text)
-    tick = datetime(2026, 7, 1, 8, 0)
+    tick = datetime(2026, 7, 1, 8)
 
-    sched = Scheduler(catalog, start=tick)
-    assert sched.next_occurrence() == tick
+    async def scenario():
+        engine = start_run(
+            catalog,
+            None,
+            clock=VirtualClock(tick),
+            adapters={"CMD": FakeAdapter()},
+            enable_schedules=True,
+        )
+        try:
+            await engine.run_until_quiescent(tick)
+            token = engine.oracle.store.job["incl_job"].schedule.pending
+            assert token.due == tick + timedelta(days=1)
+            await engine.run_until_quiescent(tick)
+            row = engine.oracle.store.job["incl_job"]
+            assert row.schedule.pending == token and row.run_number == 1
+            assert _schedule_inputs(engine.journal.store) == [(tick, "incl_job")]
+        finally:
+            await engine.shutdown()
+            engine.journal.close()
 
-    assert [event.at for event in sched.pop_due(tick)] == [tick]
-    assert sched.next_occurrence() == datetime(2026, 7, 2, 8, 0)
+    asyncio.run(scenario())
 
 
 # ------------------------------------------------------------------- 2. timezone
@@ -146,7 +161,7 @@ def test_timezone_converts_to_correct_utc_instant_on_a_normal_day() -> None:
         'date_conditions: 1\ndays_of_week: all\nstart_times: "09:00"\n'
         "timezone: America/New_York\n"
     )
-    sched = Scheduler(lower_source(text), start=datetime(2026, 7, 6, 0, 0))
+    sched = RecurrenceScan(lower_source(text), start=datetime(2026, 7, 6, 0, 0))
     assert sched.next_occurrence() == datetime(2026, 7, 6, 13, 0)
 
 
@@ -157,7 +172,7 @@ def test_default_tz_applies_to_jobs_without_their_own_timezone() -> None:
         "insert_job: dtz_job\njob_type: c\ncommand: x\nmachine: m1\n"
         'date_conditions: 1\ndays_of_week: all\nstart_times: "09:00"\n'
     )
-    sched = Scheduler(
+    sched = RecurrenceScan(
         lower_source(text), start=datetime(2026, 7, 6, 0, 0), default_tz="America/New_York"
     )
     assert sched.next_occurrence() == datetime(2026, 7, 6, 13, 0)
@@ -173,15 +188,15 @@ def test_dst_spring_forward_nonexistent_time_sorts_after_a_later_local_tick() ->
     UTC-5) offset, landing at 07:30 UTC -- LATER than the very same day's
     03:00 tick (post-transition EDT, UTC-4, 07:00 UTC) despite 02:30 being
     listed first in start_times. Ticks are sorted AFTER UTC conversion, so
-    pop_due returns them in true chronological order, not source order.
+    The bounded recurrence reads them in chronological order.
     The vendor default reorders them too: `test_sem32_dst_*` below."""
     text = (
         "insert_job: dst_job\njob_type: c\ncommand: x\nmachine: m1\n"
         'date_conditions: 1\ndays_of_week: all\nstart_times: "02:30, 03:00"\n'
         "timezone: America/New_York\n"
     )
-    sched = Scheduler(lower_source(text), start=datetime(2026, 3, 8, 0, 0), semantics=_FOLD0)
-    due = sched.pop_due(datetime(2026, 3, 8, 23, 59))
+    sched = RecurrenceScan(lower_source(text), start=datetime(2026, 3, 8, 0, 0), semantics=_FOLD0)
+    due = sched.through(datetime(2026, 3, 8, 23, 59))
     assert [e.at for e in due] == [datetime(2026, 3, 8, 7, 0), datetime(2026, 3, 8, 7, 30)]
     assert due[0].at < due[1].at  # strictly increasing despite the label order
 
@@ -197,7 +212,7 @@ def test_dst_fall_back_ambiguous_time_fires_at_its_first_occurrence() -> None:
         'date_conditions: 1\ndays_of_week: all\nstart_times: "01:30"\n'
         "timezone: America/New_York\n"
     )
-    sched = Scheduler(lower_source(text), start=datetime(2026, 11, 1, 0, 0), semantics=_FOLD0)
+    sched = RecurrenceScan(lower_source(text), start=datetime(2026, 11, 1, 0, 0), semantics=_FOLD0)
     assert sched.next_occurrence() == datetime(2026, 11, 1, 5, 30)
 
 
@@ -212,7 +227,7 @@ def test_timezone_city_name_resolves_via_the_unique_iana_match() -> None:
         'date_conditions: 1\ndays_of_week: all\nstart_times: "09:00"\n'
         "timezone: Zurich\n"
     )
-    sched = Scheduler(lower_source(text), start=datetime(2026, 7, 6, 0, 0))
+    sched = RecurrenceScan(lower_source(text), start=datetime(2026, 7, 6, 0, 0))
     assert sched.next_occurrence() == datetime(2026, 7, 6, 7, 0)
 
 
@@ -225,7 +240,7 @@ def test_timezone_names_are_case_insensitive() -> None:
         'date_conditions: 1\ndays_of_week: all\nstart_times: "09:00"\n'
         "timezone: america/new_york\n"
     )
-    sched = Scheduler(lower_source(text), start=datetime(2026, 7, 6, 0, 0))
+    sched = RecurrenceScan(lower_source(text), start=datetime(2026, 7, 6, 0, 0))
     assert sched.next_occurrence() == datetime(2026, 7, 6, 13, 0)
 
 
@@ -238,7 +253,7 @@ def test_timezone_map_alias_chain_resolves_to_the_zone() -> None:
         "timezone: HQ\n"
     )
     aliases = parse_timezone_map("HQ Alias Zurich\nZurich City Europe/Zurich\n")
-    sched = Scheduler(lower_source(text), start=datetime(2026, 7, 6, 0, 0), tz_aliases=aliases)
+    sched = RecurrenceScan(lower_source(text), start=datetime(2026, 7, 6, 0, 0), tz_aliases=aliases)
     assert sched.next_occurrence() == datetime(2026, 7, 6, 7, 0)
 
 
@@ -250,15 +265,12 @@ def test_timezone_unresolvable_in_scheduler_raises_engine_error() -> None:
         'date_conditions: 1\ndays_of_week: all\nstart_times: "09:00"\n'
         "timezone: Bogus/Fake_Zone\n"
     )
-    with pytest.raises(EngineError, match="bad_tz.*not resolvable"):
-        Scheduler(lower_source(text), start=datetime(2026, 7, 6, 0, 0))
+    with pytest.raises(JobTimerError, match="bad_tz.*not resolvable"):
+        RecurrenceScan(lower_source(text), start=datetime(2026, 7, 6, 0, 0))
 
 
-def test_dst_ticks_strictly_increase_across_repeated_pop_due_calls() -> None:
-    """(ss5): a daily tick run across both the spring-forward (2026-03-08)
-    and fall-back (2026-11-01) transitions never crashes and never regresses
-    -- every popped tick, across many separate pop_due calls, is strictly
-    later than the one before it."""
+def test_dst_occurrences_match_across_adjacent_bounded_reads() -> None:
+    """Adjacent open/closed reads agree with one bounded DST scan."""
     text = (
         "insert_job: dst_walk\njob_type: c\ncommand: x\nmachine: m1\n"
         'date_conditions: 1\ndays_of_week: all\nstart_times: "09:00"\n'
@@ -266,65 +278,99 @@ def test_dst_ticks_strictly_increase_across_repeated_pop_due_calls() -> None:
     )
     catalog = lower_source(text)
     for anchor in (datetime(2026, 3, 4), datetime(2026, 10, 28)):
-        sched = Scheduler(catalog, start=anchor)
+        sched = RecurrenceScan(catalog, start=anchor)
         seen: list[datetime] = []
-        cursor = anchor
-        for _ in range(8):
-            cursor += timedelta(days=1)
-            seen.extend(e.at for e in sched.pop_due(cursor))
+        after = None
+        for days in range(1, 9):
+            end = anchor + timedelta(days=days)
+            seen.extend(slot.at for slot in sched.through(end, after=after))
+            after = end
+        assert seen == [slot.at for slot in sched.through(end)]
         assert seen == sorted(seen)
         assert len(seen) == len(set(seen))
         assert len(seen) == 8  # one tick per day, none skipped or doubled
 
 
-# --------------------------------------------------------------------- 3. pop_due
+# --------------------------------------------------------------- 3. delivery
+
+
+def _schedule_inputs(store) -> list[tuple[datetime, str]]:
+    return [
+        (datetime.fromisoformat(row["schedule"]["occurrence"]["due"]), row["payload"]["job"])
+        for row in read_journal(store)
+        if row.get("schedule", {}).get("action") == "tick"
+    ]
 
 
 def test_multiple_jobs_due_at_once_sorted_by_tick_then_job() -> None:
-    """(ss5 pop_due docstring): two jobs due at the identical tick sort by
-    (tick, job) -- alphabetical on a tie, regardless of catalog order."""
+    """The engine selects by original due time and by name on a tie (DL-591)."""
     text = (
         "insert_job: zzz_job\njob_type: c\ncommand: x\nmachine: m1\n"
         'date_conditions: 1\ndays_of_week: all\nstart_times: "08:00"\n\n'
         "insert_job: aaa_job\njob_type: c\ncommand: y\nmachine: m1\n"
         'date_conditions: 1\ndays_of_week: all\nstart_times: "08:00"\n'
     )
-    sched = Scheduler(lower_source(text), start=datetime(2026, 7, 1, 0, 0))
-    due = sched.pop_due(datetime(2026, 7, 1, 23, 59))
-    assert [e.payload["job"] for e in due] == ["aaa_job", "zzz_job"]
-    assert due[0].at == due[1].at == datetime(2026, 7, 1, 8, 0)
+    tick = datetime(2026, 7, 1, 8)
+
+    async def scenario():
+        engine = start_run(
+            lower_source(text),
+            None,
+            clock=VirtualClock(tick),
+            adapters={"CMD": FakeAdapter()},
+            enable_schedules=True,
+        )
+        try:
+            await engine.run_until_quiescent(tick)
+            assert _schedule_inputs(engine.journal.store) == [(tick, "aaa_job"), (tick, "zzz_job")]
+            assert [
+                row["job"] for row in read_journal(engine.journal.store) if row["rec"] == "dispatch"
+            ] == ["aaa_job", "zzz_job"]
+        finally:
+            await engine.shutdown()
+            engine.journal.close()
+
+    asyncio.run(scenario())
 
 
-def test_pop_advances_state_same_tick_never_returned_twice() -> None:
-    """(ss5): once a tick is popped, calling pop_due again with the SAME
-    `upto` returns nothing more -- state already advanced past it."""
-    text = (
-        "insert_job: once_job\njob_type: c\ncommand: x\nmachine: m1\n"
-        'date_conditions: 1\ndays_of_week: all\nstart_times: "08:00"\n'
-    )
-    sched = Scheduler(lower_source(text), start=datetime(2026, 7, 1, 0, 0))
-    tick = datetime(2026, 7, 1, 8, 0)
-    assert [e.at for e in sched.pop_due(tick)] == [tick]
-    assert sched.pop_due(tick) == []
-
-
-def test_backlog_fires_every_intermediate_tick_stamped_at_its_own_time() -> None:
-    """(ss5 pop_due docstring): calling pop_due with `upto` far in the future
-    fires every intermediate daily tick in one go, each stamped at its own
-    true instant -- never clamped to `upto`."""
+def test_live_stall_delivers_intermediate_eligible_slots_at_their_original_instants() -> None:
+    """A live real-domain engine observes a stall, then offers every overdue idle slot."""
     text = (
         "insert_job: backlog_job\njob_type: c\ncommand: x\nmachine: m1\n"
-        'date_conditions: 1\ndays_of_week: all\nstart_times: "08:00"\n'
+        'condition: v(permit) = "yes"\ndate_conditions: 1\ndays_of_week: all\nstart_times: "08:00"\n'
     )
-    sched = Scheduler(lower_source(text), start=datetime(2026, 7, 1, 0, 0))
-    due = sched.pop_due(datetime(2026, 7, 5, 23, 59))
-    assert [e.at for e in due] == [
-        datetime(2026, 7, 1, 8, 0),
-        datetime(2026, 7, 2, 8, 0),
-        datetime(2026, 7, 3, 8, 0),
-        datetime(2026, 7, 4, 8, 0),
-        datetime(2026, 7, 5, 8, 0),
-    ]
+    opening = datetime(2026, 7, 1)
+    horizon = datetime(2026, 7, 5, 23, 59)
+
+    async def scenario():
+        clock = _Wall(opening)
+        engine = start_run(
+            lower_source(text),
+            None,
+            clock=clock,
+            adapters={"CMD": FakeAdapter()},
+            enable_schedules=True,
+        )
+        try:
+            await engine.run_until_quiescent(opening)
+            clock.at = horizon
+            await engine.run_until_quiescent(horizon)
+            assert _schedule_inputs(engine.journal.store) == [
+                (datetime(2026, 7, day, 8), "backlog_job") for day in range(1, 6)
+            ]
+            assert engine.oracle.store.job["backlog_job"].armed
+            assert engine.oracle.store.job["backlog_job"].run_number == 0
+            assert engine.oracle.store.job["backlog_job"].schedule.pending.due == datetime(
+                2026, 7, 6, 8
+            )
+            assert not [
+                r for r in read_journal(engine.journal.store) if r.get("schedule_settlements")
+            ]
+        finally:
+            await engine.shutdown()
+            engine.journal.close()
+
+    asyncio.run(scenario())
 
 
 def test_run_window_or_sla_only_schedule_triggers_nothing() -> None:
@@ -335,9 +381,9 @@ def test_run_window_or_sla_only_schedule_triggers_nothing() -> None:
         "insert_job: window_only\njob_type: c\ncommand: x\nmachine: m1\n"
         'date_conditions: 1\nrun_window: "10:00-11:00"\n'
     )
-    sched = Scheduler(lower_source(text), start=datetime(2026, 7, 1, 0, 0))
+    sched = RecurrenceScan(lower_source(text), start=datetime(2026, 7, 1, 0, 0))
     assert sched.next_occurrence() is None
-    assert sched.pop_due(datetime(2026, 7, 10, 0, 0)) == []
+    assert sched.through(datetime(2026, 7, 10, 0, 0)) == []
 
 
 def test_run_calendar_fires_only_on_the_listed_dates() -> None:
@@ -348,8 +394,8 @@ def test_run_calendar_fires_only_on_the_listed_dates() -> None:
         "insert_job: cal_job\njob_type: c\ncommand: x\nmachine: m1\n"
         'date_conditions: 1\nrun_calendar: hol\nstart_times: "08:00"\n'
     )
-    sched = Scheduler(lower_source(text), start=datetime(2026, 7, 1, 0, 0))
-    due = sched.pop_due(datetime(2026, 7, 10, 0, 0))
+    sched = RecurrenceScan(lower_source(text), start=datetime(2026, 7, 1, 0, 0))
+    due = sched.through(datetime(2026, 7, 10, 0, 0))
     assert [e.at for e in due] == [datetime(2026, 7, 3, 8, 0), datetime(2026, 7, 6, 8, 0)]
 
 
@@ -362,8 +408,8 @@ def test_exclude_calendar_subtracts_days_from_days_of_week() -> None:
         "date_conditions: 1\ndays_of_week: mo,tu,we,th,fr\n"
         'start_times: "08:00"\nexclude_calendar: hol\n'
     )
-    sched = Scheduler(lower_source(text), start=datetime(2026, 7, 2, 0, 0))
-    due = sched.pop_due(datetime(2026, 7, 6, 23, 59))
+    sched = RecurrenceScan(lower_source(text), start=datetime(2026, 7, 2, 0, 0))
+    due = sched.through(datetime(2026, 7, 6, 23, 59))
     # Thursday 07-02 and Monday 07-06 fire; Friday 07-03 is excluded
     assert [e.at for e in due] == [datetime(2026, 7, 2, 8, 0), datetime(2026, 7, 6, 8, 0)]
 
@@ -377,8 +423,8 @@ def test_exclude_calendar_subtracts_days_from_run_calendar() -> None:
         "insert_job: both_job\njob_type: c\ncommand: x\nmachine: m1\n"
         'date_conditions: 1\nrun_calendar: runs\nexclude_calendar: skips\nstart_times: "08:00"\n'
     )
-    sched = Scheduler(lower_source(text), start=datetime(2026, 7, 1, 0, 0))
-    due = sched.pop_due(datetime(2026, 7, 10, 0, 0))
+    sched = RecurrenceScan(lower_source(text), start=datetime(2026, 7, 1, 0, 0))
+    due = sched.through(datetime(2026, 7, 10, 0, 0))
     assert [e.at for e in due] == [datetime(2026, 7, 6, 8, 0)]
 
 
@@ -391,28 +437,28 @@ def test_run_calendar_membership_is_evaluated_on_the_local_day() -> None:
         "date_conditions: 1\nrun_calendar: nzd\ntimezone: Pacific/Auckland\n"
         'start_times: "00:30"\n'
     )
-    sched = Scheduler(lower_source(text), start=datetime(2026, 6, 29, 0, 0))
-    due = sched.pop_due(datetime(2026, 7, 2, 0, 0))
+    sched = RecurrenceScan(lower_source(text), start=datetime(2026, 6, 29, 0, 0))
+    due = sched.through(datetime(2026, 7, 2, 0, 0))
     assert [e.at for e in due] == [datetime(2026, 6, 30, 12, 30)]
 
 
 def test_exhausted_run_calendar_leaves_the_job_dormant() -> None:
     """(ss5 DL-56): a finite date list running out is the calendar meaning
-    what it says -- after the last row the job has no next occurrence and
-    pop_due drops it; never an error."""
+    what it says: after the last row there is no next occurrence."""
     text = (
         "calendar: once\n07/03/2026 00:00\n\n"
         "insert_job: one_shot\njob_type: c\ncommand: x\nmachine: m1\n"
         'date_conditions: 1\nrun_calendar: once\nstart_times: "08:00"\n'
     )
-    sched = Scheduler(lower_source(text), start=datetime(2026, 7, 1, 0, 0))
+    sched = RecurrenceScan(lower_source(text), start=datetime(2026, 7, 1, 0, 0))
     assert sched.next_occurrence() == datetime(2026, 7, 3, 8, 0)
-    due = sched.pop_due(datetime(2026, 7, 10, 0, 0))
+    due = sched.through(datetime(2026, 7, 10, 0, 0))
     assert [e.at for e in due] == [datetime(2026, 7, 3, 8, 0)]
-    assert sched.next_occurrence() is None
-    assert sched.pop_due(datetime(2027, 7, 10, 0, 0)) == []
+    last = datetime(2026, 7, 3, 8)
+    assert sched.next_occurrence(after=last) is None
+    assert sched.through(datetime(2027, 7, 10), after=last) == []
     # already exhausted at construction: dormant from the start
-    stale = Scheduler(lower_source(text), start=datetime(2026, 8, 1, 0, 0))
+    stale = RecurrenceScan(lower_source(text), start=datetime(2026, 8, 1, 0, 0))
     assert stale.next_occurrence() is None
 
 
@@ -420,23 +466,22 @@ def test_scheduler_refuses_dangling_defective_and_unparseable_calendars() -> Non
     """(ss5 DL-56/57): preflight ERROR territory -- a hand-built catalog
     that bypassed ss8 refuses comprehensibly, never guesses. Extended
     calendars refuse only for what the interpreter cannot express."""
-    from dsl41.runner_clock import EngineError
 
     job = (
         "insert_job: cal_job\njob_type: c\ncommand: x\nmachine: m1\n"
         'date_conditions: 1\nrun_calendar: {ref}\nstart_times: "08:00"\n'
     )
-    with pytest.raises(EngineError, match="no calendar definition"):
-        Scheduler(lower_source(job.format(ref="ghost")), start=datetime(2026, 7, 1, 0, 0))
+    with pytest.raises(JobTimerError, match="no calendar definition"):
+        RecurrenceScan(lower_source(job.format(ref="ghost")), start=datetime(2026, 7, 1, 0, 0))
     unknown = (
         "extended_calendar: rules\nworkday: mo,tu,we,th,fr\ncondition: MONTH#L\n\n"
         + job.format(ref="rules")
     )
-    with pytest.raises(EngineError, match="unknown date-condition token"):
-        Scheduler(lower_source(unknown), start=datetime(2026, 7, 1, 0, 0))
+    with pytest.raises(JobTimerError, match="unknown date-condition token"):
+        RecurrenceScan(lower_source(unknown), start=datetime(2026, 7, 1, 0, 0))
     bad_row = "calendar: bad\nnot-a-date\n\n" + job.format(ref="bad")
-    with pytest.raises(EngineError, match="unparseable date row"):
-        Scheduler(lower_source(bad_row), start=datetime(2026, 7, 1, 0, 0))
+    with pytest.raises(JobTimerError, match="unparseable date row"):
+        RecurrenceScan(lower_source(bad_row), start=datetime(2026, 7, 1, 0, 0))
 
 
 def test_scheduler_honors_extended_calendar_rules() -> None:
@@ -447,10 +492,10 @@ def test_scheduler_honors_extended_calendar_rules() -> None:
         "insert_job: monthly\njob_type: c\ncommand: x\nmachine: m1\n"
         'date_conditions: 1\nrun_calendar: eow\nstart_times: "08:00"\n'
     )
-    sched = Scheduler(lower_source(text), start=datetime(2026, 7, 1, 0, 0))
+    sched = RecurrenceScan(lower_source(text), start=datetime(2026, 7, 1, 0, 0))
     # July 31 2026 is a Friday; August's last workday is Monday the 31st
     assert sched.next_occurrence() == datetime(2026, 7, 31, 8, 0)
-    due = sched.pop_due(datetime(2026, 9, 1, 0, 0))
+    due = sched.through(datetime(2026, 9, 1, 0, 0))
     assert [e.at for e in due] == [datetime(2026, 7, 31, 8, 0), datetime(2026, 8, 31, 8, 0)]
 
 
@@ -465,8 +510,8 @@ def test_scheduler_run_calendar_without_start_times_fires_at_row_times() -> None
         "insert_job: rowtime\njob_type: c\ncommand: x\nmachine: m1\n"
         "date_conditions: 1\nrun_calendar: rows\n"
     )
-    sched = Scheduler(lower_source(text), start=datetime(2026, 7, 1, 0, 0))
-    due = sched.pop_due(datetime(2026, 8, 1, 0, 0))
+    sched = RecurrenceScan(lower_source(text), start=datetime(2026, 7, 1, 0, 0))
+    due = sched.through(datetime(2026, 8, 1, 0, 0))
     assert [e.at for e in due] == [
         datetime(2026, 7, 3, 9, 30),
         datetime(2026, 7, 3, 16, 0),
@@ -482,8 +527,8 @@ def test_scheduler_job_start_times_override_calendar_row_times() -> None:
         "insert_job: overridden\njob_type: c\ncommand: x\nmachine: m1\n"
         'date_conditions: 1\nrun_calendar: rows\nstart_times: "08:00"\n'
     )
-    sched = Scheduler(lower_source(text), start=datetime(2026, 7, 1, 0, 0))
-    assert [e.at for e in sched.pop_due(datetime(2026, 8, 1, 0, 0))] == [datetime(2026, 7, 3, 8, 0)]
+    sched = RecurrenceScan(lower_source(text), start=datetime(2026, 7, 1, 0, 0))
+    assert [e.at for e in sched.through(datetime(2026, 8, 1, 0, 0))] == [datetime(2026, 7, 3, 8, 0)]
 
 
 def test_scheduler_extended_run_calendar_without_start_times_ticks_at_midnight() -> None:
@@ -494,7 +539,7 @@ def test_scheduler_extended_run_calendar_without_start_times_ticks_at_midnight()
         "insert_job: gen_midnight\njob_type: c\ncommand: x\nmachine: m1\n"
         "date_conditions: 1\nrun_calendar: eow\n"
     )
-    sched = Scheduler(lower_source(text), start=datetime(2026, 7, 1, 0, 0))
+    sched = RecurrenceScan(lower_source(text), start=datetime(2026, 7, 1, 0, 0))
     assert sched.next_occurrence() == datetime(2026, 7, 31, 0, 0)  # July's last workday
 
 
@@ -855,14 +900,18 @@ def test_resume_real_domain_missed_ticks_are_dropped_and_journaled(
 
     engine = asyncio.run(scenario())
 
-    assert len(engine.drops) == 4
-    assert all(ev.kind == "STARTJOB" for ev, _ in engine.drops)
-    assert all("missed" in reason for _, reason in engine.drops)
-
+    assert not engine.drops
     records = read_journal(run_root)
-    drop_records = [r for r in records if r.get("rec") == "drop"]
-    assert len(drop_records) == 4
-    assert all(r["kind"] == "STARTJOB" for r in drop_records)
+    assert [item for record in records for item in record.get("schedule_settlements", [])] == [
+        {
+            "job": "mts_job",
+            "reason": "downtime",
+            "count": 4,
+            "first": "2026-07-01T08:30:00",
+            "last": "2026-07-01T10:00:00",
+        },
+    ]
+    assert not [record for record in records if record.get("rec") == "drop"]
     assert capsys.readouterr().err == (
         "engine was down 2026-07-01T10:05:00 to 2026-07-01T12:05:00; "
         "4 scheduled starts were missed and will not run late\n"
@@ -942,7 +991,6 @@ def test_dl45_a_same_instant_sibling_lost_to_the_crash_is_dropped_not_forgotten(
     position = Position()
     for _, record in read_records(run_root):
         position.note(record)
-    assert position.frontier == tick  # the frontier IS the tick
     if regressed:
         assert position.last_at == tick + timedelta(minutes=5)
     assert capsys.readouterr().err == ""
@@ -962,17 +1010,21 @@ def test_dl45_a_same_instant_sibling_lost_to_the_crash_is_dropped_not_forgotten(
         return engine
 
     engine = asyncio.run(phase2())
-    assert [(ev.at, ev.payload["job"]) for ev, _ in engine.drops] == [(tick, "sib_b")]
-    assert all("missed" in reason for _, reason in engine.drops)
-
+    assert not engine.drops
     after = read_journal(wal)
-    drops = [(r["at"], r["payload"]["job"]) for r in after if r.get("rec") == "drop"]
-    assert drops == [(tick.isoformat(), "sib_b")]
-    # the surviving sibling is neither re-admitted nor dropped a second time
+    assert [item for row in after for item in row.get("schedule_settlements", [])] == [
+        {
+            "job": "sib_b",
+            "reason": "downtime",
+            "count": 1,
+            "first": tick.isoformat(),
+            "last": tick.isoformat(),
+        },
+    ]
     admitted = [
-        (r["at"], r["payload"]["job"])
-        for r in after
-        if r.get("rec") == "input" and r.get("source") == "scheduler"
+        (row["schedule"]["occurrence"]["due"], row["payload"]["job"])
+        for row in after
+        if row.get("schedule", {}).get("action") == "tick"
     ]
     assert admitted == [(tick.isoformat(), "sib_a")]
     stderr = capsys.readouterr().err
@@ -988,22 +1040,10 @@ def test_dl45_a_same_instant_sibling_lost_to_the_crash_is_dropped_not_forgotten(
 
 
 @pytest.mark.usefixtures("local_timezone")
-def test_dl174_a_tick_at_a_drop_frontier_is_dropped_once_across_three_resumes(
+def test_dl174_a_missed_occurrence_is_settled_once_across_three_resumes(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """(ss5/ss7, DL-166's own deferred finding, paid here as PR-25b):
-    the scheduler frontier counts `drop` records as well as `input` ones
-    (PR-25a), but the old `replayed_ticks` dedup set only ever looked at
-    `input`. So when the frontier IS a drop's instant, the next resume
-    re-anchors there, re-derives the SAME tick, finds it in neither dedup
-    source, and drops and journals it AGAIN -- once per resume.
-
-    A genesis root with one job ticking once at 10:00, resumed three times
-    with `now` past the tick, must hold exactly ONE `drop` record for it:
-    the first resume adjudicates the tick, and every later resume's sweep
-    has to read that adjudication off the journal rather than repeat it.
-    `Engine.drops` and the startup summary (DL-476) report the tick once,
-    from the resume that made the verdict. Later resumes report nothing."""
+    """One committed downtime interval, then two same-floor resumes (DL-591)."""
     text = (
         "insert_job: once_job\njob_type: c\ncommand: x\nmachine: m1\n"
         'date_conditions: 1\ndays_of_week: all\nstart_times: "10:00"\n'
@@ -1026,8 +1066,10 @@ def test_dl174_a_tick_at_a_drop_frontier_is_dropped_once_across_three_resumes(
     genesis.journal.close()
     assert capsys.readouterr().err == ""
 
-    def drop_records() -> list[dict]:
-        return [r for r in read_journal(run_root) if r.get("rec") == "drop"]
+    def intervals() -> list[dict]:
+        return [
+            item for row in read_journal(run_root) for item in row.get("schedule_settlements", [])
+        ]
 
     async def one_resume() -> Engine:
         engine = await resume_run(
@@ -1044,30 +1086,24 @@ def test_dl174_a_tick_at_a_drop_frontier_is_dropped_once_across_three_resumes(
         engine.journal.close()
         return engine
 
+    expected = {
+        "job": "once_job",
+        "reason": "downtime",
+        "count": 1,
+        "first": tick.isoformat(),
+        "last": tick.isoformat(),
+    }
     first = asyncio.run(one_resume())
-    assert len(drop_records()) == 1  # the tick's first, real adjudication
-    assert [ev.at for ev, _ in first.drops] == [tick]
+    assert intervals() == [expected] and not first.drops
     assert capsys.readouterr().err == (
         "engine was down 2026-07-01T11:00:00 to 2026-07-01T12:05:00; "
         "1 scheduled start was missed and will not run late\n"
         "  once_job: 1 missed, last 2026-07-01T12:00:00\n"
     )
-
-    second = asyncio.run(one_resume())
-    assert len(drop_records()) == 1  # a second resume must read it, not redo it
-    assert second.drops == []  # already adjudicated -- nothing new to report
-    assert capsys.readouterr().err == ""
-
-    third = asyncio.run(one_resume())
-    assert len(drop_records()) == 1  # and a third
-    assert third.drops == []
-    assert capsys.readouterr().err == ""
-
-    only = drop_records()[0]
-    assert only["kind"] == "STARTJOB"
-    assert only["at"] == tick.isoformat()
-    assert only["payload"]["job"] == "once_job"
-    assert "missed" in only["reason"]
+    for _ in range(2):
+        resumed = asyncio.run(one_resume())
+        assert intervals() == [expected] and not resumed.drops
+        assert capsys.readouterr().err == ""
 
 
 @pytest.mark.usefixtures("local_timezone")
@@ -1078,10 +1114,13 @@ def test_missed_start_lines_sort_jobs_and_take_the_latest_tick() -> None:
         Event(at=start + timedelta(hours=1), kind="STARTJOB", payload={"job": "alpha"}),
         Event(at=start, kind="STARTJOB", payload={"job": "zebra"}),
     ]
-    assert _missed_start_lines(
+    assert missed_start_lines(
         start,
         start + timedelta(hours=3),
-        [(t, "missed") for t in ticks],
+        tuple(
+            ScheduleSettlement(job=t.job(), reason="downtime", count=1, first=t.at, last=t.at)
+            for t in ticks
+        ),
         {"alpha": JobRuntime(), "zebra": JobRuntime()},
     ) == [
         "engine was down 2026-07-01T10:00:00 to 2026-07-01T13:00:00; "
@@ -1093,13 +1132,13 @@ def test_missed_start_lines_sort_jobs_and_take_the_latest_tick() -> None:
 
 @pytest.mark.parametrize("all_excluded", [False, True])
 @pytest.mark.parametrize("snapshot", [False, True])
-def test_missed_start_report_uses_recovered_flags_but_keeps_every_drop(
+def test_missed_start_report_uses_recovered_flags_but_keeps_every_settlement(
     tmp_path, capsys, monkeypatch, all_excluded, snapshot
 ):
-    from dsl41 import runner_startup
+    from dsl41 import start_refusals
 
     monkeypatch.setattr(
-        runner_startup, "format_local_at", lambda at: at.isoformat(timespec="seconds")
+        start_refusals, "format_local_at", lambda at: at.isoformat(timespec="seconds")
     )
     flags = {"held_armed": "ON_HOLD", "iced": "ON_ICE", "both": "ON_HOLD"}
     if not all_excluded:
@@ -1145,7 +1184,6 @@ def test_missed_start_report_uses_recovered_flags_but_keeps_every_drop(
             adapters={"CMD": FakeAdapter()},
             scheduler=Scheduler(catalog, start=start),
         )
-        assert len(resumed.drops) == len(flags) * 2
         await resumed.run_until_quiescent(now)
         await resumed.shutdown()
         assert resumed.journal is not None
@@ -1168,15 +1206,13 @@ def test_missed_start_report_uses_recovered_flags_but_keeps_every_drop(
             "  ordinary: 2 missed, last 2026-07-01T11:00:00",
         ]
     )
-    drops = [record for record in read_journal(root) if record.get("rec") == "drop"]
-    assert len(drops) == len(flags) * 2
-    assert {(r["payload"]["job"], r["at"]) for r in drops} == {
-        (name, start.replace(hour=hour).isoformat()) for name in flags for hour in (10, 11)
-    }
+    intervals = [item for row in read_journal(root) for item in row.get("schedule_settlements", [])]
+    assert {row["job"]: row["count"] for row in intervals} == dict.fromkeys(flags, 2)
     assert all(
-        r["kind"] == "STARTJOB"
-        and r["reason"] == "scheduler tick missed while the engine was down; not fired late"
-        for r in drops
+        row["reason"] == "downtime"
+        and row["first"] == start.replace(hour=10).isoformat()
+        and row["last"] == start.replace(hour=11).isoformat()
+        for row in intervals
     )
 
 
@@ -1190,21 +1226,21 @@ def test_missed_start_report_uses_recovered_flags_but_keeps_every_drop(
 )
 @pytest.mark.parametrize("reported_hour", [10, 12])
 def test_missed_start_from_excludes_the_earliest_left_out_tick(monkeypatch, runtime, reported_hour):
-    from dsl41 import runner_startup
+    from dsl41 import start_refusals
 
     monkeypatch.setattr(
-        runner_startup, "format_local_at", lambda at: at.isoformat(timespec="seconds")
+        start_refusals, "format_local_at", lambda at: at.isoformat(timespec="seconds")
     )
     day = datetime(2026, 7, 1)
     skipped = day.replace(hour=9)
     last_record = day.replace(hour=11)
     reported = day.replace(hour=reported_hour)
     upto = day.replace(hour=13)
-    missed = [
-        (Event(at=skipped, kind="STARTJOB", payload={"job": "left_out"}), "missed"),
-        (Event(at=reported, kind="STARTJOB", payload={"job": "counts"}), "missed"),
-    ]
-    assert _missed_start_lines(
+    missed = (
+        ScheduleSettlement(job="left_out", reason="downtime", count=1, first=skipped, last=skipped),
+        ScheduleSettlement(job="counts", reason="downtime", count=1, first=reported, last=reported),
+    )
+    assert missed_start_lines(
         last_record, upto, missed, {"left_out": runtime, "counts": JobRuntime(on_hold=True)}
     ) == [
         f"engine was down {min(last_record, reported).isoformat(timespec='seconds')} "
@@ -1244,7 +1280,6 @@ def test_missed_start_report_is_silent_or_two_lines_for_480_ticks(
             adapters={"CMD": FakeAdapter()},
             scheduler=Scheduler(catalog, start=start),
         )
-        assert len(engine.drops) == days * 48
         await engine.run_until_quiescent(engine.clock.now())
         await engine.shutdown()
         assert engine.journal is not None
@@ -1258,7 +1293,14 @@ def test_missed_start_report_is_silent_or_two_lines_for_480_ticks(
         if days
         else ""
     )
-    assert len([r for r in read_journal(run_root) if r.get("rec") == "drop"]) == days * 48
+    assert (
+        sum(
+            item["count"]
+            for row in read_journal(run_root)
+            for item in row.get("schedule_settlements", [])
+        )
+        == days * 48
+    )
 
 
 @pytest.mark.usefixtures("local_timezone")
@@ -1298,6 +1340,7 @@ def test_missed_start_from_includes_engine_records(
             adapters={"CMD": FakeAdapter()},
             scheduler=Scheduler(catalog, start=start),
         )
+        await engine.run_until_quiescent(engine.clock.now())
         await engine.shutdown()
         assert engine.journal is not None
         engine.journal.close()
@@ -1333,7 +1376,10 @@ def test_missed_start_from_uses_normal_stop_after_idle_stretch(
             settings=EngineSettings(),
         )
         engine.inject(Event(at=start, kind="STARTJOB", payload={"job": "idle"}))
-        await engine.run_until_quiescent(start)
+        async with asyncio.timeout(3):
+            while engine.oracle.store.job["idle"].status != "SUCCESS":
+                await engine.run_until_quiescent(start)
+                await asyncio.sleep(0)
         clock.at = stopped_at
         stop = engine.request_stop()
         await engine.run_until_quiescent(stopped_at)
@@ -1404,6 +1450,7 @@ def test_missed_start_from_falls_back_to_snapshot_with_no_tail(
             adapters={"CMD": FakeAdapter()},
             scheduler=Scheduler(catalog, start=start),
         )
+        await engine.run_until_quiescent(engine.clock.now())
         await engine.shutdown()
         assert engine.journal is not None
         engine.journal.close()
@@ -1456,14 +1503,17 @@ def test_missed_start_from_clamps_after_shutdown_during_startup(
         engine.journal.close()
 
     asyncio.run(resume(True))
-    assert not [r for r in read_journal(run_root) if r.get("rec") == "drop"]
-    capsys.readouterr()
-    asyncio.run(resume(False))
     assert capsys.readouterr().err == (
-        "engine was down 2026-07-01T12:00:00 to 2026-07-01T13:05:00; "
+        "engine was down 2026-07-01T11:00:00 to 2026-07-01T13:00:00; "
         "1 scheduled start was missed and will not run late\n"
         "  catchup: 1 missed, last 2026-07-01T12:00:00\n"
     )
+    asyncio.run(resume(False))
+    assert capsys.readouterr().err == ""
+    intervals = [
+        item for row in read_journal(run_root) for item in row.get("schedule_settlements", [])
+    ]
+    assert [item["count"] for item in intervals] == [1]
 
 
 # ------------------------------------------------------------------ 6. preflight
@@ -2488,12 +2538,12 @@ def _dst_ticks(
         "insert_job: dj\njob_type: c\ncommand: x\nmachine: m1\n"
         f"date_conditions: 1\ndays_of_week: all\n{attrs}timezone: {zone}\n"
     )
-    sched = Scheduler(
+    sched = RecurrenceScan(
         lower_source(text),
         start=start,
         semantics=resolve_switches({"dst-start-times": switch}),
     )
-    return [e.at for e in sched.pop_due(upto)]
+    return [e.at for e in sched.through(upto)]
 
 
 @pytest.mark.parametrize(

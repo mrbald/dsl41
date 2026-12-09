@@ -100,6 +100,7 @@ from dataclasses import replace
 from typing import Final, Literal
 
 from dsl41.job_chart_events import (
+    StartVerdict as StartVerdict,
     ADMITTED_START,
     FORCE_STARTJOB,
     ICE_MOVED,
@@ -172,21 +173,6 @@ def _nested_starts(ctx: Context) -> int:
 
 # ---- the start attempt (SEM-10, SEM-20 to SEM-23, SEM-32, SEM-33, DL-50)
 
-type StartVerdict = Literal[
-    "refused",
-    "ignored",
-    "arm",
-    "bounded",
-    "settle_first",
-    "bypass",
-    "on_held",
-    "queue",
-    "admit",
-    "skip",
-    "skip_member",
-    "skip_inactive_member",
-]
-
 
 def start_verdict(ctx: Context) -> StartVerdict:
     """What a start attempt comes to, in the order the rule code tests it.
@@ -200,6 +186,8 @@ def start_verdict(ctx: Context) -> StartVerdict:
     attempt: StartAttempt = ctx.event.payload
     data: JobData = ctx.data
     active = ctx.active
+    if attempt.halted:
+        return "ignored"
     if attempt.decided:
         if _inside_window(attempt) or _live_or_queued(active):
             return "ignored"
@@ -341,74 +329,80 @@ def _skipped(attempt: StartAttempt, active: frozenset[str]) -> StartVerdict:
     return "skip_member" if in_run else "ignored"
 
 
+def _start_verdict(ctx: Context) -> StartVerdict:
+    attempt: StartAttempt = ctx.event.payload
+    resolve = getattr(attempt, "resolve", None)
+    return start_verdict(ctx) if resolve is None else resolve(ctx, start_verdict)
+
+
 def start_refused(ctx: Context) -> bool:
     """`start_verdict` is `refused`: a START_REFUSED line, no move."""
-    return start_verdict(ctx) == "refused"
+    return _start_verdict(ctx) == "refused"
 
 
 def start_moves_nothing(ctx: Context) -> bool:
     """`start_verdict` is `ignored`: the status does not move, and nothing latches."""
-    return start_verdict(ctx) == "ignored"
+    return _start_verdict(ctx) == "ignored"
 
 
 def start_arms(ctx: Context) -> bool:
     """`start_verdict` is `arm`: the tick latches (SEM-32, DL-54)."""
-    return start_verdict(ctx) == "arm"
+    return _start_verdict(ctx) == "arm"
 
 
 def start_bounded(ctx: Context) -> bool:
     """`start_verdict` is `bounded`: the item descends from `MAX_NESTED_STARTS`
     admitted starts of the job (DL-304), so a START_REFUSED line, whoever
     asked, and no move."""
-    return start_verdict(ctx) == "bounded"
+    return _start_verdict(ctx) == "bounded"
 
 
 def start_settles_first(ctx: Context) -> bool:
     """`start_verdict` is `settle_first`: past the bound, a run of the job
     ended and its settlement still waits behind the box rules (DL-340). The
     tier settles it, and the same attempt is made again."""
-    return start_verdict(ctx) == "settle_first"
+    return _start_verdict(ctx) == "settle_first"
 
 
 def start_bypasses(ctx: Context) -> bool:
     """`start_verdict` is `bypass`: ON_NOEXEC on the job or a box above it (SEM-22)."""
-    return start_verdict(ctx) == "bypass"
+    return _start_verdict(ctx) == "bypass"
 
 
 def start_admits_job(ctx: Context) -> bool:
     """`start_verdict` is `admit`, and the data says the job is not a box."""
-    return start_verdict(ctx) == "admit" and is_job(ctx)
+    return _start_verdict(ctx) == "admit" and is_job(ctx)
 
 
 def start_admits_box(ctx: Context) -> bool:
     """`start_verdict` is `admit`, and the data says the job is a box."""
-    return start_verdict(ctx) == "admit" and is_box(ctx)
+    return _start_verdict(ctx) == "admit" and is_box(ctx)
 
 
 def start_queues(ctx: Context) -> bool:
     """`start_verdict` is `queue`: not admissible (DL-50)."""
-    return start_verdict(ctx) == "queue"
+    return _start_verdict(ctx) == "queue"
 
 
 def start_on_held(ctx: Context) -> bool:
     """`start_verdict` is `on_held`: forced, FAILED, and `held` (DL-256)."""
-    return start_verdict(ctx) == "on_held"
+    return _start_verdict(ctx) == "on_held"
 
 
 def start_skips(ctx: Context) -> bool:
     """`start_verdict` is `skip`: a job in no box, outside its window (SEM-33)."""
-    return start_verdict(ctx) == "skip"
+    return _start_verdict(ctx) == "skip"
 
 
 def start_skips_member(ctx: Context) -> bool:
     """`start_verdict` is `skip_member`: a member of a RUNNING box (DL-154)."""
-    return start_verdict(ctx) == "skip_member"
+    return _start_verdict(ctx) == "skip_member"
 
 
 def start_skips_inactive_member(ctx: Context) -> bool:
     """`start_verdict` is `skip_inactive_member`: an INACTIVE member of a
     RUNNING box it has not run in (DL-154): resolved with no move."""
-    return start_verdict(ctx) == "skip_inactive_member"
+    return _start_verdict(ctx) == "skip_inactive_member"
 
 
 # ---- the queue scan (DL-50, DL-247, DL-257)
@@ -426,35 +420,40 @@ def readmit_verdict(ctx: Context) -> ReadmitVerdict:
     active = ctx.active
     if scan.box == "idle":
         return "keep" if scan.keep_stopped else "cancel"
-    if "hold_on" in active or not scan.admissible:
+    if scan.halted or "hold_on" in active or not scan.admissible:
         return "keep"
     return "leave" if scan.recheck_fails else "admit"
 
 
+def _readmit_verdict(ctx: Context) -> ReadmitVerdict:
+    resolve = getattr(ctx.event.payload, "resolve", None)
+    return readmit_verdict(ctx) if resolve is None else resolve(ctx, readmit_verdict)
+
+
 def readmit_admits(ctx: Context) -> bool:
     """`readmit_verdict` is `admit`."""
-    return readmit_verdict(ctx) == "admit"
+    return _readmit_verdict(ctx) == "admit"
 
 
 def readmit_cancels(ctx: Context) -> bool:
     """`readmit_verdict` is `cancel`: the member's box stopped running."""
-    return readmit_verdict(ctx) == "cancel"
+    return _readmit_verdict(ctx) == "cancel"
 
 
 def readmit_leaves_armed(ctx: Context) -> bool:
     """`readmit_verdict` is `leave`: the queued recheck failed (DL-257); the payload: the
     waiter is armed."""
-    return readmit_verdict(ctx) == "leave" and armed(ctx)
+    return _readmit_verdict(ctx) == "leave" and armed(ctx)
 
 
 def readmit_leaves_unarmed(ctx: Context) -> bool:
     """`readmit_verdict` is `leave`; the payload: the waiter is not armed."""
-    return readmit_verdict(ctx) == "leave" and unarmed(ctx)
+    return _readmit_verdict(ctx) == "leave" and unarmed(ctx)
 
 
 def readmit_keeps(ctx: Context) -> bool:
     """`readmit_verdict` is `keep`: held, not admissible, or kept by an admit-only scan."""
-    return readmit_verdict(ctx) == "keep"
+    return _readmit_verdict(ctx) == "keep"
 
 
 # ---- the gates an explanation names (DL-534)

@@ -24,7 +24,6 @@ from dsl41.runner_adapters import FakeAdapter
 from dsl41.runner_clock import RealClock
 from dsl41.runner_control import ControlClient, ControlClientError, ControlServer
 from dsl41.runner_config import EngineSettings
-from dsl41.runner_scheduler import Scheduler
 from dsl41.runner_startup import resume_run, start_run
 from dsl41.runner_tui import (
     ApplyConfirmScreen,
@@ -39,6 +38,10 @@ from dsl41.runner_tui import (
 TEXT = "insert_job: live_job\njob_type: c\ncommand: true\n"
 T0 = datetime(2026, 7, 1, 8)
 SCHEDULED = TEXT + 'date_conditions: 1\ndays_of_week: all\nstart_mins: "0,1,2,3"\n'
+IDLE_REFUSALS = (
+    "insert_job: closed_box\njob_type: b\n\n" + TEXT + "box_name: closed_box\n"
+    'date_conditions: 1\ndays_of_week: all\nstart_mins: "1,2,3"\n'
+)
 
 
 class _Clock(RealClock):
@@ -89,7 +92,7 @@ async def _engine_run(
     options = dict(
         clock=clock,
         adapters={"CMD": FakeAdapter(default=None)},
-        scheduler=Scheduler(catalog, start=clock.now()),
+        enable_schedules=True,
         settings=EngineSettings(snapshot_interval_s=1),
         hold_open=True,
     )
@@ -592,13 +595,17 @@ def test_pilot_scheduler_ticks_flush_a_repeat_summary_on_the_next_job_entry(
 ) -> None:
     async def scenario() -> None:
         clock = _Clock()
-        async with _engine_run(short_root / "run", SCHEDULED, clock) as (_, server):
+        async with _engine_run(short_root / "run", IDLE_REFUSALS, clock) as (_, server):
             app = RunnerApp(server.path)
             async with app.run_test(size=(180, 40)) as pilot:
                 await _wait_for_ui(pilot, lambda: "live_job" in app._rows)
                 clock.advance(T0)
                 await _wait_for_ui(
-                    pilot, lambda: app._jobs_snapshot["live_job"]["status"] == "RUNNING"
+                    pilot,
+                    lambda: (
+                        app._jobs_snapshot["live_job"]["status"] == "INACTIVE"
+                        and app._jobs_snapshot["closed_box"]["status"] == "INACTIVE"
+                    ),
                 )
                 for minute in (1, 2, 3):
                     clock.advance(T0 + timedelta(minutes=minute))
@@ -606,6 +613,7 @@ def test_pilot_scheduler_ticks_flush_a_repeat_summary_on_the_next_job_entry(
                 assert _console(app).count("START_REFUSED") == 1
                 console = app.query_one("#console", RichLog)
                 first = next(line for line in console.lines if "START_REFUSED" in line.text)
+                assert "box" in first.text.lower()
                 assert any(
                     segment.style and segment.style.color and segment.style.color.name == "yellow"
                     for segment in first
@@ -620,7 +628,7 @@ def test_pilot_scheduler_ticks_flush_a_repeat_summary_on_the_next_job_entry(
                 summary = next(line for line in console.lines if "more times" in line.text)
                 assert any(segment.style and segment.style.dim for segment in summary)
                 assert _console(app).index("repeated2moretimes") < _console(app).index(
-                    "RUNNING->SUCCESS"
+                    "INACTIVE->SUCCESS"
                 )
 
     asyncio.run(scenario())
@@ -675,7 +683,7 @@ def test_pilot_restart_keeps_the_history_or_joins_again_and_flushes_pending_refu
         root = short_root / "run"
         clock = _Clock()
         text = (
-            SCHEDULED + "\ninsert_job: gate\njob_type: c\ncommand: true\n\n"
+            IDLE_REFUSALS + "\ninsert_job: gate\njob_type: c\ncommand: true\n\n"
             "insert_job: alarm_job\njob_type: c\ncommand: true\ncondition: s(gate)\n"
             'date_conditions: 1\ndays_of_week: all\nstart_times: "08:00"\nmust_start_times: +1\n'
         )
@@ -686,7 +694,11 @@ def test_pilot_restart_keeps_the_history_or_joins_again_and_flushes_pending_refu
                 await _wait_for_ui(pilot, lambda: "live_job" in app._rows)
                 clock.advance(T0)
                 await _wait_for_ui(
-                    pilot, lambda: app._jobs_snapshot["live_job"]["status"] == "RUNNING"
+                    pilot,
+                    lambda: (
+                        app._jobs_snapshot["live_job"]["status"] == "INACTIVE"
+                        and app._jobs_snapshot["closed_box"]["status"] == "INACTIVE"
+                    ),
                 )
                 for minute in (1, 2, 3):
                     clock.advance(T0 + timedelta(minutes=minute))
@@ -712,7 +724,7 @@ def test_pilot_restart_keeps_the_history_or_joins_again_and_flushes_pending_refu
                     assert _console(app).count(restarted) == 1
                     assert app._alarm_count("alarm_job") == 1
                     assert "RESTART" not in _console(app)
-                    # the popup reads the run's total from the engine's store, across the restart
+                    # The idle refusal is still diagnostic; it is not a busy schedule settlement.
                     app._choose("live_job")
                     app.query_one("#jobs", DataTable).focus()
                     await pilot.press("d")
@@ -720,7 +732,7 @@ def test_pilot_restart_keeps_the_history_or_joins_again_and_flushes_pending_refu
                     await _wait_for_ui(
                         pilot,
                         lambda: (
-                            "scheduler refusals: 3 (run 1)"
+                            "box:     closed_box"
                             in str(app.screen.query_one("#specbox Static", Static).content)
                         ),
                     )

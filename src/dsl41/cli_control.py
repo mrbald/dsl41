@@ -154,7 +154,7 @@ def sendevent(
         help="The event, here or as -E EVENT, once."
         " One of STARTJOB, FORCE_STARTJOB, KILLJOB, SEND_SIGNAL, ON_ICE, OFF_ICE,"
         " ON_HOLD, OFF_HOLD, ON_NOEXEC, OFF_NOEXEC, DISARM, RELEASE_RESOURCE,"
-        " SET_GLOBAL, CHANGE_STATUS. The vendor's names "
+        " CLEAR_SCHEDULE_FAULT, SET_GLOBAL, CHANGE_STATUS. The vendor's names "
         + ", ".join(VENDOR_EVENT_NAMES)
         + " send the same events as the names without JOB_. DISARM clears the"
         " job's armed latch and does nothing else. RELEASE_RESOURCE frees the"

@@ -57,7 +57,7 @@ from typing import Any, Final
 from dsl41.runner_store import RawBatch, SqliteStore, covered_parts
 
 #: The layout this build writes and reads; a file with any other is refused by name.
-ARCHIVE_LAYOUT: Final[str] = "dsl41-archive-content-1"
+ARCHIVE_LAYOUT: Final[str] = "dsl41-archive-content-2"
 
 #: How long the shutdown waits for the worker to end.
 STOP_DEADLINE_S: Final[float] = 5.0
@@ -335,6 +335,18 @@ _SCHEMA: Final[tuple[str, ...]] = (
         created_at TEXT,
         first_archived_at TEXT NOT NULL
     )""",
+    """CREATE TABLE IF NOT EXISTS archive_cutovers (
+        root_id TEXT PRIMARY KEY,
+        source_state TEXT NOT NULL,
+        target_state TEXT NOT NULL,
+        last_source_seq INTEGER NOT NULL
+    )""",
+    """CREATE VIEW IF NOT EXISTS record_state AS
+        SELECT record.root_id, record.seq, record.digest,
+               CASE WHEN record.seq > cut.last_source_seq THEN cut.target_state
+                    ELSE root.state_version END AS state_version
+        FROM records AS record JOIN roots AS root USING (root_id)
+        LEFT JOIN archive_cutovers AS cut USING (root_id)""",
     # the journal row as it was, keyed by its content; no unique key on request_id
     """CREATE TABLE IF NOT EXISTS records (
         root_id TEXT NOT NULL,
@@ -777,7 +789,9 @@ def _check_layout(db: sqlite3.Connection, path: Path) -> None:
     if "meta" in tables:
         found = {str(k): str(v) for k, v in db.execute("SELECT key, value FROM meta")}
     if found.get("layout") == ARCHIVE_LAYOUT:
-        return
+        if {"archive_cutovers", "record_state"} <= tables:
+            return
+        raise ArchiveStopped(f"{path}: archive cutover layout is incomplete")
     if "layout" in found:
         name = repr(found["layout"])
     elif "layout_version" in found:
@@ -1083,9 +1097,22 @@ class Archive:
         without its header, stops the worker."""
         stamp = image.stamp
         found = self._db.execute(
-            "SELECT first_archived_at FROM roots WHERE root_id = ?", (self.root,)
+            "SELECT first_archived_at, state_version FROM roots WHERE root_id = ?", (self.root,)
         ).fetchone()
         image.stamps[("root",)] = stamp if found is None else str(found[0])
+        cutover = self._db.execute(
+            "SELECT source_state, target_state, last_source_seq FROM archive_cutovers"
+            " WHERE root_id = ?",
+            (self.root,),
+        ).fetchone()
+        if cutover is not None and cutover[1] == image.root[0]:
+            if (found is not None and found[1] != cutover[0]) or cutover[2] > image.last_seq:
+                raise ArchiveStopped(
+                    f"root {self.root}: live journal disagrees with its archive cutover"
+                )
+            image.root = (cutover[0], *image.root[1:])
+        elif found is not None and found[1] != image.root[0]:
+            raise ArchiveStopped(f"root {self.root}: live state version has no archive cutover")
         for rev, config in sorted({*image.configs, *image.bound}):
             what = f"configs row at rev {rev}"
             stored = self._db.execute(

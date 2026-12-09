@@ -29122,3 +29122,208 @@ relitigate an entry; append a new one.
   scheduler.
   THE REASON. A caller can query the trigger at different instants without advancing the
   scheduler's pending ticks.
+- DL-591 Each job owns its pending occurrence and settled schedule boundary
+  (2026-12-08; owner approval; narrows DL-590; job_schedule.py, job_timer.py,
+  oracle.py, oracle_state.py, oracle_writers.py, runner.py, runner_admission.py;
+  docs: runner-design, control-protocol, protocol-evolution)
+  THE RULE. A detached TimerSpec supplies recurrence. The job owns its settled
+  boundary and at most one pending occurrence. A busy or halted job has no
+  pending occurrence. Running, held and armed retain their separate meanings.
+  The loop selects due occurrences by time and job name. A trusted tick names
+  the original slot, its unique token and the intended job revision. The
+  ordinary time half runs before the gate. A matching tick consumes the slot
+  even if its start condition declines. A stale token cannot retire a later
+  occurrence. A revision mismatch with a still-current occurrence leaves it
+  for a fresh selection. Published schedule changes count in the once-per-input
+  job revision. Exact retries use the same admission decision as other commands.
+  A fresh production root or rehearsal admits RESUME before selecting a tick.
+  Recovery records the admission bound and downtime floor separately. The
+  schedule floor does not advance ordinary deadlines or replace real exit
+  evidence. A busy period accounts through its end, then through any saved
+  downtime floor. Ordinary exhaustion leaves the job dormant.
+  A native edit accounts the old schedule through the applied instant. The
+  replacement schedule starts strictly after it. Keep the pending identity
+  when the effective schedule stays equivalent. An own-definition edit
+  invalidates an earlier arm. A referenced dependency edit requalifies future
+  occurrences without erasing a previously adjudicated arm. Removing date
+  conditions can give a waiting member one ordinary reconsideration in its
+  current box. Start eligibility consumes a refused opportunity. The update
+  owes no deferred retry for it. The halt survives a repair. This settles
+  BUG-120 and BUG-121.
+  THE REASON. One job can decide a tick, its independent start-condition latch
+  and its schedule progress in the same input. Replay uses the admitted facts
+  at the same boundary.
+- DL-592 A named schedule refusal halts new starts until an operator clear
+  (2026-12-08; owner approval; autocal.py, job_schedule.py, job_timer.py,
+  oracle_writers.py, runner_preflight.py, runner_startup.py, runner_admission.py,
+  runner_journal.py, runner_control.py; docs: access-model, control-protocol,
+  protocol-evolution, runner-design, deploy, incident-triage)
+  THE RULE. A recoverable rule refusal is typed and names the job, operation
+  and trustworthy slot or interval. The bounded SEM-38 replacement walk is a
+  qualified producer. Discard the failed calculation. Commit the halt and its
+  receipt with the input or configuration application, preserving other
+  independently authorized work. The receipt controls replay. Emit the live
+  diagnostic after commit. A lost stderr line leaves the durable finding.
+  A later-day startup of accepted active state records this type of refusal
+  through RESUME. A restored open update's candidate receives structural and
+  execution validation before recovery, then its schedule is evaluated when
+  it applies. Static refusals and unexpected or shared errors stand. A fatal
+  error keeps its cause and committed prefix.
+  CLEAR_SCHEDULE_FAULT is an ops-tier command with the intended job revision.
+  It qualifies the job under its current accepted definition and the
+  relevant schedule operation. Success clears the fault and records the
+  unaccounted interval. Only slots after release can become eligible.
+  A valid empty schedule clears to dormant. A failed qualification leaves
+  the earlier fault. Hold and ice remain distinct. Repair, restart, force
+  start and hold release do not clear faults. Clear does not revive a
+  refused opportunity. A new episode moves the job revision. An exact retry
+  returns the recorded decision for the original episode.
+- DL-593 Bind the first stop and the eventual outcome to the observed attempt
+  (2026-12-08; owner approval; runner.py, runner_admission.py, runner_attempts.py,
+  runner_journal.py, runner_startup.py; docs: control-protocol, protocol-evolution,
+  runner-design)
+  THE RULE. An oracle stop records its first authorized command against the
+  open attempt in the deciding admission before effect delivery. A mandatory
+  member stop keeps that authority if the member's schedule refuses. A fresh
+  KILLJOB while a stop is already in progress acknowledges the first stop.
+  This includes a live attempt stopping for a configuration update. The
+  first cause and delivery policy stay in force. The job's current run and
+  the attempt ledger determine its stop eligibility. The eligibility
+  changes the public job revision when a first stop protects a live run
+  and when only an unpaid replacement remains. The terminal result of
+  an already stopped attempt protects that run until it is interpreted
+  or the logical run changes. One commit moves the revision at most once.
+  Exact retry returns the retained no-op reason, owner and revision.
+  An ended attempt keeps
+  its observed result. A later limit leaves an unpaid terminal interpretation
+  owed. A logical run end can supersede an owed replacement without signalling
+  the ended attempt. A fault withholds new replacement permission. Retain
+  work authorized before the fault, and reconcile dispatch and outcome under
+  the wrapper's existing identity and interruption rules.
+  BUG-133. An earlier deadline and a late success give the same logical
+  result whether recovery runs through or dies after recording the raw
+  outcome and plan. The first observation of an open attempt during
+  recovery records its effective terminal feed time with that plan. The ordinary
+  time half still runs through that instant. A later deadline leaves
+  the terminal interpretation owed. A later recovery preserves this
+  comparison even when the journal admission frontier has moved. Recovered
+  feeds at the same instant take the order of their durable plans.
+  A clear can pay an exact, still qualifying terminal step in the clear's
+  transaction. A step made stale by an accepted status change remains on its
+  ordinary completion path and records its stale disposition once. The raw
+  outcome remains evidence. Preserve the authority and exact identity of any
+  earlier replacement plan that remains owed after clear.
+  A terminal admission names the exact protected plan it closes. Its done
+  mark retires that owner in the same job revision as any logical change.
+  A rejected or quarantined terminal input leaves its decision and raw
+  outcome visible and releases the ownership of the plan it closed.
+- DL-594 Convert an eligible quiet v29 root to v30 under service exclusion
+  (2026-12-08; owner approval; narrows DL-424 and DL-545 for this transition;
+  cold_upgrade, runner_archive.py, runner_startup.py; docs: protocol-evolution,
+  deploy)
+  THE RULE. Use the installed v29 runtime and its canonical quiet root with
+  a pre-existing private local archive. Refuse unresolved work and missing,
+  corrupt or foreign input. Bind the installed runtimes, run-root identity
+  and exact old-format archive. Inhibit managed starts and verify a whole-root
+  backup. Catch up the archive using v29 and verify the old record bytes,
+  lineage and gaps. Check that rollback can stage an atomic replacement
+  beside the live root before conversion. Run the pinned migr8 manifests
+  archive first and live last. Resume an interrupted conversion from the same
+  sealed inputs. The one-time admission records the root and target runtime
+  identity. Ordinary v30 restart uses that admission, the current target
+  runtime and compatible database pair. It applies the usual startup
+  validation to the current configuration.
+  The v29 frontier D supplies each configured job's initial boundary. A
+  matching decided key consumes D. Every other job can count its own slot
+  at D. Conversion does not evaluate its calendar. Keep the root and
+  baseline identity, sequence high-water marks, revisions, flags, arms,
+  non-schedule timers and configuration. State 30 keeps a snapshot
+  anchor and its marker in the active store. Its position carries last_at.
+  Earlier history and request receipts move outside the active replay and
+  retry window. The archive and backup retain their source evidence.
+  Archive layout dsl41-archive-content-2 adds the cutoff and writer-state
+  qualification while preserving old record bytes and line facts.
+  Release only the recorded maintenance holds. Persist a watcher activation's
+  request identity and expected revision from the selected prior run and
+  attempt. Reconcile a lost reply against that same authorization. An
+  interleaved eligible start is checked as the intended run and a stale
+  force request is refused. The guarded restore uses the whole v29 backup,
+  before release and with durable evidence that target dispatch work has
+  not been authorized or run.
+  After verified workload release, return the service to the ordinary v30
+  entry point. Incomplete conversion, restore and release stay under the
+  migration guard.
+  SCOPE. This exception covers only the approved stopped v29 source and v30
+  target. Ordinary startup handles only its own state version. Wrapper input,
+  spool, public control dialect, configuration and SQLite schema versions
+  remain unchanged.
+- DL-595 Run one offline root upgrade between the installation stop and start
+  (2026-12-09; owner approval; extends DL-594 for ordinary installations;
+  cold_upgrade, runner_journal.py, runner_startup.py; docs: deploy,
+  protocol-evolution)
+  THE RULE. Packaging selects the ordinary target unit. The offline upgrade
+  uses the main configuration to locate the stopped root. It leaves a
+  genuine fresh root or compatible current root unchanged. It reads the
+  qualified companion runtimes only for v29 conversion. A damaged root
+  or unsupported pair refuses by name. An unsettled source requires
+  verified recovery evidence for each carried fact, including the identity
+  and relevant definition changes of open file watches. Native v30 startup
+  owns the recovery effects.
+  The native leader and archive locks fence conversion. The tool stores
+  authenticated preparation and whole-root backups by source cut inside
+  the run root. A v29 root that advances before the fence is published
+  prepares its new cut. Before the first archive change the live version
+  becomes a non-runnable value naming the sealed cut. Retry uses that cut
+  through the archive handoff and live conversion. Publish state 30 only
+  after verifying both stores and durably recording verification. Ordinary
+  startup refuses any other live state version. The history and request
+  cutoff and managed maintenance procedure follow DL-594.
+- DL-596 Halt the owning job when its scheduled start decision faults
+  (2026-12-09; owner approval; narrows DL-592; docs: runner-design,
+  control-protocol, protocol-evolution, incident-triage)
+  THE RULE. An unexpected exception in a selected job's own start decision
+  on discardable state belongs to that job. Discard its tentative changes
+  and effects. Commit the halt with a `start` receipt for the original slot
+  and token, then emit one best-effort diagnostic. Replay uses the receipt.
+  Preserve the ordinary time half and let other due jobs take their turns,
+  including at the same instant. Shared evaluation faults and invariant
+  errors stop before the failing admission writes. The existing cascade-cap
+  disposition stands.
+  An ops clear dry-qualifies the failed operation against the current accepted
+  definition and state at the clear instant, including the failed local
+  calculation if a current gate masks it. Discard the trial and its effects.
+  A failed clear keeps the earlier halt. A successful clear allows only
+  future slots. The hold, ice, restart and existing attempt rules of DL-592
+  and DL-593 apply. State 30 retains the meaning and positions of earlier
+  calendar receipts.
+  THE REASON. One job's failed computation can be discarded while other
+  work at the same instant keeps its ordinary admission.
+- DL-597 Halt a job when applying its scheduled start fails
+  (2026-12-09; owner ruling; narrows DL-592 and DL-596; docs: runner-design,
+  control-protocol, protocol-evolution)
+  THE RULE. A selected tick owns its relay, admission calculation, start
+  writes and deadline arming. Discard the failed trial. Apply the time half
+  and the halt on a fresh fork before committing them. A raw store read
+  failure, an invariant failure or a failed time half stops the engine.
+  The cascade limit keeps its existing disposition. At this step a fault
+  in a member or waiting job during the tick is attributed to the tick owner.
+  Clear qualifies the whole start on a disposable oracle. For a failed
+  application the receipt names the selected verdict so a later hold cannot
+  hide the failed write. The real clear never dispatches the trial's effects.
+  THE REASON. Tentative writes in a discarded fork have no external effect.
+- DL-598 Each job owns its start decision within a cascade
+  (2026-12-09; owner ruling; narrows DL-597 and DL-320; docs: runner-design,
+  control-protocol, protocol-evolution, incident-triage)
+  THE RULE. A failed start decision, readmission or box window check halts
+  the job under evaluation. Discard the failed trial and retry the input
+  on fresh state with its positioned receipt. Apply and replay skip the
+  failed decision. Other work in the same cascade continues. A box can
+  remain running with an unstarted member. A halt applies to an undated
+  job through the same job-row field and operator clear.
+  The receipt records the site and its ordinal within the input. A healthy
+  decision consumes no calendar receipt position. Clear qualifies the
+  failed decision on discardable state. It preserves the triggering chart
+  context and uses current job data. It creates no start. Raw store and
+  invariant failures retain their engine-wide disposition.
+  THE REASON. A start decision depends on the job being considered.
+  Another job's completion and its other dependants can still progress.

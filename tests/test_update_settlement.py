@@ -142,7 +142,7 @@ def _kinds(tmp_path: Path, kind: str) -> list[dict[str, Any]]:
     ("case", "stopped"),
     [
         ("natural", [["b", "complete"], ["j", "rerun"]]),
-        ("replaced", [["j", "none"]]),
+        ("still-stopping", [["j", "rerun"]]),
         ("removed", [["j", "none"]]),
         ("marked", [["j", "hold"]]),
         ("retyped", [["j", "none"]]),
@@ -152,8 +152,9 @@ def test_config_applied_records_the_settled_follow_up(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, stopped: list[list[str]]
 ) -> None:
     """Spec-wiring 2b: the applied record and reply name the plans committed after the swap.
-    A natural end before its stop completes; the interruption rule keeps an oracle end or
-    a replaced run, never relaunches a removed/retyped job, and holds a marked job."""
+    A natural end before its stop completes. A late KILL does nothing to the attempt already
+    stopping, so the original stop still reruns. Removed and retyped jobs cannot relaunch.
+    A marked job is held."""
     _Procs(monkeypatch, p4194311=False)
 
     async def scenario() -> None:
@@ -191,12 +192,12 @@ def test_config_applied_records_the_settled_follow_up(
             assert isinstance(answer.decision, Admitted)
             assert answer.decision.stop_set == tuple(job for job, _ in stopped)
             assert engine.update.stopping
-            if case == "replaced":
+            if case == "still-stopping":
                 engine.inject(Event(at=T0, kind="KILLJOB", payload={"job": "j"}))
                 engine.inject(Event(at=T0, kind="FORCE_STARTJOB", payload={"job": "j"}))
                 await engine.run_until_quiescent(T0)
                 row = engine.oracle.store.job["j"]
-                assert (row.status, row.run_number) == ("RUNNING", 2)
+                assert (row.status, row.run_number) == ("RUNNING", 1)
             engine.attempts.status_recorded(RUN_ID, SIGNALED)
             await engine.run_until_quiescent(engine.clock.now())
             [applied] = [

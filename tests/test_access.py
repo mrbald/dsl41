@@ -320,7 +320,8 @@ def _envelope(verb: str, job: str, read: dict) -> dict:
 TEXT = "insert_job: acc_job\njob_type: c\ncommand: x\nmachine: m1\n"
 
 
-def test_access_read_tier_queries_serve_and_mutations_refuse(short_root: Path) -> None:
+@pytest.mark.parametrize("verb", ["STARTJOB", "CLEAR_SCHEDULE_FAULT"])
+def test_access_read_tier_queries_serve_and_mutations_refuse(short_root: Path, verb: str) -> None:
     """ss5/ss12.5: a read principal queries; a mutation answers
     refused:true naming the tiers, consumes no engine index, reaches no
     WAL, and lands an access_denied receipt."""
@@ -334,12 +335,12 @@ def test_access_read_tier_queries_serve_and_mutations_refuse(short_root: Path) -
             assert status["ok"] is True
             index_before = engine.frontiers.applied_index
             wal_before = len(read_journal(run_root))
-            denied = await _call(server.path, _envelope("STARTJOB", "acc_job", status))
+            denied = await _call(server.path, _envelope(verb, "acc_job", status))
             assert denied == {
                 "ok": False,
                 "code": "access_denied",
                 "refused": True,
-                "error": f"os/{ME} holds read tier; sendevent:STARTJOB needs ops tier",
+                "error": f"os/{ME} holds read tier; sendevent:{verb} needs ops tier",
             }
             assert engine.frontiers.applied_index == index_before
             assert len(read_journal(run_root)) == wal_before
@@ -350,7 +351,7 @@ def test_access_read_tier_queries_serve_and_mutations_refuse(short_root: Path) -
         assert len(denials) == 1
         assert denials[0]["principal"] == ME
         assert denials[0]["realm"] == "os"
-        assert denials[0]["action"] == "sendevent:STARTJOB"
+        assert denials[0]["action"] == f"sendevent:{verb}"
         assert denials[0]["required_tier"] == "ops"
         assert denials[0]["granted_tier"] == "read"
         assert denials[0]["policy_generation"] == 1

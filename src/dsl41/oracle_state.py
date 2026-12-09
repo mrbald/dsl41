@@ -22,16 +22,18 @@ from __future__ import annotations
 import copy
 import heapq
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
-from typing import Any, Final, Literal, cast, get_args
+from typing import Annotated, Any, Final, Literal, cast, get_args
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from dsl41.canon import is_wire_int
 from dsl41.ir import ResourceIR
+from dsl41.job_schedule import Occurrence, ScheduleFault, ScheduleSettlement, ScheduleState
+from dsl41.job_timer import TimerSpec
 from dsl41.scan_chart import IDLE as SCAN_IDLE
 from dsl41.scan_chart import QUEUE_SCAN, SCAN_KEY
 from dsl41.state_machine import (
@@ -86,6 +88,7 @@ class CascadeDepthError(OracleError, RecursionError):
             )
         super().__init__(message)
         self.job = job
+        self.jobs = jobs
 
 
 JobStatus = Literal[
@@ -131,6 +134,7 @@ EventKind = Literal[
     "STATUS",
     "STARTJOB",
     "FORCE_STARTJOB",
+    "CLEAR_SCHEDULE_FAULT",
     "SET_GLOBAL",
     "ON_ICE",
     "OFF_ICE",
@@ -157,6 +161,21 @@ GLOBAL_DELETE: Final = "DELETE"
 #: the stamp that makes an event a COMPLETION subject to the ss4 stale gate. Stamps live in call
 #: keywords and parameter defaults (DL-209).
 EventSource = Literal["scheduler", "control", "adapter", "reconcile"]
+
+
+class ProtectedRun(BaseModel):
+    """Durable attempt work that an input must not replace with a new stop."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    job: str
+    run_number: Annotated[int, Field(strict=True, gt=0)]
+    attempt: str
+    phase: Literal["stopping", "terminal"]
+    stop_cause: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    time_before_terminal: datetime | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class Event(BaseModel):
@@ -298,6 +317,12 @@ class JobRuntime(BaseModel):
     #: input, and only when the semantic projection changed. It is excluded from that projection
     #: (concurrency-model ss3).
     state_rev: int = 0
+    schedule: ScheduleState | None = Field(default=None, exclude_if=lambda value: value is None)
+    stop_waiting: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
+
+    @property
+    def schedule_halt(self) -> ScheduleFault | None:
+        return None if self.schedule is None else self.schedule.halt
 
 
 class GlobalRuntime(BaseModel):
@@ -314,9 +339,9 @@ class GlobalRuntime(BaseModel):
 #: The fields whose change moves an entity's revision: every model field except these, so a
 #: field added later is projected by default (concurrency-model ss3, DL-83).
 #:
-#: `state_rev` is the only exclusion the models carry. Effect and disk state (`watching`, log
+#: Schedule projection reads only public facts. Effect and disk state (`watching`, log
 #: locations, catalog metadata, `spec_drift`) lives runner-side.
-_UNPROJECTED: frozenset[str] = frozenset({"state_rev"})
+_UNPROJECTED: frozenset[str] = frozenset({"state_rev", "schedule"})
 _PROJECTED_JOB_FIELDS: tuple[str, ...] = tuple(
     name for name in JobRuntime.model_fields if name not in _UNPROJECTED
 )
@@ -342,6 +367,8 @@ class CarriedRows(BaseModel):
     #: ss3.2's order: `(due, token)`, never heap-array layout.
     timers: tuple[tuple[datetime, int, Event], ...] = ()
     timer_seq: int = 0
+    schedule_seq: Annotated[int, Field(strict=True, ge=0)] = 0
+    schedule_floor: datetime | None = None
     consumed: dict[str, int] = {}
     enqueue_counter: int = 0
     #: the rows updates removed, by job name (`RuntimeState.retire_job`)
@@ -355,6 +382,7 @@ class CarriedRows(BaseModel):
     #: DL-564: the members an update's application owes one attempt at that input, each with
     #: the attempt's cause (`Oracle._woken`); a snapshot without the key owes none
     woken: dict[str, str] = {}
+    edited_jobs: dict[str, bool] = {}
     #: DL-579: the globals an update's application sets at that input, each with its declared
     #: value and the configuration rev that declared it (`Oracle._seeded`); a snapshot without
     #: the key owes none
@@ -413,6 +441,11 @@ def check_carried_rows(rows: Mapping[str, Any]) -> None:
         _count(
             _row(row, f"globals_[{name!r}]").get("state_rev", 0), f"globals_[{name!r}].state_rev"
         )
+    edited = _entries(rows.get("edited_jobs", {}), "edited_jobs")
+    jobs = _row(rows.get("jobs", {}), "jobs")
+    for job, removed_dates in edited:
+        if job not in jobs or type(removed_dates) is not bool or not rows.get("wake_owed"):
+            raise ValueError(f"edited_jobs[{job!r}] does not identify an owed job edit")
     ranked: dict[int, str] = {}
     for table in ("jobs", "tombstones"):
         for name, row in _entries(rows.get(table, {}), table):
@@ -851,6 +884,10 @@ class RuntimeState:
         self.job_instance: JobInstance | None = None
         self._timers: list[tuple[datetime, int, Event]] = []  # heap of (due, token, ev)
         self._timer_seq = 0
+        self.schedule_seq = 0
+        self.schedule_floor: datetime | None = None
+        self.schedule_specs: dict[str, TimerSpec] = {}
+        self.schedule_settlements: list[ScheduleSettlement] = []
         #: The period this state runs in (period-model ss3.5, DL-132). Set only by
         #: `seed_period`, 1 until then, and stamped onto every row's `start_period` at its
         #: actual start. Restoration seeds a new state over the carried rows (`Oracle`).
@@ -897,6 +934,8 @@ class RuntimeState:
         twin._globals = dict(self._globals)
         twin.machines = self.machines.fork()
         twin._timers = list(self._timers)
+        twin.schedule_specs = dict(self.schedule_specs)
+        twin.schedule_settlements = list(self.schedule_settlements)
         twin._consumed = dict(self._consumed)
         twin._snapshots = dict(self._snapshots)
         twin._tombstones = dict(self._tombstones)
@@ -995,7 +1034,7 @@ class RuntimeState:
         if namespace == "job":
             row = self._jobs.get(name) or _DEFAULT_JOB
             fields = tuple(getattr(row, field) for field in _PROJECTED_JOB_FIELDS)
-            return (fields, tuple(self.timers_for(name)))
+            return (fields, tuple(self.timers_for(name)), self.schedule_projection(name))
         grow = self._globals.get(name)
         return None if grow is None else grow.value
 
@@ -1013,6 +1052,7 @@ class RuntimeState:
         folds of one input share its revision, so `expect` is checkable."""
         self._assemble(BEGIN_INPUT)
         self._snapshots = {}
+        self.schedule_settlements.clear()
 
     def commit_input(self) -> list[str]:
         """Close the transaction and increment each changed entity once; return the changed keys.
@@ -1091,6 +1131,84 @@ class RuntimeState:
         through the model's constructor; an undeclared field name raises."""
         self._touch(self.job_key(job))
         self._jobs[job] = JobRuntime.model_validate({**dict(self.runtime(job)), **fields})
+
+    def schedule_projection(
+        self, job: str
+    ) -> tuple[TimerSpec | None, datetime | None, ScheduleFault | None]:
+        row = self._jobs.get(job)
+        schedule = None if row is None else row.schedule
+        spec = self.schedule_specs.get(job)
+        if schedule is None:
+            return spec, None, None
+        return spec, schedule.due, schedule.halt
+
+    def bind_schedule_specs(self, specs: dict[str, TimerSpec]) -> None:
+        for job in self.schedule_specs.keys() | specs.keys():
+            if self.schedule_specs.get(job) != specs.get(job):
+                self._touch(self.job_key(job))
+        self.schedule_specs = specs
+
+    def write_schedule(self, job: str, schedule: ScheduleState | None) -> None:
+        if self.runtime(job).schedule != schedule:
+            self._replace(job, schedule=schedule)
+
+    def project_stop_eligibility(
+        self, facts: Iterable[ProtectedRun], *, affected: Iterable[str]
+    ) -> None:
+        """Project command eligibility from the ledger owner of the current logical run."""
+        stopped = {
+            (fact.job, fact.run_number): fact for fact in facts if fact.stop_cause is not None
+        }
+        for job in set(affected) | {key[4:] for key in self._snapshots if key.startswith("job:")}:
+            row = self._jobs.get(job)
+            if row is not None:
+                waiting = self._stop_owner(row, job, stopped) is not None
+                if row.stop_waiting != waiting:
+                    self._replace(job, stop_waiting=waiting)
+
+    @staticmethod
+    def check_stop_eligibility(
+        jobs: Mapping[str, JobRuntime], facts: Iterable[ProtectedRun]
+    ) -> None:
+        """A restored projection and its attempt ledger must agree."""
+        stopped = {
+            (fact.job, fact.run_number): fact for fact in facts if fact.stop_cause is not None
+        }
+        for job, row in jobs.items():
+            if row.stop_waiting != (RuntimeState._stop_owner(row, job, stopped) is not None):
+                raise ValueError(f"{job}.{row.run_number}: stop eligibility disagrees with ledger")
+
+    def stop_owner(self, job: str, facts: Iterable[ProtectedRun]) -> ProtectedRun | None:
+        stopped = {
+            (fact.job, fact.run_number): fact
+            for fact in facts
+            if fact.job == job and fact.stop_cause is not None
+        }
+        return self._stop_owner(self._jobs.get(job), job, stopped)
+
+    @staticmethod
+    def _stop_owner(
+        row: JobRuntime | None, job: str, stopped: Mapping[tuple[str, int], ProtectedRun]
+    ) -> ProtectedRun | None:
+        return (
+            stopped.get((job, row.run_number)) if row is not None and row.status in LIVE else None
+        )
+
+    def new_occurrence(self, due: datetime) -> Occurrence:
+        self.schedule_seq += 1
+        return Occurrence(due=due, token=self.schedule_seq)
+
+    def revise_schedule_swap(
+        self,
+        previous: Mapping[str, tuple[TimerSpec | None, datetime | None, ScheduleFault | None]],
+    ) -> dict[str, int]:
+        revisions: dict[str, int] = {}
+        for job in sorted(previous):
+            if previous[job] != self.schedule_projection(job):
+                revision = self.runtime(job).state_rev + 1
+                self._replace(job, state_rev=revision)
+                revisions[self.job_key(job)] = revision
+        return revisions
 
     def transition(
         self,
@@ -1218,7 +1336,9 @@ class RuntimeState:
         if self._jobs[job].status in LIVE:
             self.release_reservations(job, "TERMINATED", keeps_held)
         row = self._jobs.pop(job)
-        tombstone = JobRuntime.model_validate({**dict(row), "reservations": (), "waiter_seq": None})
+        tombstone = JobRuntime.model_validate(
+            {**dict(row), "reservations": (), "waiter_seq": None, "schedule": None}
+        )
         self._tombstones[job] = tombstone
         self._timers = [entry for entry in self._timers if entry[2].payload.get("job") != job]
         heapq.heapify(self._timers)
@@ -1437,6 +1557,8 @@ class RuntimeState:
         self._timers = sorted(carried.timers, key=_timer_order)
         heapq.heapify(self._timers)
         self._timer_seq = carried.timer_seq
+        self.schedule_seq = carried.schedule_seq
+        self.schedule_floor = carried.schedule_floor
         self._consumed = dict(carried.consumed)
         self._enqueue_counter = carried.enqueue_counter
         self._tombstones = dict(carried.tombstones)
@@ -1477,6 +1599,14 @@ class RuntimeState:
             self._touch(self.job_key(job))  # a timer LEAVING the heap is a change too
         due, _, ev = heapq.heappop(self._timers)
         return due, ev
+
+    def cancel_job_timers(self, job: str, tokens: set[int]) -> None:
+        if tokens:
+            self._touch(self.job_key(job))
+            self._timers = [
+                entry for entry in self._timers if entry[1] not in tokens or entry[2].job() != job
+            ]
+            heapq.heapify(self._timers)
 
     def timers(self) -> list[tuple[datetime, int, Event]]:
         """Every armed timer as (due, token, event), in FIRING order."""

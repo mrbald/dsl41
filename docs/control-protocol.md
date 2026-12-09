@@ -419,8 +419,12 @@ The client action says what a client does next:
 | `decision_timeout` | unknown | no decision arrived within the window | re-read; retry a mutation only under the same request_id |
 | `apply_faulted` | refused | applying the command on a fork of the engine's state raised, so it was refused before it was logged (DL-292, DL-320) | operator |
 | `precondition_failed` | rejected | the addressed entity is not at the revision `expect` names | re-read then decide |
+| `schedule_halted` | rejected | `STARTJOB` or `FORCE_STARTJOB` names a job with a schedule halt | read `status` for the fault |
+| `schedule_fault_unresolved` | rejected | qualification under the current definition and state failed for `CLEAR_SCHEDULE_FAULT` | repair the reported cause |
+| `schedule_not_halted` | rejected | `CLEAR_SCHEDULE_FAULT` names a job with no outstanding schedule fault | read `status` |
 | `clock_regressed` | engine invariant failure | a stamp below the admission frontier reached `Frontiers.admit`; real-domain admission keeps stamps between the frontier and engine time (DL-493), so valid control requests cannot emit it; direct guard calls and backdated in-process virtual inputs can | engine bug |
 | `stale_completion` | rejected, stored only | the stale-completion gate rejected an engine-made completion; it is stored, and no client request is answered with it | none |
+| `stale_occurrence` | rejected, stored only | the selected scheduled tick no longer matches the job's pending occurrence | none |
 | `engine_apply_faulted` | rejected | applying an input on a fork of the engine's state raised, and its time half applied alone, so the input was logged with this rejection and only its time half applied: it is quarantined (DL-320). The live engine stores it for an engine-made input. Replay stores it for any input admitted with no decision whose apply raises the same way, a control input included. Like every stored code, an exact retry of that control input is answered with it | operator |
 | `engine_error` | refused | an engine refusal whose raise site names no code | operator |
 | `engine_draining` | rejected | the mutation was admitted after `stop_requested` (a SIGTERM or `engine_stop`, below): it is logged with this rejection and only its time half applied; an exact retry is answered with it (spec-drain) | wait |
@@ -462,7 +466,7 @@ tier or higher writes a receipt there, best effort (DL-146).
 
 | verb | `payload` | notes |
 |---|---|---|
-| job verbs | `job` | `STARTJOB`, `FORCE_STARTJOB`, `KILLJOB`, `ON_ICE`, `OFF_ICE`, `ON_HOLD`, `OFF_HOLD`, `ON_NOEXEC`, `OFF_NOEXEC`, `DISARM` *(DL-158)*, `RELEASE_RESOURCE` *(DL-256)* |
+| job verbs | `job` | `STARTJOB`, `FORCE_STARTJOB`, `CLEAR_SCHEDULE_FAULT`, `KILLJOB`, `ON_ICE`, `OFF_ICE`, `ON_HOLD`, `OFF_HOLD`, `ON_NOEXEC`, `OFF_NOEXEC`, `DISARM` *(DL-158)*, `RELEASE_RESOURCE` *(DL-256)* |
 | `KILLJOB` | `job`, optional `kill_signals` array | Without an override the current engine policy applies (DL-462, DL-498). |
 | `SEND_SIGNAL` | `job`, `signals` array | Sends the signals to the running command's process; no state moves (DL-586). |
 | `SET_GLOBAL` | `name` (a non-empty string), `value` (a string) | the empty string is a legal value: `v(G) = ""` is a legal condition, so an operator must be able to satisfy it |
@@ -495,6 +499,39 @@ left as it is. A fresh event that breaks the schema is refused with
 is logged and no index is consumed. An adapter's result that
 breaks it stops the engine before the result is recorded. A replay is not a
 fresh event: a stored record keeps what its build admitted.
+
+A first accepted stop can change the job revision while its logical status remains
+`RUNNING`. During an update stop, the status row still shows the job's actual run
+status and its attempt shows `STOPPING`, the cause and when the stop began. A stale
+`KILLJOB` is rejected. A fresh one is acknowledged without a second stop or a
+replacement run. Its reply carries `stop_noop` with reason `first_stop_pending`,
+the protected job, run and attempt with the first cause, and the resulting job
+revision. An exact retry returns that receipt even after the first stop settles.
+When the landed outcome leaves only an unpaid replacement, the job revision
+moves again. A fresh kill can end the logical run and supersede the replacement
+without sending a signal to the old attempt (DL-593).
+When the shared cascade cap rejects a terminal input, the journal retains the
+rejection and the authenticated process outcome. The job can still show
+`RUNNING` with no live attempt. An operator can resolve that logical run with
+revision-qualified `KILLJOB` or `CHANGE_STATUS`. The process outcome stays intact.
+
+`CLEAR_SCHEDULE_FAULT` requires ops authority and the job revision in `expect`.
+It qualifies the current schedule for future work and records the interval left
+unaccounted. For a `start` halt, it also dry-qualifies the failed operation
+against the accepted definition and current state at the clear instant. It
+checks the failed local calculation even if a current start gate would skip
+it. The engine discards all tentative effects of qualification. A failed
+qualification leaves the earlier halt active (DL-596).
+A successful clear enables strictly future slots. A valid schedule with
+no future slot clears to dormant. The job keeps its hold, ice and attempt obligations.
+An unfinished terminal step can complete in the same transaction. A previously
+authorized replacement keeps its original identity and awaits its normal delivery path.
+The clear creates no start and does not repeat an earlier refused opportunity.
+An exact retry returns the retained decision. A stale revision is rejected before qualification.
+For a `decision` halt, clear qualifies the affected job's decision with its
+original attempt context, current definition and current state (DL-598).
+An undated job becomes eligible for a new input. Clear creates no schedule
+or replacement attempt for it.
 
 `DISARM` (DL-158) clears the job's SEM-32 armed latch and does nothing else:
 no status move, no start, no wake, no timer touched. A target with no
@@ -718,6 +755,12 @@ DL-99).
 
 ### `status [job]`
 
+A scheduled row adds `next_scheduled_at` when it has a committed pending
+occurrence. For a named job, `schedule_accounting: true` requests retained
+settlement intervals and an `open_busy` count through the observed engine time.
+An unavailable count is `null`. The query leaves the schedule unchanged (DL-591).
+
+
 A row may add `reread: {change, action}` (DL-463).
 `change` is `changed` or `removed`.
 `action` is `rerun`, `hold` or `remove`, the same values
@@ -743,6 +786,21 @@ including after completion; null before dispatch; never re-expanded
 from the current catalog or environment (DL-447); CMD only), `job_type`
 and `box_name` (catalog placement, so a tree renders
 without a second query; null for ghosts).
+
+A job with a schedule halt adds `schedule_halt: {site, position, cause}`.
+`site` names the job, operation, last trustworthy boundary, whether it is inclusive,
+and the upper bound or occurrence when applicable. A `start` site carries the
+scheduled occurrence that faulted (DL-596). When its application failed,
+`apply_verdict` names the path a clear must exercise on disposable state (DL-597). `position` locates the calculation
+in the deciding input or configuration application. The halt blocks new starts and
+leaves control of a live attempt available.
+
+The same `schedule_halt` field reports a `decision` halt on any job, including
+one without a schedule (DL-598). The site names the job under evaluation,
+the observation instant, the phase and the kind of decision. The kind is
+`start`, `readmit` or `member_window`. The site has no occurrence.
+`decision_index` counts decision visits in this input, starting at one.
+A chart decision carries its original context for qualification.
 
 `held` (DL-94) keeps its place in the row and is always false. It says
 nothing about a start that waits: `attempt` (below) reports a start kept
@@ -1195,16 +1253,18 @@ number; it refuses `--since`, `--name`, `--transition` and `--forward` by name.
 
 ### `explain <job>`
 
-`{"ok": true, "job", "condition": <source>|null, "satisfied": bool,
+`{"ok": true, "job", "condition": <source>|null, "satisfied": bool|null,
 "atoms": [{atom, true, actual?, …}], "as_of", "wake", "attempt",
 "disposition", "gates", "capacity"?, "dispatch"?, "recovering"?,
-"watching"?}`.
+"watching"?, "schedule_halt"?}`.
 `actual` appears for global atoms and
 carries the effective value (null = never set), because atom truth alone
 hides why (DL-66). A job with no condition answers `condition: null`,
 `satisfied: true`, `atoms: []`.
 
-Truth comes from the oracle itself (ice bypass, lookback, instances),
+For a job with a condition and an outstanding start or decision fault,
+`satisfied` is null and `atoms` is empty. The condition was not evaluated.
+For other jobs, truth comes from the oracle itself (ice bypass, lookback, instances),
 never from a second evaluator.
 
 Each atom also carries its identity (DL-534): `job`, the key it names
@@ -1212,7 +1272,7 @@ Each atom also carries its identity (DL-534): `job`, the key it names
 `lookback`, its token or null; `guard`, true only for a local,
 unqualified `n()`; `self`; `undefined`, a local name the catalog does not
 define; `external`, another instance's job. An undefined or external
-name is no catalog target. `satisfied` stays the condition's own truth,
+name is no catalog target. When evaluated, `satisfied` reports the condition's own truth,
 so a false atom inside a satisfied OR is no blocker.
 
 The answer then says why the job has not started, as three separate
@@ -1250,6 +1310,9 @@ answers (DL-534). These fields are additive in dialect 5 (DL-217).
 - A STARTING or RUNNING job has `attempt: null` and
   `disposition: "running"`; a running file watch adds `watching`, as
   `status` serves it.
+- A halted job adds the `schedule_halt` object from `status` and has no
+  start wakes. A halted job outside STARTING or RUNNING has
+  `attempt: null` and `disposition: "halted"`.
 - `gates`: the chart's tests in the chart's order, each
   `{kind, state, text, job, at}`. For a start the kinds are `ice`,
   `hold`, `date`, `box`, `condition`, `window`, `noexec` and `capacity`;
@@ -1380,6 +1443,16 @@ Delivery guarantees:
 - `since` cuts positionally: everything after the last record whose seq
   is at or below it.
 
+A scheduler input retains its trusted `schedule` facts. A tick names its original
+due instant, occurrence token and observed job revision. A RESUME names the
+opening, admission bound and downtime floor. The record's `at` is the admitted
+stamp in both cases. A decision or a configuration segment can add
+`schedule_settlements` with a job, reason, count and first and last slot (DL-591).
+An acknowledged repeat kill carries its `stop_noop` receipt on its decision.
+A trusted protected run can name an already recorded terminal interpretation
+and its effective ordering instant. A deadline at or before that instant
+keeps its ordinary precedence (DL-593).
+
 The stream carries `decision` records (DL-118). One line carries the
 decision and its revisions; there is no separate `result` record. The
 seam keys on the presence of `seq`, not on a record name, so `decision`
@@ -1409,8 +1482,12 @@ A segment carries none of the period fields DL-428 retires:
 
 An update's application is a new configuration rev (DL-432), and the stream carries
 its `segment`, in the same shape, where the engine applied it: the
-records before it ran under the rev before. The update's other records
-(its intent while it stops) are not on the wire. Each `dispatch` carries
+records before it ran under the rev before. A `job_stop` line projects the
+first-stop eligibility boundary from an update intent or an already committed
+outcome and follow-up plan. It carries `waiting` and `owners`. The owners give
+the job, run, attempt, phase and original stop cause. It has no admission index.
+It reuses the order and commit of the record that owns the boundary (DL-593).
+Each `dispatch` carries
 `rev`, the configuration rev that attempt was dispatched under: the
 attempt's own, so a run's replacement after an update names the next rev.
 A run's rev is the rev in force where the run opened. Off the wire, beside

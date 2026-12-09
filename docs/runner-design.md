@@ -361,12 +361,12 @@ one line and changes nothing. A restart's inspection closes are guarded the same
 
 ## 5. Scheduler — the calendar the oracle deliberately lacks
 
-The oracle "owns no calendar". In trace tests, the script injects STARTJOB
-at the points where AutoSys's scheduler fires. In run mode, the runner has
-that role. For each `date_conditions` job, the runner computes the next
-occurrence from `days_of_week` + `start_times` (or `start_mins` hourly
-ticks). When `timezone` is set, the runner resolves the name per SEM-35
-(DL-62): `zoneinfo` first (case-insensitively -- the vendor value is not
+The run profile supplies clock and calendar settings. `JobTimer` computes recurrence
+from a detached `TimerSpec`. The oracle owns the job's settled boundary and optional
+pending occurrence, and the loop delivers that occurrence through ordinary admission
+(DL-591). Bare oracle scripts may supply their own STARTJOB inputs. With a job
+`timezone`, the engine resolves the name per SEM-35 (DL-62):
+`zoneinfo` first (case-insensitively -- the vendor value is not
 case-sensitive), then the instance's ujo_timezones table supplied as
 `--timezone-map` (the `autotimezone -l` listing; Alias/City entries chain
 at most five reads, the vendor's own bound), then -- only without a map --
@@ -416,9 +416,30 @@ DL-58). Cycle-bound calendars exhaust to dormancy exactly like
 explicit date lists. Unbounded rules scan to a 60-year dormancy ceiling
 (a leap-day-weekday conjunction can legally gap ~40 years). Materializing
 a refused calendar to a standard one is the workaround.
-The scheduler holds the next tick and any replacement backlog for each job. A job's
-`JobTimer` calculates occurrences from a detached, immutable `TimerSpec` (DL-590).
-Rehearsal uses the same timer through the scheduler.
+A matching pending occurrence retains its original due instant independently of admission
+time. Busy jobs settle the skipped slots when they become idle. Rehearsal uses the
+same job ownership and computes cadence expectations from detached bounded intervals.
+
+**Scheduled-start faults (DL-596).** The engine computes a selected job's own
+start decision on discardable state. If that calculation raises unexpectedly,
+the engine discards its tentative writes and effects. It commits the job's halt
+and a `start` receipt with the tick decision, preserving the authorized time
+half. The receipt names the original slot and token. Replay uses the receipt.
+The engine attempts one stderr diagnostic after commit.
+
+When A and B are due at the same instant and A's start decision faults, A
+halts at its slot and B receives its ordinary admission at that instant.
+A failure in the relay, deadline arming, admission calculation or start write
+also halts the job (DL-597). Raw store read failures and invariant errors stop
+the engine before the failing admission writes. The committed prefix and the existing cascade-cap
+disposition stand. The [clear contract](control-protocol.md#3-mutating-verb-sendevent)
+governs release of the halt.
+
+A member, a condition referencer and a queued job each own their start
+decisions (DL-598). A fault halts the job being evaluated. The box start,
+completion or control input that triggered the evaluation continues. A box
+with a halted, unstarted member can stay running while it waits for that
+member. Clear allows the member's next eligible start.
 
 ## 6. Adapters
 
@@ -844,6 +865,17 @@ The interruption rule chooses one plan from the committed outcome:
 - `rerun`: dispatch the next attempt of the same live run. The oracle
   receives no completion, so interruption or a retried failure triggers no condition or
   box failure.
+
+A schedule halt changes a newly chosen `rerun` to `complete`. The completion
+feeds the recorded result of the attempt. An unreadable result becomes FAILURE
+`interrupted`. The existing hold rule keeps its own conditions and evidence.
+
+The admission that authorizes an oracle stop also records the exact open attempt
+and its first stop. The engine delivers the effect after commit. A recovered
+terminal outcome remains owed while a later limit or parent stop is handled.
+An owed replacement can be superseded by a logical run end. A schedule fault
+withholds a replacement's dispatch while its original plan remains open.
+Already admitted starts keep their existing delivery and observation rules.
 
 The applied catalog when the plan is chosen supplies `n_retrys`; no maximum
 is remembered. A run has at most `5 + max n_retrys applied` attempts, never
@@ -1528,16 +1560,16 @@ starting with non-empty state (DL-433):
 5. Complete owed plans in sequence order, discharge pending starts, and
    take one look at a resumed update. Its application stays a loop step.
    Advance time last, lift the recovery barrier, release deferred
-   dispatches, then record `engine started` and missed-tick drops (E9).
+   dispatches, then record `engine started`. A committed RESUME carries downtime settlements (DL-591).
    Catch-up steps use the journal's last instant. A stop during catch-up
    records `shutdown_during_startup`; the next restart takes unfinished
    steps again.
 
-At the scheduler sweep, startup stderr reports missed starts as one total
+After the RESUME decision commits, startup stderr reports missed starts as one total
 and one line per affected job (§15 E9, DL-476, DL-483). Jobs on ice and jobs
 already armed on hold at start are left out. Held jobs that are not armed and
 noexec jobs count. This includes `dsl41 run --ui`, before
-the terminal UI attaches. A first start or a sweep with no remaining missed
+the terminal UI attaches. A first start or a restart with no remaining missed
 starts prints no missed-start report.
 
 A command attempt with a dispatch record and no directory follows the
@@ -1898,16 +1930,12 @@ no engine-time floor.
   recovered dynamically). The expectation side lives in
   `rehearse_check.py`.
 
-Rehearsal reports schedule fires refused while a job was STARTING or RUNNING
-under `-- schedule fired while running --`, followed by sorted `JOB count=N`
-rows, except a start a run window postponed (§11). Fires refused in QUE_WAIT have a
-separate section,
-`-- schedule fired while queued --`. Each text section appears only when
-non-empty, after the trace, summary or cadence table. Every refusal stays
-in the trace. JSON always includes `schedule_fired_while_running` and
-`schedule_fired_while_queued`, each a job-to-count object, empty when none.
-Trace entries omit unset provenance fields. Cadence verdicts use run counts
-as above, independently of these refusal lists.
+Rehearsal reports closed schedule intervals from decisions and applied swaps.
+Each interval names its job, reason, count and first and last slot. The JSON keys
+are `schedule_settlements` and `schedule_open_busy`. The latter counts slots
+through the rehearsal horizon while a job is still busy. Text output shows
+schedule accounting after the trace or cadence report. Idle refused attempts
+stay in the trace. Cadence verdicts compare run-number changes (DL-591).
 
 ## 10. Control plane
 
@@ -2345,7 +2373,7 @@ the split cannot decay into a second name for one file.
 - `job_timer.py`: the §5 recurrence calculation from a detached trigger (DL-590). It
   shares SEM-35 time-zone resolution and naive-UTC conversion with the oracle
   through `timezones.py` (DL-163).
-- `runner_scheduler.py`: the §5 pending ticks, replacement backlog and STARTJOB events.
+- `runner_scheduler.py`: immutable compatibility pins for Python callers.
 - `runner_adapters.py`: the §6/§6a adapter contract and every adapter.
 - `runner_journal.py`: the §7 store records, wire projection and replay (DL-428).
 - `runner_preflight.py`: the §8 rules.
@@ -2454,33 +2482,13 @@ its rule, with the entry or section that holds it.
   (DL-44). KB 230562 (DL-58) shows a spawn-path signal-9 abort as
   agent-level FAILED: spawn-time, no PID ever existed, not the mid-run
   kill.
-- **E9** — scheduler ticks missed across engine DOWNTIME (crash/stop →
-  resume) (DL-45). Default: skip-and-report. Resume drops each missed tick
-  AND records it in the store (a `drop` record), and it never fires the tick late.
-  A live-but-stalled engine, in contrast, fires its backlog, stamped at the
-  tick. The downtime/live boundary is pinned to the resume-sweep instant,
-  engine time at the restart (§9, DL-493). Ticks at or before the store's
-  latest retained stamp therefore count as missed while down.
-  Ticks at or before the sweep instant are downtime (dropped). Ticks after it
-  are live backlog, even if the loop starts seconds later.
-  Startup stderr prints one total, then job-name-sorted counts and each
-  job's latest missed tick, excluding jobs on ice and jobs already armed on hold
-  at start. Held jobs that are not armed and noexec jobs count (DL-476, DL-483):
-
-  ```text
-  engine was down {from} to {to}; {N} scheduled starts were missed and will not run late
-    {job}: {count} missed, last {last}
-  ```
-
-  For one tick the total says `1 scheduled start was missed and will not run late`.
-  No remaining missed starts means no report. Times use the host-local display (§11, DL-473).
-  `from` is the largest record timestamp in the replayed tail, falling back
-  to the snapshot's `last_at` when the tail is empty, clamped to the earliest
-  reported tick. Engine records count too. `to` is the captured sweep cutoff.
-  The per-tick drop records and their reasons stay unchanged.
-  Vendor behavior for an
-  event-processor outage that spans a start_times tick is unverified [?].
-  A live instance decides fire-late vs skip.
+- **E9** — scheduler slots missed across downtime (DL-45, DL-591). RESUME
+  records count, first and last slot through its downtime floor, before delivering
+  later ticks. Same-floor restart does not count them twice. The RESUME logical
+  stamp, ordinary admission bound, and observed downtime floor are separate.
+  A live stall delivers eligible pending slots with their original due instant.
+  The stderr summary omits iced jobs and already armed held jobs (DL-476, DL-483).
+  AutoSys outage behavior remains unverified [?].
 - **E10** — schedule interpretation defaults (DL-45, DL-155, DL-260). The
   no-timezone clock half is [V]. Jobs without a per-job `timezone` read
   their times in the run-level `--timezone` base zone, with UTC as the

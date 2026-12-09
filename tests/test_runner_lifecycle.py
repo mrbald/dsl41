@@ -31,7 +31,7 @@ import signal
 import subprocess
 import sys
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -47,10 +47,11 @@ from dsl41 import runner_procid, runner_wrapper
 from dsl41.ir import lower_source
 from dsl41.oracle_state import Event
 from dsl41.reload_diff import catalog_hash_v2 as catalog_hash
-from dsl41.runner_adapters import Failed, LocalCommandAdapter, Terminated
-from dsl41.runner_clock import RealClock
+from dsl41.runner import Engine
+from dsl41.runner_adapters import Failed, FakeAdapter, LocalCommandAdapter, Terminated
+from dsl41.runner_clock import RealClock, VirtualClock
 from dsl41.runner_config import EngineSettings
-from dsl41.runner_journal import read_journal, read_records, replay_inputs
+from dsl41.runner_journal import Journal, read_journal, read_records, replay_inputs
 from dsl41.runner_startup import resume_run, start_run
 
 WRAPPER = Path(runner_wrapper.__file__)
@@ -1031,6 +1032,181 @@ def test_b1_advance_fired_kill_beats_late_exit_record_at_resume(tmp_path: Path) 
     fresh = Oracle(lower_source(KILL_JIL))
     replay_inputs(fresh, records)
     assert fresh.store.job["x"].status == "TERMINATED"
+
+
+class _AfterObservation(RuntimeError):
+    """The wrapper report is durable and the ordinary feed is still owed."""
+
+
+@pytest.mark.parametrize("interruptions", [0, 1, 2])
+@pytest.mark.parametrize(
+    ("limit", "owner"), [(1, "job"), (2, "job"), (30, "job"), (1, "box"), (30, "box")]
+)
+def test_a_recovered_exit_keeps_its_ordinary_time_order_across_cuts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interruptions: int, limit: int, owner: str
+) -> None:
+    from dsl41.oracle import Oracle
+    from dsl41.runner_admission import Attempt, apply_attempt
+
+    deadline = f"term_run_time: {limit}\n"
+    job = "insert_job: x\njob_type: c\ncommand: x\n"
+    box = "insert_job: parent\njob_type: b\n"
+    source = (
+        job + deadline
+        if owner == "job"
+        else box + deadline + "\n" + job + "box_name: parent\njob_terminator: 1\n"
+    )
+    catalog = lower_source(
+        source
+        + "\ninsert_job: y\njob_type: c\ncommand: y\ncondition: s(x)\n"
+        + "\ninsert_job: z\njob_type: c\ncommand: z\ncondition: t(x)\nterm_run_time: 1\n"
+    )
+    root = tmp_path / "run"
+    observed = T0 + timedelta(minutes=2)
+    noon = T0 + timedelta(hours=4)
+
+    async def run() -> None:
+        engine = start_run(
+            catalog, root, clock=VirtualClock(start=T0), adapters={"CMD": FakeAdapter(default=None)}
+        )
+        target = "x" if owner == "job" else "parent"
+        try:
+            engine.inject(Event(at=T0, kind="FORCE_STARTJOB", payload={"job": target}))
+            await engine.run_until_quiescent(T0)
+        finally:
+            await engine.shutdown()
+            engine.journal.close()
+        _fabricate_exit_record(root, "x", 1, observed)
+
+        def cut_before_feeds(self: Engine) -> None:
+            [_plan] = self.journal.open.plans.values()
+            assert _plan.time_before_terminal == observed.isoformat()
+            self.take_snapshot()
+            raise _AfterObservation
+
+        for _ in range(interruptions):
+            engine = await resume_run(
+                catalog,
+                root,
+                clock=VirtualClock(start=noon),
+                adapters={"CMD": FakeAdapter(default=None)},
+            )
+            try:
+                with monkeypatch.context() as scoped:
+                    scoped.setattr(Engine, "perform_owed_plans", cut_before_feeds)
+                    with pytest.raises(_AfterObservation):
+                        await engine.run_until_quiescent(noon)
+            finally:
+                await engine.shutdown()
+                engine.journal.close()
+
+        engine = await resume_run(
+            catalog,
+            root,
+            clock=VirtualClock(start=noon),
+            adapters={"CMD": FakeAdapter(default=None)},
+        )
+        try:
+            await engine.run_until_quiescent(noon + timedelta(minutes=1))
+            expected = "TERMINATED" if limit <= 2 else "SUCCESS"
+            assert engine.oracle.store.job["x"].status == expected
+            assert engine.oracle.store.job["y"].run_number == int(expected == "SUCCESS")
+            if limit == 1:
+                assert any(
+                    item.job == "z"
+                    and item.transition == "RUNNING->TERMINATED"
+                    and item.at == observed
+                    for item in engine.oracle.trace()
+                )
+        finally:
+            await engine.shutdown()
+            engine.journal.close()
+        wire = read_journal(root)
+        [feed] = [
+            item
+            for item in wire
+            if item.get("source") == "reconcile" and item.get("payload", {}).get("job") == "x"
+        ]
+        assert feed["at"] == observed.isoformat()
+        records = [record for _, record in read_records(root) if record.payload.get("job") == "x"]
+        [plan] = [record.payload for record in records if record.kind == "follow_up"]
+        [outcome] = [record.payload for record in records if record.kind == "outcome"]
+        assert plan["time_before_terminal"] == observed.isoformat()
+        assert outcome["outcome"] == "natural" and outcome["status"]["exit_code"] == 0
+        assert datetime.fromisoformat(outcome["at"]) == noon
+        replayed = Oracle(catalog)
+        replay_inputs(replayed, wire)
+        assert replayed.store.job["x"] == engine.oracle.store.job["x"]
+        # A feed's admitted stamp can be later than the ordering instant it carries. Its
+        # ordinary time half still sees each timer at the timer's own due instant.
+        later = Oracle(catalog)
+        later.feed(Event(at=T0, kind="FORCE_STARTJOB", payload={"job": target}))
+        postponed = Attempt.model_validate(
+            {key: value for key, value in feed.items() if key not in {"rec", "seq"}}
+            | {"index": feed["seq"], "at": noon}
+        )
+        apply_attempt(later, postponed)
+        assert later.store.job["x"].status == expected
+
+    asyncio.run(run())
+
+
+def test_equal_time_recovered_feeds_keep_durable_plan_order(tmp_path: Path, monkeypatch) -> None:
+    catalog = lower_source(
+        "insert_job: first\njob_type: c\ncommand: first\n"
+        "\ninsert_job: next\njob_type: c\ncommand: next\n"
+    )
+    root = tmp_path / "run"
+    observed = T0 + timedelta(minutes=2)
+    jobs = ("first", "next")
+
+    async def run():
+        args = {"adapters": {"CMD": FakeAdapter(default=None)}}
+        engine = start_run(catalog, root, clock=VirtualClock(start=T0), **args)
+        for job in jobs:
+            engine.inject(Event(at=T0, kind="STARTJOB", payload={"job": job}))
+        await engine.run_until_quiescent(T0)
+        await engine.shutdown()
+        engine.journal.close()
+        for job in jobs:
+            _fabricate_exit_record(root, job, 1, observed)
+
+        append = Journal.append
+
+        def after_first_observation(self, *records, **kwargs):
+            result = append(self, *records, **kwargs)
+            if any(
+                record.kind == "outcome" and record.payload["job"] == "first" for record in records
+            ):
+                raise _AfterObservation
+            return result
+
+        engine = await resume_run(catalog, root, clock=VirtualClock(start=T0), **args)
+        try:
+            with monkeypatch.context() as scoped:
+                scoped.setattr(Journal, "append", after_first_observation)
+                with pytest.raises(_AfterObservation):
+                    await engine.run_until_quiescent(observed)
+        finally:
+            await engine.shutdown()
+            engine.journal.close()
+        assert [
+            record.payload["job"] for _, record in read_records(root) if record.kind == "outcome"
+        ] == ["first"]
+        engine = await resume_run(catalog, root, clock=VirtualClock(start=observed), **args)
+        try:
+            await engine.run_until_quiescent(observed + timedelta(minutes=1))
+            assert [engine.oracle.store.job[job].status for job in jobs] == ["SUCCESS", "SUCCESS"]
+        finally:
+            await engine.shutdown()
+            engine.journal.close()
+        assert [
+            (item["at"], item["payload"]["job"])
+            for item in read_journal(root)
+            if item.get("source") == "reconcile"
+        ] == [(observed.isoformat(), job) for job in jobs]
+
+    asyncio.run(run())
 
 
 def test_b1_advance_record_replays_the_kill(tmp_path: Path) -> None:

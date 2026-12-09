@@ -123,7 +123,7 @@ from dsl41.runner_clock import EngineError
 #: 29 (DL-576): a running attempt is stopped only through its wrapper. No `outcome` record
 #: carries `ladder`, no `follow_up` record is `ladder_done`, and no snapshot's open attempt is
 #: `closing`; the `process-leak` switch is gone. A store of an earlier version refuses at start.
-STATE_MACHINE_VERSION = 29
+STATE_MACHINE_VERSION = 30
 
 LOCK_NAME = "leader.lock"
 

@@ -624,7 +624,7 @@ def test_incompatible_store_state_refuses_without_writes(tmp_path: Path, version
             connection.execute("UPDATE meta SET value=? WHERE key='state_version'", (str(version),))
             connection.commit()
         before = (root / "engine.db").read_bytes()
-        with pytest.raises(EngineError, match=f"state version {version}.*this binary runs 29"):
+        with pytest.raises(EngineError, match=f"state version {version}.*this binary runs 30"):
             await resume_run(ir, root, clock=RealClock(), adapters={"CMD": FakeAdapter()})
         assert (root / "engine.db").read_bytes() == before
 

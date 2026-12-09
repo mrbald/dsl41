@@ -59,19 +59,35 @@ import sys
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Final, Literal, get_args
+from typing import Annotated, Any, Final, Literal, get_args
 
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from dsl41.oracle import Oracle
+from dsl41.oracle_facts import PreparedStart
 from dsl41.canon import CanonError, canonical_bytes, is_scalar_string, is_wire_int
+from dsl41.job_schedule import (
+    DiscardedDecision,
+    DiscardedScheduledStart,
+    StartCalculationRefused,
+    ScheduleFault,
+    ScheduleInput,
+    ScheduleRelease,
+    ScheduleResume,
+    ScheduleSettlement,
+    ScheduleTick,
+)
+from dsl41.job_timer import CalendarEvaluationRefused
 from dsl41.oracle_state import (
+    CascadeDepthError,
     INJECTABLE_STATUSES,
     LIVE,
     TERMINAL,
     Event,
+    LIVE_OR_QUEUED,
     EventKind,
     JobRuntime,
+    ProtectedRun,
     RuntimeState,
     TraceEntry,
 )
@@ -284,6 +300,16 @@ def _parse_expect(request: Mapping[str, Any], *, addressed: str) -> dict[str, in
     return {addressed: revision}
 
 
+class OwedTerminal(BaseModel):
+    """The exact unfinished terminal step a clear may complete with its own admission."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    attempt: str
+    seq: Annotated[int, Field(strict=True, gt=0)]
+    payload: dict[str, Any]
+
+
 class Attempt(BaseModel):
     """One admitted input, as it goes into the log (concurrency-model ss4
     step 4). `at` is the engine's timestamp and doubles as the batch's
@@ -308,6 +334,53 @@ class Attempt(BaseModel):
     source: str | None = None
     expect: dict[str, int] | None = None
     claimed_actor: str | None = None
+
+    schedule: ScheduleInput | None = None
+    protected_runs: tuple[ProtectedRun, ...] = ()
+    clear_terminal: OwedTerminal | None = None
+    terminal_step: OwedTerminal | None = None
+
+    @model_validator(mode="after")
+    def _trusted_schedule(self) -> Attempt:
+        if self.kind == "CLEAR_SCHEDULE_FAULT" and (
+            self.source != "control"
+            or self.expect is None
+            or f"job:{self.payload.get('job')}" not in self.expect
+        ):
+            raise ValueError("schedule clear requires the intended job revision")
+        if self.clear_terminal is not None and (
+            self.kind != "CLEAR_SCHEDULE_FAULT"
+            or self.clear_terminal.payload.get("job") != self.payload.get("job")
+        ):
+            raise ValueError("clear terminal work names the wrong input or job")
+        if self.terminal_step is not None and (
+            self.kind != "STATUS"
+            or self.source not in ("adapter", "reconcile")
+            or self.expect is not None
+            or self.terminal_step.payload.get("job") != self.payload.get("job")
+            or self.terminal_step.payload.get("run_number") != self.payload.get("run_number")
+        ):
+            raise ValueError("terminal step names a different completion input")
+        if self.schedule is None:
+            return self
+        if (
+            self.source != "scheduler"
+            or self.expect is not None
+            or self.claimed_actor is not None
+            or self.request_id != f"{ENGINE_REQUEST_ID_PREFIX}{self.index}"
+        ):
+            raise ValueError("scheduled work requires a trusted engine input")
+        if isinstance(self.schedule, ScheduleTick):
+            if self.kind != "STARTJOB" or self.payload != {"job": self.schedule.job}:
+                raise ValueError("tick and STARTJOB payload disagree")
+            if self.schedule.occurrence.due > self.at:
+                raise ValueError("tick cannot be admitted before its due instant")
+        else:
+            if self.kind is not None or self.payload:
+                raise ValueError("RESUME carries no client verb")
+            if not self.schedule.opening <= self.at <= self.schedule.admission_floor:
+                raise ValueError("RESUME stamp must lie between its opening and admission floor")
+        return self
 
     @property
     def verbless(self) -> bool:
@@ -343,6 +416,16 @@ class Attempt(BaseModel):
         )
 
 
+class StopNoop(BaseModel):
+    """An accepted KILL that left the first stop's effect and authority in force."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    owner: ProtectedRun
+    revision: Annotated[int, Field(strict=True, ge=0)]
+    reason: Literal["first_stop_pending"] = "first_stop_pending"
+
+
 class ApplyResult(BaseModel):
     """What one admitted input decided (concurrency-model ss4 step 7), with
     the revisions it moved -- the ss3 changed set, which is what a client
@@ -363,6 +446,10 @@ class ApplyResult(BaseModel):
     reason: str | None = None
     code: str | None = None
     revisions: dict[str, int] = {}
+    schedule_settlements: tuple[ScheduleSettlement, ...] = Field(default=(), exclude=True)
+    schedule_faults: tuple[ScheduleFault, ...] = Field(default=(), exclude=True)
+    schedule_release: ScheduleRelease | None = Field(default=None, exclude=True)
+    stop_noop: StopNoop | None = Field(default=None, exclude=True)
 
     @model_validator(mode="after")
     def _reason_iff_rejected(self) -> ApplyResult:
@@ -370,6 +457,12 @@ class ApplyResult(BaseModel):
             raise ValueError("a rejection carries its reason and an application carries none")
         if self.decision == "applied" and self.code is not None:
             raise ValueError("an application carries no code")
+        if self.stop_noop is not None and (
+            self.decision != "applied" or self.stop_noop.owner.stop_cause is None
+        ):
+            raise ValueError(
+                "a stop no-op requires an applied decision and its accepted first stop"
+            )
         return self
 
 
@@ -402,30 +495,33 @@ class Frontiers(BaseModel):
             )
         return self
 
-    def admit(self, at: datetime) -> Frontiers:
-        """Steps 3-4: guard the engine's non-decreasing stamp (runner-design ss4)."""
+    def admit(self, at: datetime, *, resume: ScheduleResume | None = None) -> Frontiers:
+        """Steps 3-4: guard the leader frontier (runner-design ss4 and ss9)."""
         if self.at is not None and at < self.at:
-            raise EngineError(
-                f"admission time went backwards: {at} < {self.at}", code="clock_regressed"
-            )
+            if resume is None or resume.admission_floor < self.at:
+                raise EngineError(
+                    f"admission time went backwards: {at} < {self.at}", code="clock_regressed"
+                )
+            # The repeated RESUME runs its time half at the last actual input.
+            at = self.at
         return Frontiers(
             committed_index=self.committed_index + 1,
             applied_index=self.applied_index,
             at=at,
         )
 
-    def record(self, index: int) -> Frontiers:
+    def record(self, index: int, *, resume: ScheduleResume | None = None) -> Frontiers:
         """Step 7. Results land in admission order because steps 5-7 do not yield, so a gap is a
         lost decision."""
         if index != self.applied_index + 1:
             raise EngineError(
                 f"result for index {index} out of order: applied is {self.applied_index}"
             )
-        return Frontiers(
-            committed_index=self.committed_index,
-            applied_index=index,
-            at=self.at,
-        )
+        at = self.at
+        if resume is not None:
+            # Real recovery restores the durable runtime bound when RESUME commits (DL-493).
+            at = max(at or resume.admission_floor, resume.admission_floor)
+        return Frontiers(committed_index=self.committed_index, applied_index=index, at=at)
 
 
 class AdmissionRefused(EngineError):
@@ -1092,6 +1188,9 @@ class Applied:
     starts: tuple[DecidedStart, ...] = ()
     #: the runs the batch ended, whose waiting starts are retired (DL-551)
     ended: frozenset[tuple[str, int]] = frozenset()
+    #: The terminal plan a clear actually fed after its ordinary time half.
+    clear_completed: str | None = None
+    prepared_start: PreparedStart | None = None
 
 
 def apply_attempt(
@@ -1100,6 +1199,9 @@ def apply_attempt(
     *,
     decided: ApplyResult | None = None,
     forced: Rejection | None = None,
+    start_preflight: PreparedStart | ScheduleFault | None = None,
+    disposable: bool = False,
+    decisions: tuple[ScheduleFault, ...] = (),
 ) -> Applied:
     """Steps 5-7 for one admitted attempt, live or replayed.
 
@@ -1109,14 +1211,31 @@ def apply_attempt(
 
     `forced` is a quarantine (`quarantine_verdict`): the attempt is rejected without the gate
     and only the time half applies. Unlike `decided`, it carries no revisions; the result takes
-    the batch's.
+    the batch's. `start_preflight` is the successful verdict or refusal from the disposable
+    scheduled-start calculation. A receipt controls replay (DL-596).
     """
     ev = attempt.event()
     rejection: Rejection | None = None
+    clear_completed: str | None = None
+    stop_owner: ProtectedRun | None = None
+    prepared_start: PreparedStart | None = None
     decision: Literal["applied", "rejected"]
     traced = oracle.trace_length()
     runs = {job: row.run_number for job, row in oracle.store.job.items()}
-    with oracle.batch(attempt.at) as batch:  # step 5: the time half, timers first
+    receipts = None if decided is None else decided.schedule_faults
+    release = None if decided is None else decided.schedule_release
+    if (
+        decided is not None
+        and release is not None
+        and (attempt.kind != "CLEAR_SCHEDULE_FAULT" or decided.decision != "applied")
+    ):
+        raise StatechartError("schedule release receipt names the wrong decision")
+    with oracle.batch(
+        attempt.at,
+        schedule_faults=receipts,
+        stop_protection=attempt.protected_runs,
+        decisions=decisions,
+    ) as batch:
         if decided is not None:
             decision = decided.decision
         elif forced is not None:
@@ -1124,8 +1243,76 @@ def apply_attempt(
         else:
             rejection = _gate(oracle, attempt, ev)  # step 6
             decision = "rejected" if rejection is not None else "applied"
-        if decision == "applied" and ev is not None:
-            batch.feed(ev)
+        if decision == "applied":
+            schedule = attempt.schedule
+            if isinstance(schedule, ScheduleResume):
+                oracle.resume_schedules(schedule)
+            elif isinstance(schedule, ScheduleTick):
+                assert ev is not None
+                prepared_start = batch.scheduled_start(
+                    ev, schedule, preflight=start_preflight, disposable=disposable
+                )
+            elif ev is not None and ev.kind == "CLEAR_SCHEDULE_FAULT":
+                job = str(ev.payload["job"])
+                if decided is None:
+                    result = oracle.qualify_schedule_release(job, attempt.at)
+                    if isinstance(result, (CalendarEvaluationRefused, StartCalculationRefused)):
+                        rejection = Rejection("schedule_fault_unresolved", str(result))
+                    elif result is None:
+                        rejection = Rejection(
+                            "schedule_not_halted", f"job {job!r} has no schedule fault"
+                        )
+                    else:
+                        release = result
+                if rejection is not None:
+                    decision = "rejected"
+                else:
+                    if release is None:
+                        raise StatechartError("applied clear has no release receipt")
+                    if (terminal := attempt.clear_terminal) is not None:
+                        status = Event(
+                            at=attempt.at,
+                            kind="STATUS",
+                            source="reconcile",
+                            payload=terminal.payload,
+                        )
+                        if stale_reason(oracle, status) is None:
+                            batch.feed(status)
+                            clear_completed = terminal.attempt
+                    oracle.release_schedule(job, attempt.at, release)
+            elif ev is not None:
+                if ev.kind == "KILLJOB" and (kill_job := ev.job()) is not None:
+                    stop_owner = oracle.store.stop_owner(kill_job, attempt.protected_runs)
+                batch.feed(ev)
+        elif isinstance(tick := attempt.schedule, ScheduleTick):
+            code = decided.code if decided is not None else (rejection.code if rejection else None)
+            if code == "engine_apply_faulted":
+                # The catalog-wide item cap refused this start. Its time half must still leave
+                # the exact occurrence available to settle, on both dry runs and replay.
+                if _gate(oracle, attempt, ev) is not None:
+                    raise StatechartError("quarantined tick does not own the occurrence")
+                oracle.consume_schedule_tick(tick)
+                oracle.rearm_schedule(tick.job, tick.occurrence)
+        paid = (
+            attempt.terminal_step.attempt if attempt.terminal_step is not None else clear_completed
+        )
+        if paid is not None:
+            batch.terminal_paid(paid)
+    calculations = oracle.schedule_calculations
+    calculations.check_receipts()
+    if (
+        not disposable
+        and decided is None
+        and decisions != tuple(f for f in calculations.faults if f.site.operation == "decision")
+    ):
+        raise StatechartError("live start decisions differ from their qualification")
+    stop_noop = (
+        None
+        if stop_owner is None
+        else StopNoop(owner=stop_owner, revision=oracle.store.revision(f"job:{stop_owner.job}"))
+    )
+    if decided is not None and decided.stop_noop != stop_noop:
+        raise StatechartError("replay diverged on the first stop disposition")
     if decided is not None and decided.revisions != batch.revisions:
         # concurrency-model ss7's mixed-build hazard: identical inputs deriving different
         # revisions mean this build is not the state machine that wrote the log
@@ -1133,6 +1320,8 @@ def apply_attempt(
             f"replay diverged at index {attempt.index}: the log records revisions"
             f" {decided.revisions} and this build derives {batch.revisions}"
         )
+    if decided is not None and decided.schedule_settlements != batch.schedule_settlements:
+        raise EngineError(f"replay diverged at index {attempt.index}: schedule settlement changed")
     fold = fold_runs(oracle.trace_since(traced)[1], runs)
     return Applied(
         result=decided
@@ -1143,12 +1332,18 @@ def apply_attempt(
             reason=None if rejection is None else rejection.reason,
             code=None if rejection is None else rejection.code,
             revisions=batch.revisions,
+            schedule_settlements=batch.schedule_settlements,
+            schedule_faults=tuple(oracle.schedule_calculations.faults),
+            schedule_release=release,
+            stop_noop=stop_noop,
         ),
         emitted=batch.emitted,
         kill_emissions=batch.kill_emissions,
         command_start=batch.command_start,
         starts=fold.starts,
         ended=fold.ended,
+        clear_completed=clear_completed,
+        prepared_start=prepared_start,
     )
 
 
@@ -1161,8 +1356,23 @@ def trial_apply(
     """`apply_attempt` on a fresh fork of `oracle`, which it leaves alone: the result, or the
     exception the apply raised. A `StatechartError` propagates: it is an assertion failure, and
     the tier stops before any durable write (docs/statechart-engine.md §5)."""
+    decisions: list[ScheduleFault] = []
+    tick_fault: ScheduleFault | None = None
     try:
-        return apply_attempt(oracle.fork(), attempt, forced=forced)
+        while True:
+            try:
+                return apply_attempt(
+                    oracle.fork(),
+                    attempt,
+                    forced=forced,
+                    disposable=True,
+                    decisions=tuple(decisions),
+                    start_preflight=tick_fault,
+                )
+            except DiscardedDecision as found:
+                decisions.append(found.fault)
+            except DiscardedScheduledStart as refused:
+                tick_fault = refused.fault
     except StatechartError:
         raise
     except Exception as exc:  # noqa: BLE001 -- the caller classifies every fault
@@ -1199,21 +1409,26 @@ class TimeHalfFault(Exception):
         self.full = full
 
 
-def classify_fault(oracle: Oracle, attempt: Attempt) -> tuple[Rejection, Exception] | None:
+def classify_fault(oracle: Oracle, attempt: Attempt) -> Applied | tuple[Rejection, Exception]:
     """DL-320's rule for one attempt, applied on fresh forks of `oracle` (concurrency-model
     ss4).
 
-    - The whole apply passes: None, and the attempt applies as the gate
-      decides.
+    - A successful trial supplies its prepared start and positioned job faults.
     - It raises and the time half applies alone: the rejection that
       quarantines the attempt, with the fault the whole apply met.
     - The time half raises too: `TimeHalfFault`.
 
-    The live engine asks this for an engine-made input only, since a fault refuses a control
-    input."""
+    Engine-made inputs can be quarantined. A control input has its own refusal path."""
     full = trial_apply(oracle, attempt)
-    if not isinstance(full, Exception):
-        return None
+    if isinstance(full, Applied):
+        return full
+    if attempt.schedule is not None and not (
+        isinstance(attempt.schedule, ScheduleTick)
+        and isinstance(full, CascadeDepthError)
+        and full.jobs is not None
+        and full.job == attempt.schedule.job
+    ):
+        raise full
     verdict = quarantine_verdict(oracle, attempt, full)
     if isinstance(verdict, Exception):
         raise TimeHalfFault(verdict, full)
@@ -1248,6 +1463,25 @@ def _gate(oracle: Oracle, attempt: Attempt, ev: Event | None) -> Rejection | Non
         rejection = precondition_reason(oracle, attempt.expect)
         if rejection is not None:
             return rejection  # ss0, and it outranks everything below
+    if isinstance(tick := attempt.schedule, ScheduleTick):
+        row = oracle.store.job.get(tick.job)
+        if (
+            row is None
+            or row.status in LIVE_OR_QUEUED
+            or row.schedule is None
+            or row.schedule.halt is not None
+            or row.schedule.pending != tick.occurrence
+        ):
+            return Rejection(
+                "stale_occurrence", "scheduled occurrence no longer belongs to the job"
+            )
+        if row.state_rev != tick.revision:
+            return precondition_reason(oracle, {oracle.store.job_key(tick.job): tick.revision})
+    if ev is not None and ev.kind in ("STARTJOB", "FORCE_STARTJOB"):
+        name = ev.payload.get("job")
+        row = oracle.store.job.get(name) if isinstance(name, str) else None
+        if row is not None and row.schedule_halt is not None:
+            return Rejection("schedule_halted", f"job {name!r} has a schedule halt")
     if ev is None or ev.kind != "STATUS" or attempt.source not in COMPLETION_SOURCES:
         # CHANGE_STATUS parity: an external event is never gated, and an engine-made input
         # that is not a completion (a follow-up's hold) reports no run's end

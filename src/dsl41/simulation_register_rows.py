@@ -2961,6 +2961,15 @@ SCENARIO_ROWS: tuple[Row, ...] = (
         ),
         _row(
             surface="event",
+            member="CLEAR_SCHEDULE_FAULT",
+            klass=REFUSED,
+            cite="oracle.Oracle._dispatch, DL-592",
+            effect="rehearsal cannot supply the required job revision; the control protocol"
+            " takes the current revision and tests the repaired schedule before clearing",
+            trigger=_scn(BASE_JIL, "0 CLEAR_SCHEDULE_FAULT job=J0 bare_refusal=uninjectable"),
+        ),
+        _row(
+            surface="event",
             member="TIMER",
             klass=SUPPORTED,
             cite="ir-design ss7",
@@ -3729,6 +3738,12 @@ BOX_ARM_JIL = _estate(
     'condition: s(GATE)\ndate_conditions: 1\ndays_of_week: all\nstart_times: "08:00"',
     "insert_job: GATE\njob_type: c\ncommand: true\nmachine: M0",
 )
+EDIT_WINDOW_JIL = _estate(
+    MACHINE_BLOCK,
+    "insert_job: BOX0\njob_type: b",
+    "insert_job: MEM\njob_type: c\ncommand: true\nmachine: M0\nbox_name: BOX0\n"
+    'date_conditions: 1\nrun_window: "10:00-11:00"',
+)
 SLA_START_JIL = _estate(
     _job(date_conditions="1", days_of_week="all", start_times='"08:00"', must_start_times='"+30"'),
     TICKER_BLOCK,
@@ -3851,6 +3866,15 @@ TRACE_MARKER_ROWS: tuple[Row, ...] = (
             "1 STARTJOB job=MEM",
             "2 STATUS job=BOX0 status=SUCCESS",
         ),
+    ),
+    _row(
+        surface="trace_marker",
+        member="SCHED_NO_START",
+        klass=SUPPORTED,
+        cite="DL-591, oracle.Oracle._warn_stranded_edits",
+        effect="a dated member lost its start path and its running box still waits for it",
+        trigger=_scn(EDIT_WINDOW_JIL, "0 STARTJOB job=BOX0", "5 EDIT_WINDOW window=06:00-07:59"),
+        quiet=_scn(EDIT_WINDOW_JIL, "0 STARTJOB job=BOX0", "5 EDIT_WINDOW window=11:00-12:00"),
     ),
     _row(
         surface="trace_marker",
@@ -4336,6 +4360,24 @@ CAL_FORM_ROWS: tuple[Row, ...] = (
 LITERAL_ALT_ROWS: tuple[Row, ...] = (
     _row(
         surface="literal_alt",
+        member="ProtectedRun.phase=stopping",
+        klass=SUPPORTED,
+        cite="DL-593",
+        effect="identifies an attempt whose physical stop is already in progress",
+        trigger="oracle_state.ProtectedRun",
+        quiet="ir.unquote_jil_value",
+    ),
+    _row(
+        surface="literal_alt",
+        member="ProtectedRun.phase=terminal",
+        klass=SUPPORTED,
+        cite="DL-593",
+        effect="identifies a recorded outcome whose terminal step remains due",
+        trigger="oracle_state.ProtectedRun",
+        quiet="ir.unquote_jil_value",
+    ),
+    _row(
+        surface="literal_alt",
         member="And.kind=and",
         klass=SUPPORTED,
         cite="SEM-03, ir-design ss3",
@@ -4610,17 +4652,10 @@ RUNTIME_ROWS: tuple[Row, ...] = (
     ),
     _row(
         surface="runtime",
-        member="missed-tick-skip",
-        klass=PROVISIONAL,
-        cite="runner_startup, runner_scheduler.Scheduler.pop_due",
-        label="E9",
-        sites=(
-            "runner_scheduler.<module>#1",
-            "runner_scheduler.Scheduler.pop_due#1",
-            "runner_startup._missed_ticks#1",
-        ),
-        effect="a tick whose instant passed while the engine was down is journaled and"
-        " dropped, never fired late",
+        member="missed-tick-settlement",
+        klass=SUPPORTED,
+        cite="DL-591, oracle.Oracle.resume_schedules",
+        effect="RESUME records the schedule slots missed through its downtime floor without running them",
         trigger=SCHEDULED_JOB,
         quiet=BASE_JIL,
     ),

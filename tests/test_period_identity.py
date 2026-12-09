@@ -454,42 +454,44 @@ def test_the_record_is_derived_from_the_wiring_not_the_flags(tmp_path: Path) -> 
     assert not (tmp_path / "fiction" / "engine.db").exists()
 
 
-def test_a_pinned_scheduled_root_refuses_a_schedulerless_resume(tmp_path: Path) -> None:
-    """The profile cannot see a scheduler's ABSENCE (default_tz inherits the
-    pin and reports no drift), so the refusal is its own: a pinned root
-    whose catalog schedules jobs, resumed with no scheduler, would silently
-    stop firing them."""
-    import asyncio as _asyncio
-
-    from dsl41.runner_adapters import FakeAdapter
-    from dsl41.runner_scheduler import Scheduler
-    from dsl41.runner_startup import resume_run, start_run
+def test_resume_uses_the_pinned_schedule_without_a_legacy_adapter(tmp_path: Path) -> None:
+    """Native RESUME accounts the opening slot while down and enables the later slot."""
+    from dsl41.runner_journal import read_journal
 
     scheduled = lower_source(
         "insert_job: tick\njob_type: c\ncommand: x\nmachine: m1\n"
         "date_conditions: 1\ndays_of_week: all\nstart_mins: 0\n"
     )
-    t0 = datetime(2026, 7, 1, 8, 0)
-    engine = start_run(
-        scheduled,
-        tmp_path / "root",
-        clock=VirtualClock(start=t0),
-        adapters={"CMD": FakeAdapter(default=None)},
-        scheduler=Scheduler(scheduled, start=t0),
-    )
-    assert engine.journal is not None
-    engine.journal.close()
+    root = tmp_path / "root"
+    engine = start_run(scheduled, root, clock=VirtualClock(T0), adapters={"CMD": FakeAdapter()})
+    _close(engine)
 
     async def scenario() -> None:
-        with pytest.raises(EngineError, match="wired no scheduler"):
-            await resume_run(
-                scheduled,
-                tmp_path / "root",
-                clock=VirtualClock(start=t0 + timedelta(minutes=1)),
-                adapters={"CMD": FakeAdapter(default=None)},
+        at = T0 + timedelta(minutes=1)
+        resumed = await resume_run(
+            scheduled, root, clock=VirtualClock(at), adapters={"CMD": FakeAdapter()}
+        )
+        try:
+            await resumed.run_until_quiescent(at)
+            [missed] = [
+                item for wire in read_journal(root) for item in wire.get("schedule_settlements", [])
+            ]
+            assert (missed["job"], missed["reason"], missed["first"], missed["count"]) == (
+                "tick",
+                "downtime",
+                T0.isoformat(),
+                1,
             )
+            assert resumed.oracle.store.job["tick"].run_number == 0
+            due = T0 + timedelta(hours=1)
+            assert resumed.upcoming_schedule()[0][0] == due
+            await resumed.run_until_quiescent(due)
+            assert resumed.oracle.store.job["tick"].run_number == 1
+        finally:
+            await resumed.shutdown()
+            _close(resumed)
 
-    _asyncio.run(scenario())
+    asyncio.run(scenario())
 
 
 def test_a_pinned_root_refuses_resume_with_a_missing_adapter(tmp_path: Path) -> None:
@@ -560,12 +562,10 @@ def test_the_normalizer_never_launders_a_wrong_typed_machine() -> None:
         RuntimeProfile(as_machine="alpha")  # type: ignore[arg-type]  # one name, not a set
 
 
-def test_genesis_refuses_a_scheduled_catalog_with_no_or_the_wrong_scheduler(
+def test_genesis_enables_schedules_without_adapter_but_refuses_an_incompatible_pin(
     tmp_path: Path,
 ) -> None:
-    """The scheduler gate runs at genesis too -- and it checks the CATALOG
-    the scheduler compiled, because one built over another estate's plans
-    passes every timezone comparison while firing nothing of this one's."""
+    """The native catalog supplies ticks; an explicit compatibility pin still must match."""
     from dsl41.runner_adapters import FakeAdapter
     from dsl41.runner_scheduler import Scheduler
     from dsl41.runner_startup import start_run
@@ -575,13 +575,20 @@ def test_genesis_refuses_a_scheduled_catalog_with_no_or_the_wrong_scheduler(
         "date_conditions: 1\ndays_of_week: all\nstart_mins: 0\n"
     )
     t0 = datetime(2026, 7, 1, 8, 0)
-    with pytest.raises(EngineError, match="genesis wired no scheduler"):
-        start_run(
-            scheduled,
-            tmp_path / "none",
-            clock=VirtualClock(start=t0),
-            adapters={"CMD": FakeAdapter(default=None)},
+
+    async def scenario() -> None:
+        engine = start_run(
+            scheduled, tmp_path / "native", clock=VirtualClock(t0), adapters={"CMD": FakeAdapter()}
         )
+        try:
+            await engine.run_until_quiescent(t0)
+            assert engine.oracle.store.job["tick"].run_number == 1
+            assert engine.upcoming_schedule()[0][0] == t0 + timedelta(hours=1)
+        finally:
+            await engine.shutdown()
+            _close(engine)
+
+    asyncio.run(scenario())
     other = lower_source(_SOLO_JIL)
     with pytest.raises(EngineError, match="different catalog"):
         start_run(
@@ -651,11 +658,14 @@ def test_the_schedulers_compile_time_inputs_are_read_only() -> None:
     catalog = lower_source(_SOLO_JIL)
     from dsl41.runner_scheduler import Scheduler
 
-    scheduler = Scheduler(catalog, start=datetime(2026, 7, 1, 8, 0), default_tz="UTC")
+    aliases = {"HQ": "Europe/Zurich"}
+    scheduler = Scheduler(catalog, start=T0, default_tz="UTC", tz_aliases=aliases)
     with pytest.raises(AttributeError):
         scheduler.default_tz = "Europe/Zurich"  # type: ignore[misc]
-    scheduler.tz_aliases["x"] = "y"  # a copy: the compile-time inputs are unmoved
-    assert scheduler.tz_aliases == {}
+    with pytest.raises(TypeError):
+        scheduler.tz_aliases["HQ"] = "UTC"
+    aliases["HQ"] = "UTC"
+    assert scheduler.tz_aliases == {"HQ": "Europe/Zurich"}
 
 
 def test_rehearse_reads_the_calendar_day_in_the_base_zone(tmp_path: Path) -> None:
@@ -842,10 +852,29 @@ def test_serve_wires_every_adapter_window_from_the_profile_and_the_settings(
     assert code == 2
     assert captured["adapters"]["CMD"].grace_seconds == 7.0
     assert captured["adapters"]["FW"].default_interval_s == 23
-    assert captured["scheduler"].default_tz == "UTC"
+    assert captured["launched"] == profile
+    assert captured["enable_schedules"] is True and "scheduler" not in captured
     assert captured["settings"].grace_term_s == 7.0
-    captured["scheduler"].reset(datetime(2026, 7, 1))
-    assert captured["scheduler"].next_tick("j1") == datetime(2026, 7, 1, 1)
+
+    async def scenario() -> None:
+        launch = datetime(2026, 7, 1)
+        engine = start_run(
+            catalog,
+            None,
+            clock=VirtualClock(launch),
+            adapters=captured["adapters"],
+            launched=captured["launched"],
+            enable_schedules=captured["enable_schedules"],
+        )
+        try:
+            await engine.run_until_quiescent(launch)
+            [(due, job, _)] = engine.upcoming_schedule()
+            assert (due, job) == (datetime(2026, 7, 1, 1), "j1")
+        finally:
+            await engine.shutdown()
+            _close(engine)
+
+    asyncio.run(scenario())
     # the override was for one run: engine.toml keeps the default
     assert load_settings(tmp_path / "root").grace_term_s == GRACE_TERM_S
 

@@ -40,6 +40,7 @@ ORACLE_COPIED = frozenset(
         "_scan_owed",
         "_wake_owed",
         "_woken",
+        "_edited_jobs",
         "_seeded",
         "_tz_cache",
         "_calendars",
@@ -49,6 +50,7 @@ ORACLE_COPIED = frozenset(
 #: Oracle attributes the fork starts empty: the append-only history, which
 #: an apply reads only by slicing from a length it saved itself.
 ORACLE_FRESH = frozenset({"_trace", "_emitted", "_kill_emissions"})
+ORACLE_REBUILT = frozenset({"schedule_calculations"})
 #: Oracle attributes false or empty between inputs, so a fork starts with the
 #: same: the settlements owed inside a cascade (DL-340), whether the scan's
 #: last `readmit` moved its waiter, the instances a macrostep reached
@@ -61,6 +63,7 @@ ORACLE_IDLE = frozenset(
         "_items",
         "_rooted",
         "status_observations",
+        "stop_protection",
     }
 )
 #: Oracle attributes the fork shares: set by the constructor and replaced
@@ -92,6 +95,10 @@ STORE_COPIED = frozenset(
         "_snapshots",
         "_tombstones",
         "_global_tombstones",
+        "schedule_seq",
+        "schedule_floor",
+        "schedule_specs",
+        "schedule_settlements",
     }
 )
 #: RuntimeState attributes the fork gives its own value rather than a
@@ -134,6 +141,16 @@ def state_bytes(oracle: Oracle, since: tuple[int, int] = (0, 0)) -> bytes:
         # shared the list would reorder it here first
         "timers": [[_when(due), token, _event(ev)] for due, token, ev in store._timers],
         "timer_seq": store.timer_seq,
+        "schedule_seq": store.schedule_seq,
+        "schedule_floor": _when(store.schedule_floor),
+        "schedule_specs": {name: repr(spec) for name, spec in store.schedule_specs.items()},
+        "schedule_settlements": [
+            item.model_dump(mode="json") for item in store.schedule_settlements
+        ],
+        "schedule_faults": [
+            item.model_dump(mode="json") for item in oracle.schedule_calculations.faults
+        ],
+        "stop_protection": [fact.model_dump(mode="json") for fact in oracle.stop_protection],
         "period": [store._period_id, store._phase],
         "consumed": dict(store.consumed),
         "enqueue_counter": store.enqueue_counter,
@@ -154,6 +171,7 @@ def state_bytes(oracle: Oracle, since: tuple[int, int] = (0, 0)) -> bytes:
         "opening_release": list(oracle._opening_release),
         "flags": [oracle._scan_owed, oracle._wake_owed],
         "woken": dict(oracle._woken),
+        "edited_jobs": dict(oracle._edited_jobs),
         "seeded": {name: list(seed) for name, seed in oracle._seeded.items()},
         "tz_cache": sorted(oracle._tz_cache),
         "calendars": sorted(oracle._calendars),

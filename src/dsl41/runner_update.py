@@ -69,6 +69,7 @@ from dsl41.canon import digest
 from dsl41.engine_charts import UPDATE_STOP, AttemptOutcome, Intent
 from dsl41.idempotence import Exceptions
 from dsl41.ir import CatalogIR
+from dsl41.job_schedule import fault_payload
 from dsl41.oracle_reads import marker
 from dsl41.reload_plan import (
     Estate,
@@ -99,7 +100,12 @@ from dsl41.runner_attempts import UNSETTLED, FollowUp
 from dsl41.runner_clock import EngineError
 from dsl41.runner_codes import Code
 from dsl41.runner_config import Configuration, RuntimeProfile, tz_aliases_of, with_host_settings
-from dsl41.runner_journal import CONFIG_MARKER, config_marker, discharged_record
+from dsl41.runner_journal import (
+    CONFIG_MARKER,
+    best_effort_report,
+    config_marker,
+    discharged_record,
+)
 from dsl41.runner_ledger import STATE_MACHINE_VERSION
 from dsl41.runner_store import ConfigRow, Record, Store
 from dsl41.runtime_policy import policy_values
@@ -320,6 +326,7 @@ class EngineUpdate:
         self._answer: UpdateAnswer | None = None
         #: the last application's `config applied` body
         self._body: dict[str, Any] = {}
+        self._applied_at: datetime | None = None
         #: the plans chosen at the application for the kept outcomes, by run id, and whether
         #: each cancelled task is taken up again, by job (`_choose_follow_ups`)
         self._chosen: dict[str, FollowUp] = {}
@@ -407,6 +414,7 @@ class EngineUpdate:
         live = replace(live, ordinals=watch_ordinals(attempts, live))
         if engine.source_capture:
             import base64
+
             from dsl41.canon import decode
             from dsl41.main_config import CAPTURE
 
@@ -663,7 +671,8 @@ class EngineUpdate:
     def journal_intent(self, token: str, stop_set: tuple[str, ...]) -> None:
         engine = self.engine
         assert engine.journal is not None  # `admit` and `resume` refuse an engine with none
-        engine.journal.append(self._intent_record(token, stop_set, engine.config_rev))
+        intent = self._intent_record(token, stop_set, engine.config_rev)
+        engine.journal.append(intent, stop_oracle=engine.oracle)
 
     def _intent_record(self, token: str, stop_set: tuple[str, ...], live_rev: int) -> Record:
         """The `config intent` record of the update in flight, admitted at `live_rev`."""
@@ -679,16 +688,7 @@ class EngineUpdate:
             "live_rev": live_rev,
             # the cause of a stop an attempt already takes is its first; the update's own stop
             # is the first only for an attempt that takes none yet
-            "stop": [
-                {
-                    "job": job,
-                    "run_number": runs[job],
-                    "attempt": (attempt := self._attempts.get(job)),
-                    "cause": (None if attempt is None else engine.stop_cause(attempt))
-                    or UPDATE_STOP,
-                }
-                for job in stop_set
-            ],
+            "stop": [self._stop_entry(job, runs[job]) for job in stop_set],
             "filter": sorted(self._held),
             # an update restarts no box; the reader refuses any other value (DL-562)
             "restart_boxes": [],
@@ -697,6 +697,20 @@ class EngineUpdate:
             "fingerprint": request.fingerprint,
         }
         return Record(at, "config", request.claimed_actor, request.request_id, body)
+
+    def _stop_entry(self, job: str, run: int) -> dict[str, Any]:
+        engine = self.engine
+        attempt = self._attempts.get(job)
+        cause = None if attempt is None else engine.stop_cause(attempt)
+        known = attempt is not None and engine.attempts.knows(attempt)
+        observed = known and engine.attempts.state(str(attempt)) in UNSETTLED
+        return {
+            "job": job,
+            "run_number": run,
+            "attempt": attempt,
+            "cause": cause or UPDATE_STOP,
+            **({"protects_stop": True} if observed and cause is None else {}),
+        }
 
     def _runs(self) -> tuple[tuple[str, int], ...]:
         return () if self._admitted is None else self._admitted.stop_runs
@@ -731,19 +745,10 @@ class EngineUpdate:
         engine = self.engine
         assert self._opened is not None and engine.journal is not None
         engine.journal.prove()
-        apply_application(engine.oracle, application, revision=engine.config_rev)
-        at = engine.now_admitted(remember=False)
-        if engine.scheduler is not None:
-            engine.scheduler.replace(
-                application.catalog,
-                added=application.added,
-                changed=application.changed,
-                removed=application.removed,
-                now=at,
-                default_tz=application.timezone,
-                tz_aliases=application.tz_aliases,
-                semantics=application.switches,
-            )
+        self._applied_at = engine.now_admitted()
+        apply_application(
+            engine.oracle, application, revision=engine.config_rev, at=self._applied_at
+        )
         engine.profile = profile_for(application.settings, engine.profile or RuntimeProfile())
         engine.marked = frozenset(self._opened.marked.names)
         engine.refit_adapters()
@@ -782,7 +787,8 @@ class EngineUpdate:
         # an applied update drops the staged read and its marks (DL-569)
         self.staged = None
         application = replace(application, stopped=self._choose_follow_ups())
-        at = engine.now_admitted()
+        at = self._applied_at
+        assert at is not None
         body = {
             "event": "applied",
             "rev": application.rev,
@@ -793,7 +799,14 @@ class EngineUpdate:
             "baseline_id": journal.baseline_id,
             "clock_domain": journal.clock_domain,
             **application_body(application),
+            **fault_payload(engine.oracle.schedule_calculations.faults),
         }
+        if engine.oracle.schedule_swap_revisions:
+            body["schedule_revisions"] = engine.oracle.schedule_swap_revisions
+        if engine.oracle.store.schedule_settlements:
+            body["schedule_settlements"] = [
+                item.model_dump(mode="json") for item in engine.oracle.store.schedule_settlements
+            ]
         # the trace says where the rev moved, as a replay of the record does; the mark commits
         # with the record and reaches the trace once the record is durable (DL-536)
         mark = marker(at, CONFIG_MARKER, config_marker(application.rev))
@@ -815,6 +828,8 @@ class EngineUpdate:
             last = journal.append(
                 intent, applied, *discharged, transitions=[mark], produced_by=1, config=row
             )
+        for fault in engine.oracle.schedule_calculations.faults:
+            best_effort_report(fault.alert())
         # what a watch's take-up reads: the jobs this committed record names changed (DL-566)
         engine.note_changed(last - len(discharged), application.changed)
         engine.unqueue(retired)

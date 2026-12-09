@@ -114,7 +114,7 @@ import heapq
 import time
 import uuid
 
-from collections.abc import Awaitable, Callable, Collection, Mapping
+from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import Enum, auto
@@ -124,8 +124,23 @@ from typing import Any, Final
 
 from dsl41.engine_charts import QUARANTINED, UPDATE_STOP, AttemptOutcome, DrainRequest, Intent
 from dsl41.ir import CatalogIR, FwSpec, JobIR
+from dsl41.job_schedule import (
+    Occurrence,
+    ScheduleAbort,
+    ScheduleInput,
+    ScheduleResume,
+    ScheduleTick,
+)
 from dsl41.oracle import Oracle
-from dsl41.oracle_state import Event, EventSource, JobRuntime, StatusObservation
+from dsl41.job_timer import JobTimer, JobTimerError
+from dsl41.oracle_state import (
+    LIVE_OR_QUEUED,
+    Event,
+    EventSource,
+    JobRuntime,
+    ProtectedRun,
+    StatusObservation,
+)
 from dsl41.status_hook import StatusHooks
 from dsl41.runner_adapters import (
     AdapterContext,
@@ -161,6 +176,7 @@ from dsl41.runner_admission import (
     DispatchKind,
     Envelope,
     Frontiers,
+    OwedTerminal,
     RequestCollision,
     TimeHalfFault,
     TimeHalfStop,
@@ -193,6 +209,7 @@ from dsl41.runner_journal import (
     FailureLatch,
     Journal,
     OpenAttempt,
+    accepted_stop_record,
     best_effort_report,
     outcome_end,
     dispatch_record,
@@ -218,7 +235,6 @@ from dsl41.semantics import ADAPTER_SWITCHES, SCHEDULER_SWITCHES, SemanticSwitch
 from dsl41.semantics import DEFAULTS as DEFAULT_SWITCHES
 from dsl41.state_machine import Executor, StatechartError
 from dsl41.timezones import alias_table
-
 
 #: floor for the zero-delay-cycle guard's same-instant event budget (`run_until_quiescent`'s
 #: frontier-rule docstring): `max(INSTANT_BUDGET_FLOOR, 100 * len(catalog.jobs))`. A module
@@ -290,6 +306,7 @@ class _Plan:
     seq: int
     #: the end the plan's `outcome` record holds (`runner_journal.outcome_end`)
     ended: str | None = None
+    time_before_terminal: datetime | None = None
 
 
 @dataclass
@@ -325,6 +342,7 @@ class _Pending:
     at: datetime
     request_id: str | None
     ev: Event | None = None
+    schedule: ScheduleInput | None = None
     source: EventSource | None = None
     envelope: Envelope | None = None
     future: asyncio.Future[ApplyResult] | None = None
@@ -513,6 +531,7 @@ class Engine:
         journal: Journal | None = None,
         run_root: Path | None = None,
         scheduler: Scheduler | None = None,
+        enable_schedules: bool = False,
         hold_open: bool = False,
         profile: RuntimeProfile | None = None,
         fence: Proof | None = None,
@@ -524,6 +543,7 @@ class Engine:
         self.clock = clock
         self.adapters = dict(adapters)  # job_type -> adapter; no BOX row
         self.journal = journal
+        # Only outcomes already durable at recovery's opening can preempt a due limit.
         #: set once this engine fails, by its store's writer or by the engine itself; the
         #: control server and the status hook read it and say nothing more (DL-563)
         self.failure = journal.failure if journal is not None else FailureLatch()
@@ -536,9 +556,16 @@ class Engine:
         self.dispatches = journal.open.dispatches if journal is not None else {}
         self._dispatch_seq = 0
         self.scheduler = scheduler
+        self._scheduled_resume: _Pending | None = None
+        self._schedule_report_start: datetime | None = None
+        if enable_schedules or scheduler is not None:
+            opening = journal.position.last_at if journal is not None else None
+            at = opening or clock.now()
+            self.activate_schedules(
+                at, ScheduleResume(opening=at, admission_floor=at, floor=at, genesis=True)
+            )
         self.hold_open = hold_open
-        #: events not applied: step 6's gate rejections and resume's missed
-        #: ticks (WAL `drop` records). A quarantine is on `quarantined` only
+        #: Events the admission gate rejected. A quarantine is on `quarantined` only.
         self.drops: list[tuple[Event, str]] = []
         self.baseline_id = journal.baseline_id if journal is not None else ""
         self.frontiers = Frontiers()
@@ -715,9 +742,13 @@ class Engine:
         called here, so a task cancelled before its first step leaves no coroutine behind."""
         try:
             return await work(*args, **kwargs)
+        except ScheduleAbort as abort:
+            original = abort.original
         except Exception as exc:
             self.failure.set(exc)
             raise
+        self.failure.set(original)
+        raise original
 
     def adopt_attempt(self, facts: AttemptFacts, *, observed: bool = True) -> None:
         """Instantiate an attempt a restart found open, under its run id, in SPAWNING, before
@@ -881,7 +912,7 @@ class Engine:
             if self.profile is None
             else max(1, round(self.profile.fw_default_interval_us / 1_000_000)),
         )
-        _engine_switches(self.profile, None, self.scheduler, self.adapters)
+        _engine_switches(self.profile, None, None, self.adapters)
 
     def takes_up(self, job: str, run_number: int) -> bool:
         """Whether a task an update cancelled is launched again: its job is in the applied
@@ -1126,6 +1157,7 @@ class Engine:
             run_id=attempt,
             quarantined=outcome.note if outcome.cause == QUARANTINED else None,
             cmd_semantics=job_ir.sem if job_ir is not None and job_ir.job_type == "CMD" else None,
+            schedule_halted=row is not None and row.schedule_halt is not None,
         )
 
     def commit_outcome(
@@ -1136,6 +1168,7 @@ class Engine:
         facts = self._facts[attempt]
         job, run = facts.job, facts.run_number
         plan = plan if plan is not None else self.plan_for(attempt, outcome)
+        terminal = plan.kind in ("complete", "hold")
         at = self.now_present()
         steps = [self._step_body(facts, step, outcome) for step in plan.steps]
         extra: dict[str, Any] = {}
@@ -1150,11 +1183,21 @@ class Engine:
         ended = outcome_record(
             attempt, job, run, outcome.kind, _evidence_of(outcome), at, cause=outcome.cause
         )
-        seq = self.journal.append(
-            ended, plan_record(attempt, job, run, plan.kind, steps, at, **extra)
-        )
         end = outcome_end(ended.payload)
-        self._plans[attempt] = _Plan(attempt, job, run, steps, seq, ended=end)
+        time_before_terminal = None
+        if (opened := self.journal.open.attempts.get(attempt)) is not None and opened.protects_stop:
+            extra["stop_cause"] = opened.stop
+        elif facts.reconciled and terminal:
+            frontier = self.frontiers.at or self.resume_at or at
+            time_before_terminal = self._reconcile_feed_at(end, frontier, at)
+            extra["time_before_terminal"] = time_before_terminal.isoformat()
+        planned = plan_record(attempt, job, run, plan.kind, steps, at, **extra)
+        seq = self.journal.append(ended, planned, stop_oracle=self.oracle)
+        if facts.reconciled and terminal and self.catching_up:
+            return  # the owed step queues all recovered feeds in durable plan order
+        self._plans[attempt] = _Plan(
+            attempt, job, run, steps, seq, ended=end, time_before_terminal=time_before_terminal
+        )
         self.perform_plan(attempt)
 
     def _step_body(
@@ -1199,11 +1242,16 @@ class Engine:
         }
 
     def perform_owed_plans(self) -> None:
-        """The restart's owed plans: every plan the open table holds with an unfinished step
-        that the catch-up has not committed itself, carried out in seq order (spec-restart §6,
-        item 2)."""
+        """Take up each unfinished step the engine has yet to queue, in plan sequence order
+        (spec-restart §6, item 2). A watch can complete during catch-up and queue its own
+        plan's single step before this pass (DL-426)."""
         assert self.journal is not None
-        owed = [p for p in self.journal.open.plans.values() if p.attempt not in self._plans]
+        queued = {pending.step for _, _, pending in self._queue}
+        owed = [
+            plan
+            for plan in self.journal.open.plans.values()
+            if plan.attempt not in self._plans and (plan.attempt, 0) not in queued
+        ]
         for plan in sorted(owed, key=lambda p: p.seq):
             self._plans[plan.attempt] = _Plan(
                 plan.attempt,
@@ -1212,6 +1260,11 @@ class Engine:
                 [dict(step) for step in plan.steps],
                 plan.seq,
                 ended=plan.ended,
+                time_before_terminal=(
+                    datetime.fromisoformat(plan.time_before_terminal)
+                    if plan.time_before_terminal is not None
+                    else None
+                ),
             )
         for plan in sorted(owed, key=lambda p: p.seq):
             self.perform_plan(plan.attempt)
@@ -1257,20 +1310,26 @@ class Engine:
         frontier = self.frontiers.at or self.resume_at or now
         if self.recovery is None:
             at = max(now, frontier)
-        elif plan.ended is None:
-            at = frontier
         else:
-            at = max(datetime.fromisoformat(plan.ended), frontier)
-            if not self.clock.virtual and at > now:
-                at = self.now_present(wall=wall)
-            payload["ended_at"] = plan.ended
-            if source is not None:
-                payload["dropped"] = source
+            if plan.time_before_terminal is None:
+                at = self._reconcile_feed_at(plan.ended, frontier, now)
+            else:
+                at = max(frontier, plan.time_before_terminal)
+            if plan.ended is not None:
+                payload["ended_at"] = plan.ended
+                if source is not None:
+                    payload["dropped"] = source
         event = Event(at=at, kind="STATUS", payload=payload)
         if self.recovery is None:
             self._enqueue(event, source="adapter", step=(attempt, position))
         else:
             self._enqueue(event, source="reconcile", step=(attempt, position))
+
+    def _reconcile_feed_at(self, ended: str | None, frontier: datetime, now: datetime) -> datetime:
+        if ended is None:
+            return frontier
+        at = max(datetime.fromisoformat(ended), frontier)
+        return at if self.clock.virtual else min(at, now)
 
     def _step_done(self, attempt: str) -> None:
         """The plan's one effect and its done mark are durable: finish the plan (DL-426)."""
@@ -1546,6 +1605,10 @@ class Engine:
 
         An event off its kind's payload schema raises `AdmissionRefused` here, and nothing is
         queued; the engine queues its own copy (`fresh_event`, DL-554)."""
+        if ev.kind == "CLEAR_SCHEDULE_FAULT":
+            raise AdmissionRefused(
+                "CLEAR_SCHEDULE_FAULT requires the intended job revision", code="expect_required"
+            )
         self._enqueue(fresh_event(ev), source=source, request_id=request_id)
 
     def submit(
@@ -1563,6 +1626,13 @@ class Engine:
         future: asyncio.Future[ApplyResult] = asyncio.get_running_loop().create_future()
         try:
             owned = fresh_event(ev)
+            if owned.kind == "CLEAR_SCHEDULE_FAULT" and (
+                source != "control" or f"job:{owned.payload['job']}" not in envelope.expect
+            ):
+                raise AdmissionRefused(
+                    "CLEAR_SCHEDULE_FAULT requires the intended job revision",
+                    code="expect_required",
+                )
         except AdmissionRefused as exc:
             future.set_exception(exc)
             return future
@@ -1604,6 +1674,45 @@ class Engine:
         heapq.heappush(self._queue, (pending.at, self._queue_seq, pending))
         self._activity.set()
 
+    def activate_schedules(
+        self, at: datetime, resume: ScheduleResume, *, report_start: datetime | None = None
+    ) -> None:
+        self._schedule_report_start = report_start
+        self._scheduled_resume = _Pending(
+            at=at,
+            request_id=None,
+            source="scheduler",
+            schedule=resume,
+        )
+
+    def _schedule_occurrences(self) -> Iterator[tuple[datetime, str, Occurrence]]:
+        for name, row in self.oracle.store.job.items():
+            if row.schedule is not None and (pending := row.schedule.pending) is not None:
+                yield pending.due, name, pending
+
+    def upcoming_schedule(self) -> list[tuple[datetime, str, Occurrence]]:
+        return sorted(self._schedule_occurrences())
+
+    def open_schedule_skips(self, job: str, at: datetime) -> int | None:
+        """Read the current busy interval without changing its boundary or fault (DL-591)."""
+        row = self.oracle.store.job.get(job)
+        spec = self.oracle.store.schedule_specs.get(job)
+        if row is None or row.status not in LIVE_OR_QUEUED or row.schedule is None or spec is None:
+            return 0
+        if row.schedule_halt is not None:
+            return None
+        try:
+            return JobTimer(spec).count(
+                row.schedule.boundary, at, inclusive=row.schedule.inclusive
+            )[0]
+        except JobTimerError:
+            return None
+
+    def _next_scheduled(self) -> tuple[datetime, str, Occurrence] | None:
+        if self._scheduled_resume is not None or self.draining:
+            return None
+        return min(self._schedule_occurrences(), default=None)
+
     def _next_work(self, horizon: datetime, now: datetime) -> _Work:
         """Choose the loop's next act: one decision, five named outcomes (DL-137, DL-150; DL-145
         keeps the branch count).
@@ -1640,12 +1749,10 @@ class Engine:
         asks `sched_due < head_at`. A tick and a queued input stamped at the same instant are E's:
         the input feeds first and the tick waits one iteration.
 
-        In the `0 0 0` row the virtual domain is quiescent, since nothing can move without the
-        clock. The real domain is quiescent only when no work exists AND none can appear;
-        `hold_open` says more can always appear (ss10). Otherwise the loop WAITS on the earliest
-        known instant, or on the horizon when a live adapter's completion could still land
-        inside it (DL-45), and chooses again. `WAIT` with no instant is the real domain's
-        "nothing due at all": it waits on activity alone, PAST the horizon.
+        In the `0 0 0` row a virtual call or a non-service call at its finite horizon
+        quiesces. Before a finite horizon, a real call may still wait for a live
+        adapter or control input. An unbounded call with no known instant waits
+        only for activity (DL-45).
 
         Commit discipline (DL-45): the real domain commits to work only once its instant is due;
         an earlier instant is waited out interruptibly, so a control injection or completion
@@ -1663,7 +1770,8 @@ class Engine:
         ]
         raw_due = min(due) if due else None
         eff_due = max(raw_due, now) if raw_due is not None else None
-        sched_due = self.scheduler.next_occurrence() if self.scheduler is not None else None
+        scheduled = self._next_scheduled()
+        sched_due = None if scheduled is None else scheduled[0]
         # the instant a queued input must not pass: the effective due instant in the virtual
         # domain (the frontier rule), the raw one in the real domain (DL-232)
         head_gate = eff_due if self.clock.virtual else raw_due
@@ -1708,20 +1816,25 @@ class Engine:
         # that record and the plan it implies are still to come (spec-wiring 2b); a cancelled
         # task brings nothing more
         busy = bool(self._live) or any(id(task) in self._observed_tasks for task in self._reaping)
-        if self.clock.virtual or (
-            not self.hold_open
-            and not busy
-            and not self._queue
-            and raw_due is None
-            and sched_due is None
+        finite = horizon != datetime.max
+        if (
+            self.clock.virtual
+            or (finite and not self.hold_open and now >= horizon)
+            or (
+                not self.hold_open
+                and not busy
+                and not self._queue
+                and raw_due is None
+                and sched_due is None
+            )
         ):
             return _Work(_Do.QUIESCE)
         target = min((t for t in (eff_due, head_at, sched_due) if t is not None), default=None)
         if target is not None and target > horizon:
-            # a live adapter's completion has no due timestamp and can still land inside the
-            # horizon, so with live tasks the loop waits out the horizon (DL-45)
             if not busy or now >= horizon:
                 return _Work(_Do.QUIESCE)
+            target = horizon
+        elif target is None and finite and not self.hold_open:
             target = horizon
         return _Work(_Do.WAIT, at=target)
 
@@ -1772,6 +1885,12 @@ class Engine:
             ready_at = self.now_present(remember=False, wall=now)
             if not self.clock.virtual:
                 self._note_clock_step(now, ready_at)
+            resume_horizon = (
+                max(horizon, ready_at) if not self.clock.virtual and now < ready_at else horizon
+            )
+            if (resume := self._scheduled_resume) is not None and resume.at <= resume_horizon:
+                emitted.extend(await self._admit_and_apply(resume))
+                self._scheduled_resume = None
             work = self._next_work(horizon, now)
             if (
                 self.recovery is not None
@@ -1808,13 +1927,22 @@ class Engine:
                 emitted.extend(out)
                 self._maybe_snapshot()
             elif work.do is _Do.TICK:
-                # enqueue the tick's STARTJOB(s), stamped at the tick; the next iteration takes them
-                # like any external input (feed() fires timers due <= tick first)
-                assert work.at is not None and self.scheduler is not None
-                if self.clock.virtual:
-                    await self.clock.wait_until(work.at)
-                for tick_ev in self.scheduler.pop_due(work.at):
-                    self._enqueue(tick_ev, source="scheduler")
+                selected = self._next_scheduled()
+                assert selected is not None
+                at, job, occurrence = selected
+                assert work.at == at
+                self._push(
+                    _Pending(
+                        at=at,
+                        request_id=None,
+                        ev=Event(at=at, kind="STARTJOB", payload={"job": job}, source="scheduler"),
+                        schedule=ScheduleTick(
+                            job=job,
+                            occurrence=occurrence,
+                            revision=self.oracle.store.job[job].state_rev,
+                        ),
+                    )
+                )
             elif work.do is _Do.TIMER:
                 assert work.at is not None
                 # a time observation is an input (DL-44): its timer firings survive a crash, or
@@ -1935,16 +2063,18 @@ class Engine:
                 self.deduped.append((pending.request_id, prior))
                 self._answer(pending, prior)
                 return []  # a retry advances no logical time (CM-05)
-        if not self.clock.virtual:
+        resume = pending.schedule if isinstance(pending.schedule, ScheduleResume) else None
+        if not self.clock.virtual and resume is None:
             now = self.now_admitted(remember=False)
             pending = replace(
                 pending, at=min(max(pending.at, self.frontiers.at or pending.at), now)
             )
-        admitted = self.frontiers.admit(pending.at)
+        admitted = self.frontiers.admit(pending.at, resume=resume)
         # before the frontier moves: a refusal or a stop takes no index
         attempt = self._attempt(pending, admitted.committed_index, fp)
         quarantine: tuple[Rejection, Exception] | None = None
         forced: Rejection | None = None
+        preflight: Applied | None = None
         if not attempt.engine_made and self.draining:
             # after `stop_requested`: the mutation is admitted, its time half applies, and its
             # decision records the refusal, so an exact retry is answered from it (spec-wiring 2b)
@@ -1952,16 +2082,28 @@ class Engine:
                 "engine_draining", "the engine is draining: it takes no mutation until it restarts"
             )
         elif not attempt.engine_made:
-            refusal = self._dry_apply(attempt)
-            if refusal is not None:
-                self._refuse(pending, refusal)
+            control = self._dry_apply(attempt)
+            if isinstance(control, AdmissionRefused):
+                self._refuse(pending, control)
                 return []
-        elif _names_tombstone(self.oracle, attempt):
+            preflight = control
+        elif attempt.schedule is None and _names_tombstone(self.oracle, attempt):
             # an engine-made input for a job an update removed: the oracle takes none for it
             forced = Rejection("stale_completion", "the job was removed by an update")
         else:
-            quarantine = self._dry_apply_engine_made(attempt)
-            forced = None if quarantine is None else quarantine[0]
+            dry = self._dry_apply_engine_made(attempt)
+            if isinstance(dry, tuple):
+                quarantine = dry
+                forced = quarantine[0]
+            else:
+                preflight = dry
+        if forced is not None:
+            forced_trial = trial_apply(self.oracle, attempt, forced=forced)
+            if isinstance(forced_trial, Exception):
+                raise forced_trial
+            preflight = forced_trial
+        faults = () if preflight is None else preflight.result.schedule_faults
+        prepared = None if preflight is None else preflight.prepared_start
         if self.clock.virtual:
             await self.clock.wait_until(pending.at)
         if self.journal is not None:
@@ -1982,31 +2124,71 @@ class Engine:
         # the entries this input adds, its time half's included, commit with its record (DL-536)
         traced = self.oracle.trace_length()
         try:
-            applied = apply_attempt(self.oracle, attempt, forced=forced)
+            applied = apply_attempt(
+                self.oracle,
+                attempt,
+                forced=forced,
+                start_preflight=next((f for f in faults if f.site.operation == "start"), prepared),
+                decisions=tuple(f for f in faults if f.site.operation == "decision"),
+            )
         finally:
             self.oracle.status_observations = None
         # the index takes the decision before the store does, so a statechart error stops the
         # engine before any durable write of it (statechart-engine ss5)
         self.decisions.record(applied.result)
+        selected = self._kill_signals(attempt, applied)
+        step = pending.step
+        if applied.clear_completed is not None:
+            step = (applied.clear_completed, 0)
+        superseded: tuple[str, ...] = ()
         if self.journal is not None:
             # the attempt and its decision are one transaction, durable before anything the
             # decision implies is dispatched or answered (ss7)
             also: list[Record] = []
-            if pending.step is not None:
-                plan, position = pending.step
+            if step is not None:
+                plan, position = step
                 also.append(follow_up_done(plan, position, self.journal.next_seq(), pending.at))
+            superseded = tuple(
+                plan.attempt
+                for plan in self.journal.open.plans.values()
+                if plan.plan == "rerun" and (plan.job, plan.run_number) in applied.ended
+            )
+            also.extend(follow_up_done(plan, 0, None, pending.at) for plan in superseded)
+            also.extend(self._accepted_stops(applied, selected, attempt))
             # a waiting start of a run this input ended is discharged with it (DL-551)
             retired = self.retire(applied.ended)
             also += [discharged_record(seq, pending.at) for seq in retired]
             entries = self.oracle.trace_since(traced)[1]
             # a run opened here is indexed under the rev the engine runs (DL-539)
             self.journal.admission(
-                attempt, applied.result, *also, transitions=entries, rev=self.config_rev
+                attempt,
+                applied.result,
+                *also,
+                transitions=entries,
+                rev=self.config_rev,
+                stop_oracle=self.oracle,
             )
             self.unqueue(retired)
+            if superseded:
+                self._deferred = [item for item in self._deferred if item.plan not in superseded]
+            if step is not None and step != pending.step:
+                self._queue[:] = [item for item in self._queue if item[2].step != step]
+                heapq.heapify(self._queue)
         for run in applied.ended:
             self.unended.pop(run, None)
-        self.frontiers = self.frontiers.record(attempt.index)
+        self.frontiers = self.frontiers.record(attempt.index, resume=resume)
+        if resume is not None and not resume.genesis:
+            from dsl41.start_refusals import missed_start_lines
+
+            for line in missed_start_lines(
+                self._schedule_report_start or resume.admission_floor,
+                resume.floor,
+                applied.result.schedule_settlements,
+                self.oracle.store.job,
+            ):
+                best_effort_report(line)
+        for fault in applied.result.schedule_faults:
+            best_effort_report(fault.alert())
         if self.status_hooks is not None:
             try:
                 self.status_hooks.delivery.observe(observations)
@@ -2025,7 +2207,22 @@ class Engine:
             # written once its decision is durable and before anything the input's time half
             # implies is dispatched, so it goes to the attempt it was admitted against (DL-586)
             self.stops.send_signal(str(attempt.payload["job"]), attempt.payload["signals"])
-        # DL-462: time-half kills use the policy; only this command's cascade gets its override.
+        self._dispatch(applied, selected)
+        # every start the input decided has its `dispatch` or its `dispatch_pending` now
+        self._applying = False
+        if step is not None:
+            self._step_done(step[0])
+        for plan in superseded:
+            self._step_done(plan)
+        if applied.result.schedule_release is not None:
+            job = applied.result.schedule_release.fault.site.job
+            for owed in list(self._plans.values()):
+                if owed.job == job and owed.steps and owed.steps[0]["step"] == "dispatch":
+                    self.perform_plan(owed.attempt)
+        return applied.emitted
+
+    def _kill_signals(self, attempt: Attempt, applied: Applied) -> dict[int, tuple[int, ...]]:
+        """DL-462: time-half kills use policy. Only a KILLJOB cascade takes its override."""
         default_signals = (self.profile or RuntimeProfile()).kill_signals
         override = default_signals
         if attempt.kind == "KILLJOB" and applied.result.decision == "applied":
@@ -2034,20 +2231,37 @@ class Engine:
             override = RuntimePolicySettings.model_validate(
                 {"kill_signals": attempt.payload.get("kill_signals", default_signals)}
             ).kill_signals
-        selected = {
+        return {
             index: override
             if applied.command_start is not None and index >= applied.command_start
             else default_signals
             for index in applied.kill_emissions
         }
-        self._dispatch(applied, selected)
-        # every start the input decided has its `dispatch` or its `dispatch_pending` now
-        self._applying = False
-        if pending.step is not None:
-            self._step_done(pending.step[0])
-        return applied.emitted
 
-    def _dry_apply(self, attempt: Attempt) -> AdmissionRefused | None:
+    def _accepted_stops(
+        self, applied: Applied, signals: Mapping[int, tuple[int, ...]], intent: Attempt
+    ) -> list[Record]:
+        """Record each first observed-attempt stop in its authorizing admission."""
+        assert self.journal is not None
+        plan, origins = self._effects(applied)
+        records = []
+        for kind, job, run in plan:
+            if kind != "KILL":
+                continue
+            live = self._live[job]
+            attempt = live.attempt
+            if attempt is None or attempt not in self._facts:
+                continue
+            opened = self.journal.open.attempts.get(attempt)
+            if opened is not None and opened.stop is None:
+                records.append(
+                    accepted_stop_record(
+                        opened, signals.get(origins[kind, job, run]), intent.at, intent.index
+                    )
+                )
+        return records
+
+    def _dry_apply(self, attempt: Attempt) -> AdmissionRefused | Applied:
         """Apply a control input on a fork of the oracle; return why it must be refused, or None
         (concurrency-model ss4).
 
@@ -2069,9 +2283,9 @@ class Engine:
                 f"refused before admission: applying the input raised {type(dry).__name__}: {dry}",
                 code="apply_faulted",
             )
-        return None
+        return dry
 
-    def _dry_apply_engine_made(self, attempt: Attempt) -> tuple[Rejection, Exception] | None:
+    def _dry_apply_engine_made(self, attempt: Attempt) -> Applied | tuple[Rejection, Exception]:
         """Apply an engine-made input on a fork of the oracle; return the rejection that
         quarantines it with the fault it met, or None to apply it as the gate decides
         (concurrency-model ss4).
@@ -2086,8 +2300,8 @@ class Engine:
             quarantine = classify_fault(self.oracle, attempt)
         except TimeHalfFault as stop:
             raise TimeHalfStop(attempt, stop.cause, stop.full) from stop.cause
-        if quarantine is None:
-            return None
+        if not isinstance(quarantine, tuple):
+            return quarantine
         rejection, fault = quarantine
         return rejection, _without_frames(fault)
 
@@ -2124,8 +2338,41 @@ class Engine:
             payload=dict(ev.payload) if ev is not None else {},
             source=ev.source if ev is not None else pending.source,
             expect=dict(envelope.expect) if envelope is not None else None,
+            schedule=pending.schedule,
+            protected_runs=self._protected_runs(),
+            clear_terminal=self._terminal_for_clear(ev),
+            terminal_step=self._terminal_step(pending.step),
             claimed_actor=envelope.claimed_actor if envelope is not None else None,
         )
+
+    def _protected_runs(self) -> tuple[ProtectedRun, ...]:
+        if self.journal is None:
+            return ()
+        return tuple(
+            fact
+            for fact in self.journal.open.protected_runs()
+            if fact.phase == "terminal"
+            or fact.stop_cause is not None
+            or (
+                self.attempts.knows(fact.attempt)
+                and self.attempts.state(fact.attempt) == "STOPPING"
+            )
+        )
+
+    def _terminal_for_clear(self, ev: Event | None) -> OwedTerminal | None:
+        if ev is None or ev.kind != "CLEAR_SCHEDULE_FAULT" or self.journal is None:
+            return None
+        job = str(ev.payload["job"])
+        row = self.oracle.store.job.get(job)
+        if row is None or row.schedule_halt is None:
+            return None
+        return self.journal.open.terminal_for(job, row.run_number)
+
+    def _terminal_step(self, step: tuple[str, int] | None) -> OwedTerminal | None:
+        if step is None or self.journal is None:
+            return None
+        plan = self.journal.open.plans[step[0]]
+        return plan.terminal() if plan.stop_cause is not None else None
 
     def _dispatch(
         self, applied: Applied, selected: Mapping[int, tuple[int, ...]] | None = None
@@ -2140,15 +2387,7 @@ class Engine:
         is made, and nothing earlier in the plan replaces it: a kill is planned once per job, and
         a start of the job ahead of its kill would be a start the input then ended, which is not
         planned (DL-551)."""
-        origins: dict[tuple[DispatchKind, str, int], int] = {}
-        plan = dispatch_plan(
-            applied.emitted,
-            dispatched=self._dispatched,
-            live={job: run.run_number for job, run in self._live.items()},
-            dispatchable=self._dispatchable(),
-            starts=applied.starts,
-            origins=origins,
-        )
+        plan, origins = self._effects(applied)
         for kind, job, run_number in plan:
             if kind == "SPAWN":
                 self._dispatched[job] = max(self._dispatched.get(job, 0), run_number)
@@ -2166,6 +2405,20 @@ class Engine:
                 continue
             live = self._live.pop(job)
             self._kill(live, (selected or {}).get(origins[(kind, job, run_number)]))
+
+    def _effects(
+        self, applied: Applied
+    ) -> tuple[list[tuple[DispatchKind, str, int]], dict[tuple[DispatchKind, str, int], int]]:
+        origins: dict[tuple[DispatchKind, str, int], int] = {}
+        plan = dispatch_plan(
+            applied.emitted,
+            dispatched=self._dispatched,
+            live={job: run.run_number for job, run in self._live.items()},
+            dispatchable=self._dispatchable(),
+            starts=applied.starts,
+            origins=origins,
+        )
+        return plan, origins
 
     def _kill(self, live: _LiveRun, signals: tuple[int, ...] | None = None) -> None:
         """Stop a live attempt the oracle ended. An observed attempt gets `stop` with cause
@@ -2268,6 +2521,8 @@ class Engine:
             queued.pending == item.pending for queued in (*self._deferred, *self._held_starts)
         ):
             return
+        if item.plan is not None and item in self._deferred:
+            return
         self._deferred.append(item)
         self._deferred_after = max(after, self._deferred_after or after)
 
@@ -2276,7 +2531,8 @@ class Engine:
         has moved past is not launched (DL-232), and its pending record or plan step is closed
         with no launch (spec-wiring 1b, spec-restart §6). A plan's dispatch is the plan's
         last step, so the plan is then done."""
-        superseded = spawn_superseded(self.oracle.store.job.get(item.job), item.run_number)
+        row = self.oracle.store.job.get(item.job)
+        superseded = spawn_superseded(row, item.run_number)
         wall = self.clock.now()
         if item.plan is None:  # a start, pending in the store when the engine has one
             if superseded is not None:
@@ -2292,6 +2548,8 @@ class Engine:
             self.spawn(item.job, item.run_number, discharges=item.pending)
             return
         assert item.attempt is not None  # a plan's replacement names its attempt
+        if superseded is None and row is not None and row.schedule_halt is not None:
+            return  # the exact plan remains open until release or a logical end
         if superseded is not None or item.job not in self._dispatchable():
             # Plans come from commit_outcome or perform_owed_plans, both journaled (DL-426).
             assert self.journal is not None
@@ -2930,7 +3188,7 @@ class Engine:
         return view
 
 
-def facts_of(attempt: OpenAttempt) -> AttemptFacts:
+def facts_of(attempt: OpenAttempt, *, reconciled: bool = False) -> AttemptFacts:
     """The facts of an attempt the open table holds. Its wrapper, if it has one, belonged to
     an earlier engine or has exited."""
     # a store holds a run root, and every attempt dispatched under one names its spool
@@ -2944,6 +3202,7 @@ def facts_of(attempt: OpenAttempt) -> AttemptFacts:
         dict(attempt.env),
         attempt.after,
         exited=True,
+        reconciled=reconciled,
     )
 
 

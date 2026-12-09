@@ -167,12 +167,15 @@ def test_a_changed_job_set_inactive_while_its_command_runs_is_stopped_before_the
             assert wrapper is not None
             engine.inject(Event(at=T0, kind="STATUS", payload=INACTIVE))
             await engine.run_until_quiescent(T0)
+            inactive_revision = engine.oracle.store.job["j"].state_rev
             seen.append((engine.oracle.store.job["j"].status, engine.attempts.state(attempt)))
             _estate(tmp_path, _jil({"j": "sleep 31"}))
             answer = await _request(engine, _plan(engine, tmp_path))
             assert isinstance(answer.decision, Admitted)
             seen.append((answer.decision.stop_set, engine.update.stopping, engine.config_rev))
             await _stopping(engine, attempt)
+            stopped = engine.oracle.store.job["j"]
+            assert stopped.state_rev == inactive_revision and not stopped.stop_waiting
             seen.append(engine.stop_cause(attempt))
             engine.attempts.status_recorded(attempt, SIGNALED)
             wrapper.cancel()
@@ -198,7 +201,13 @@ def test_a_changed_job_set_inactive_while_its_command_runs_is_stopped_before_the
     journal = _journal(tmp_path)
     intent, at = _intent_and_applied(journal)
     assert journal[intent][1]["stop"] == [
-        {"job": "j", "run_number": 1, "attempt": attempt, "cause": "update_stop"}
+        {
+            "job": "j",
+            "run_number": 1,
+            "attempt": attempt,
+            "cause": "update_stop",
+            "protects_stop": True,
+        }
     ]
     ended = journal[_event_index(journal, "outcome", attempt)][1]
     assert (ended["outcome"], ended["cause"]) == ("stopped", "update_stop")

@@ -268,14 +268,14 @@ def test_run_reports_missed_starts_on_stderr(
     at = datetime(2026, 7, 1, 9)
     monkeypatch.setattr(RealClock, "now", lambda self: at)
     profile = RuntimeProfile()
-    wiring = runner_startup.wire_from_profile(catalog, profile, start=at)
+    wiring = runner_startup.wire_from_profile(profile)
     run_root = short_root / "run"
     genesis = runner_startup.start_run(
         catalog,
         run_root,
         clock=RealClock(),
         adapters=wiring.adapters,
-        scheduler=wiring.scheduler,
+        enable_schedules=True,
         launched=profile,
     )
     assert genesis.journal is not None

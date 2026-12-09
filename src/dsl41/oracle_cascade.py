@@ -55,6 +55,7 @@ the item, never on the recipient's row.
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
+from datetime import datetime
 from typing import Any, Final, cast
 
 from dsl41.capacity import DemandEntry, takes_machine_load, to_reservations
@@ -97,6 +98,7 @@ from dsl41.job_chart_events import (
     Settlement,
 )
 from dsl41.job_chart_rows import status_of
+from dsl41.job_schedule import ScheduleFault, ScheduleState
 from dsl41.oracle_facts import (
     DoorFacts,
     ReadmitFacts,
@@ -133,7 +135,7 @@ from dsl41.oracle_intents import (
     Step,
 )
 from dsl41.oracle_schedule import OracleSchedule
-from dsl41.oracle_state import FAILED, LIVE, LIVE_OR_QUEUED, TERMINAL, CarriedRows
+from dsl41.oracle_state import FAILED, LIVE, LIVE_OR_QUEUED, TERMINAL, CarriedRows, ProtectedRun
 from dsl41.scan_chart import SCAN, SCAN_KEY
 from dsl41.semantics import SemanticSwitches
 from dsl41.state_machine import Context, Effects, StatechartError
@@ -177,6 +179,21 @@ class OracleCascade(OracleSchedule):
     """`OracleSchedule` with the cascade on the executor's worklist: the consequences a row's
     action reports, the moments, and their bookkeeping."""
 
+    def terminal_precedes(self, job: str, at: datetime | None) -> bool:
+        if not self.stop_protection:
+            return False
+        run = self._runtime(job).run_number
+        return any(
+            fact.phase == "terminal"
+            and fact.job == job
+            and fact.run_number == run
+            and (
+                fact.time_before_terminal is None
+                or (at is not None and fact.time_before_terminal < at)
+            )
+            for fact in self.stop_protection
+        )
+
     def __init__(
         self,
         catalog: CatalogIR,
@@ -193,6 +210,7 @@ class OracleCascade(OracleSchedule):
             default_tz=default_tz,
             semantics=semantics,
         )
+        self.stop_protection: tuple[ProtectedRun, ...] = ()
         self._cascade_idle()
 
     def _cascade_idle(self) -> None:
@@ -801,6 +819,8 @@ class OracleCascade(OracleSchedule):
         for member in self._members(box):
             if not self._still_the_run(box, run):
                 return
+            if self.terminal_precedes(member, self._now):
+                continue
             yield Step(send=(self._to(member, BOX_ENDS, Rule(box=box, units=self._units(member))),))
 
     def _inject_tail(self, job: str, box: str, status: str, run: int) -> Iterator[Step]:
@@ -950,7 +970,20 @@ class OracleCascade(OracleSchedule):
                 member_ir = self.catalog.jobs[member]
                 if not self._waiting_for_window(each, member_ir):
                     continue
-                side, _ = self._window_side(member_ir)
+                if self._runtime(member).schedule_halt is not None:
+                    continue
+                if self.schedule_calculations.owns_decisions:
+                    result = self.job_decision(
+                        member, "member_window", "window", lambda: self._window_side(member_ir)
+                    )
+                    if isinstance(result, ScheduleFault):
+                        self.store.write_schedule(
+                            member, ScheduleState(boundary=result.site.boundary, halt=result)
+                        )
+                        continue
+                    side, _ = result
+                else:
+                    side, _ = self._window_side(member_ir)
                 if side != "inside":
                     waiting[side].append((each, each_run, member, each_cause))
         for each, each_run, member, each_cause in waiting["defer"] + waiting["skip"]:

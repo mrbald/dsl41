@@ -571,6 +571,7 @@ nothing.
 
 | id | class | cite | label | marker | protocol | bound | detector | effect |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| event:CLEAR_SCHEDULE_FAULT | refused | oracle.Oracle._dispatch, DL-592 | - |  |  |  | generic | rehearsal cannot supply the required job revision; the control protocol takes the current revision and tests the repaired schedule before clearing |
 | event:DISARM | supported | ir-design ss7 | - |  |  |  | generic | drops a latched tick; no status moves, nothing wakes |
 | event:FORCE_STARTJOB | supported | ir-design ss7, DL-247 | - |  |  |  | generic | starts a job past its condition gate and its machine's load limit; on a non-live ON_ICE or ON_HOLD job it clears that flag first, like an OFF_ICE/OFF_HOLD, then starts it (DL-243); named resources still gate it |
 | event:KILLJOB | supported | ir-design ss7 | - |  |  |  | generic | terminates a running job, or dequeues and terminates a queued one; on a job that is neither, one EVENT_IGNORED trace line and nothing else moves |
@@ -717,6 +718,7 @@ nothing.
 | trace_marker:RUN_WINDOW_SKIP | supported | ir-design ss7, oracle.Oracle._record | - |  |  |  | generic | a start outside the run_window, closer to the previous close, was dropped; the job reads INACTIVE (DL-246) |
 | trace_marker:SCHED_ARM | supported | ir-design ss7, oracle.Oracle._record | - |  |  |  | generic | a schedule tick that could not start the job latched instead |
 | trace_marker:SCHED_DISARM | supported | ir-design ss7, oracle.Oracle._record | - |  |  |  | generic | an unconsumed member arm died with the box run that armed it |
+| trace_marker:SCHED_NO_START | supported | DL-591, oracle.Oracle._warn_stranded_edits | - |  |  |  | generic | a dated member lost its start path and its running box still waits for it |
 | trace_marker:START_REFUSED | supported | ir-design ss7, oracle.Oracle._record | - |  |  |  | generic | a start request the oracle declined, with the reason it declined it |
 
 ### preflight_code
@@ -785,6 +787,8 @@ nothing.
 | literal_alt:Paren.kind=paren | supported | SEM-03, ir-design ss3 | - |  |  |  | generic | the discriminator that keeps explicit grouping in the model |
 | literal_alt:PreflightItem.severity=ERROR | supported | runner-design ss8 | - |  |  |  | generic | the finding refuses the run |
 | literal_alt:PreflightItem.severity=WARN | supported | runner-design ss8 | - |  |  |  | generic | the finding is printed and journaled, and the run goes ahead |
+| literal_alt:ProtectedRun.phase=stopping | supported | DL-593 | - |  |  |  | generic | identifies an attempt whose physical stop is already in progress |
+| literal_alt:ProtectedRun.phase=terminal | supported | DL-593 | - |  |  |  | generic | identifies a recorded outcome whose terminal step remains due |
 | literal_alt:ResolvedTz.how=city | supported | SEM-35 | - |  |  |  | generic | the unique-city default, which applies ONLY when the estate supplied no alias table at all |
 | literal_alt:ResolvedTz.how=map | supported | SEM-35, DL-62 | - |  |  |  | generic | the name resolved through the estate's ujo_timezones alias table, chained at most five hops with an OS lookup per hop |
 | literal_alt:ResolvedTz.how=os | supported | SEM-35 | - |  |  |  | generic | the zone name resolved straight out of the OS database |
@@ -808,7 +812,7 @@ nothing.
 | runtime:exclusion-only-compound | provisional | autocal.compile_calendar, DL-59 | Q8d | yes | Q8b / Q8c / Q8d |  | none | a compound rule with no inclusive leaf is evaluated literally as an include, which makes it near-universal |
 | runtime:idle-box-iced-member | provisional | SEM-15, oracle_facts.RecomputeFacts | Q16 | yes | Q16 |  | none | a box that is not running re-derives its status without an iced member that is out of the run, as it does without an INACTIVE one; no vendor sentence names an iced member there, and idle-box-iced-member=vote reads its status |
 | runtime:member-arm-scope | provisional | oracle.Oracle._w_box_disarms | Q3c | yes | Q3c |  | none | a box member's latched tick is scoped to the box run it was latched in |
-| runtime:missed-tick-skip | provisional | runner_startup, runner_scheduler.Scheduler.pop_due | E9 | yes |  |  | none | a tick whose instant passed while the engine was down is journaled and dropped, never fired late |
+| runtime:missed-tick-settlement | supported | DL-591, oracle.Oracle.resume_schedules | - |  |  |  | none | RESUME records the schedule slots missed through its downtime floor without running them |
 | runtime:preflight-date-basis-utc | supported | DL-212, runner_preflight._preflight_local_day | - |  |  |  | none | the calendar probes read the run anchor on the scheduler's own ladder: the JOB's local day, else the run-level base timezone, else UTC. Preflight and the engine name the same day |
 | runtime:preflight-no-start-skips-probe | supported | DL-213, runner_preflight.preflight | - |  |  |  | none | a preflight called with no run anchor takes now as the anchor, so the exhaustion and dormancy probes run on every call; a caller that wants a fixed answer passes a fixed anchor. The probe is day-granular: a last eligible day equal to the anchor's day passes even when its start times have passed |
 | runtime:scan-horizon | supported | autocal._SCAN_YEARS, job_timer._EXTENDED_SCAN_DAYS | - |  |  | 60 years | none | a calendar that generates nothing within 60 years reads as exhausted; dormancy is proven within that bound only |

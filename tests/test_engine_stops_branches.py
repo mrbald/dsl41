@@ -1062,19 +1062,19 @@ def test_a_store_of_another_state_version_refuses_by_name(tmp_path: Path) -> Non
     run_root, _dispatch = _open(tmp_path)
     with closing(sqlite3.connect(run_root / "engine.db", isolation_level=None)) as db:
         db.execute("UPDATE meta SET value = '24' WHERE key = 'state_version'")
-    assert STATE_MACHINE_VERSION == 29
-    with pytest.raises(EngineError, match="state version 24, this binary runs 29"):
+    assert STATE_MACHINE_VERSION == 30
+    with pytest.raises(EngineError, match="state version 24, this binary runs 30"):
         _resume(run_root)
 
 
 def test_a_live_plan_cut_before_its_feed_is_stamped_at_the_recorded_end(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Astra M1 reopened: a plan committed live carries no end; the restart reads it from the
+    """DL-593: a plan committed live carries no end; the restart reads it from the
     attempt's `outcome` record. `x` started at T0 with a one-minute deadline, its wrapper
     recorded exit 0 at T0+2m, and the engine died after the outcome and plan commit, before
-    the feed. The restart feeds it at T0+2m, so the deadline fires first: `x` is TERMINATED,
-    the completion is rejected stale, and `y` (`s(x)`) never starts."""
+    the feed. The restart feeds it at T0+2m. The durable result protects that exact attempt
+    from the unpaid deadline, and `y` (`s(x)`) starts once."""
     text = (
         "insert_job: x\njob_type: c\ncommand: x\nterm_run_time: 1\n\n"
         "insert_job: y\njob_type: c\ncommand: y\ncondition: s(x)\n"
@@ -1131,12 +1131,14 @@ def test_a_live_plan_cut_before_its_feed_is_stamped_at_the_recorded_end(
         return engine
 
     engine = asyncio.run(restart())
-    assert engine.oracle.store.job["x"].status == "TERMINATED"
-    assert engine.oracle.store.job.get("y") is None or engine.oracle.store.job["y"].run_number == 0
+    assert engine.oracle.store.job["x"].status == "SUCCESS"
+    assert engine.oracle.store.job["y"].run_number == 1
     decisions = [b for _, k, b in rows(run_root) if k == "decision"]
-    assert [b["code"] for b in decisions if b["decision"] == "rejected"] == ["stale_completion"]
+    assert not [b for b in decisions if b["decision"] == "rejected"]
     [feed] = [b for _, k, b in rows(run_root) if k == "input" and b.get("source") == "reconcile"]
     assert feed["at"] == (T0 + timedelta(minutes=2)).isoformat()
+    [outcome] = [b for _, k, b in rows(run_root) if k == "outcome" and b["job"] == "x"]
+    assert outcome["outcome"] == "natural" and outcome["status"]["exit_code"] == 0
 
 
 def test_a_record_written_before_the_observation_ends_the_attempt_natural(

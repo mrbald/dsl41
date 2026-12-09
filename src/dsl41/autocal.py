@@ -31,6 +31,7 @@ from .semantics import SemanticSwitches, WekrFirstWeek
 __all__ = [
     "CalendarRuleError",
     "CompiledCalendar",
+    "ReplacementWalkExhausted",
     "compile_calendar",
     "standard_days",
     "standard_rows",
@@ -42,6 +43,10 @@ class CalendarRuleError(ValueError):
 
     Causes: unknown or doc-defective tokens, missing holcal/cyccal dependencies, a degenerate
     shape. Open composition corners never refuse; they run on pinned defaults (DL-59)."""
+
+
+class ReplacementWalkExhausted(CalendarRuleError):
+    """A bounded SEM-38 replacement walk found no eligible day."""
 
 
 #: W/P walks and windowed generation share this reach: a year of walking (366) plus the
@@ -783,7 +788,10 @@ class CompiledCalendar:
             if holiday_free and probe in self.ctx.holidays:
                 continue
             return probe
-        raise _err(self.name, f"{category} action {code!r} found no valid day within a year")
+        raise ReplacementWalkExhausted(
+            f"extended calendar {self.name!r}: {category} action {code!r}"
+            " found no valid day within a year"
+        )
 
 
 def _workday_all(cal: str, text: str) -> frozenset[int]:

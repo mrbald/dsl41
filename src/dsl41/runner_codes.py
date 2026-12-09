@@ -53,10 +53,14 @@ Code = Literal[
     "apply_faulted",
     # rejected decisions, stored in the WAL
     "precondition_failed",
+    "schedule_halted",
+    "schedule_fault_unresolved",
+    "schedule_not_halted",
     # admission's clock
     "clock_regressed",
     # stored on a rejected decision only; never answered on the wire
     "stale_completion",
+    "stale_occurrence",
     # stored on a rejected decision when the input's apply raised and its time
     # half did not: the input is quarantined (concurrency-model ss4); an exact
     # retry of a quarantined control input answers it
@@ -90,7 +94,11 @@ CODES: frozenset[str] = frozenset(get_args(Code))
 STORED_CODES: frozenset[str] = frozenset(
     {
         "precondition_failed",
+        "schedule_halted",
+        "schedule_fault_unresolved",
+        "schedule_not_halted",
         "stale_completion",
+        "stale_occurrence",
         "engine_apply_faulted",
         "engine_draining",
     }

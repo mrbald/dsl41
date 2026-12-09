@@ -46,6 +46,7 @@ from dsl41.runner_adapters import FakeAdapter
 from dsl41.runner_clock import EngineError, VirtualClock
 from dsl41.runner_history import RunHistoryError, replay_trace
 from dsl41.runner_journal import open_reader, read_journal
+from recurrence_scan import RecurrenceScan
 from dsl41.runner_scheduler import Scheduler
 from dsl41.runner_startup import (
     _derive_runtime_profile,
@@ -658,8 +659,10 @@ def test_the_scheduler_compiles_wekr_calendars_under_its_switches() -> None:
     start = datetime(2014, 1, 1)
     first = {}
     for switches in (None, PARTIAL):
-        scheduler = Scheduler(catalog, start=start, semantics=semantics.resolve(switches))
-        first[str(switches)] = min(t for t, job in scheduler.upcoming() if job == "wj")
+        scheduler = RecurrenceScan(catalog, start=start, semantics=semantics.resolve(switches))
+        due = scheduler.next_tick("wj")
+        assert due is not None
+        first[str(switches)] = due
     assert first[str(None)] == datetime(2014, 1, 13, 8, 0)
     assert first[str(PARTIAL)] == datetime(2014, 1, 6, 8, 0)
 
@@ -1197,6 +1200,7 @@ def test_every_production_call_passes_its_semantic_switches() -> None:
         "preflight",
     } <= set(takers)
     omitted: set[tuple[str, str]] = set()
+    profile_backed = []
     for name, tree in trees.items():
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
@@ -1218,11 +1222,46 @@ def test_every_production_call_passes_its_semantic_switches() -> None:
             position = takers[callee]
             if position is not None and len(node.args) > position:
                 continue
+            if (
+                name == "rehearse_check.py"
+                and callee == "Engine"
+                and any(
+                    kw.arg == "profile"
+                    and isinstance(kw.value, ast.Name)
+                    and kw.value.id == "profile"
+                    for kw in node.keywords
+                )
+            ):
+                profile_backed.append((name, callee))
+                continue
             omitted.add((name, ast.unparse(func)))
+    assert profile_backed == [("rehearse_check.py", "Engine")]
     assert omitted == set(_DEFAULT_SWITCHES_ALLOWED), (
         f"calls that omit `semantics`: {sorted(omitted - set(_DEFAULT_SWITCHES_ALLOWED))};"
         f" stale allow-list entries: {sorted(set(_DEFAULT_SWITCHES_ALLOWED) - omitted)}"
     )
+
+
+def test_cadence_play_uses_the_zone_and_switch_from_its_runtime_profile() -> None:
+    from dsl41.rehearse_check import Interpretation, play_once, scheduled_ticks
+
+    catalog = lower_source(
+        "insert_job: j\njob_type: c\ncommand: x\nmachine: m1\n"
+        'date_conditions: 1\nstart_times: "02:05"\n'
+    )
+    start = datetime(2026, 3, 8, 6, 59)
+    horizon = datetime(2026, 3, 8, 7, 2)
+    for mode, expected in (("vendor", 1), ("fold0", 0)):
+        reading = Interpretation(
+            default_tz="America/New_York", semantics=semantics.resolve({"dst-start-times": mode})
+        )
+        assert (
+            scheduled_ticks(catalog, start=start, horizon=horizon, reading=reading).get("j", 0)
+            == expected
+        )
+        assert play_once(
+            catalog, start=start, horizon=horizon, adapter=FakeAdapter(), reading=reading
+        ).runs == {"j": expected}
 
 
 @pytest.mark.parametrize(("switches", "dormant"), [(PARTIAL, False), (None, True)])
@@ -1257,10 +1296,8 @@ def test_fw_existence_reaches_the_adapter_from_the_pinned_profile() -> None:
     from dsl41.runner_adapters import FileWatcherAdapter
     from dsl41.runner_startup import wire_from_profile
 
-    catalog = lower_source("insert_job: w\njob_type: f\nmachine: m1\nwatch_file: /tmp/x\n")
-
     def wire(profile: RuntimeProfile) -> str:
-        fw = wire_from_profile(catalog, profile, start=T0).adapters["FW"]
+        fw = wire_from_profile(profile).adapters["FW"]
         assert isinstance(fw, FileWatcherAdapter)
         return fw.existence
 
@@ -1281,7 +1318,7 @@ def test_run_without_a_staged_bundle_wires_and_pins_the_calendar_switch(
 
     def genesis_then_stop(*args: object, **kwargs: object):
         live = real_start_run(*args, **kwargs)  # type: ignore[arg-type]
-        seen["scheduler"] = live.scheduler.semantics
+        seen["activation"] = live._scheduled_resume is not None
         seen["engine"] = live.oracle.semantics
         live.journal.close()
         raise EngineError("pin test: stop before the loop")
@@ -1291,22 +1328,16 @@ def test_run_without_a_staged_bundle_wires_and_pins_the_calendar_switch(
     profile = RuntimeProfile(semantics=BOTH)
     catalog = lower_source(_WEKR_JIL + "\n" + _ICED_JIL)
     assert asyncio.run(_serve_run(catalog, run_root, False, [], profile=profile)) == 2
-    assert seen == {"scheduler": semantics.resolve(BOTH), "engine": semantics.resolve(BOTH)}
+    assert seen == {"activation": True, "engine": semantics.resolve(BOTH)}
     assert _recorded(run_root).profile.semantics == BOTH
 
 
 def test_wire_from_profile_builds_the_scheduler_under_the_profile_s_switch() -> None:
     """DL-260: `run` and its resume build the scheduler here, so it reads the
     run's dst-start-times value, as the engine's oracle does."""
-    from dsl41.runner_startup import wire_from_profile
-
-    catalog = lower_source(
-        "insert_job: dj\njob_type: c\ncommand: x\nmachine: m1\n"
-        'date_conditions: 1\nstart_times: "02:05"\n'
-    )
 
     def wired(profile: RuntimeProfile) -> str:
-        return wire_from_profile(catalog, profile, start=T0).scheduler.semantics.dst_start_times
+        return switches_of(profile).dst_start_times
 
     assert wired(RuntimeProfile()) == "vendor"
     fold0 = runtime_profile_from_cli(semantics={"dst-start-times": "fold0"})

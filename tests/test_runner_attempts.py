@@ -37,6 +37,7 @@ from dsl41.engine_charts import (
     DrainRequest,
     outcome_of,
 )
+from dsl41.ir import Semantics
 from dsl41.runner_adapters import Failed, Terminated
 from dsl41.runner_attempts import (
     DISPATCH,
@@ -327,6 +328,21 @@ def test_a_natural_exit_and_both_spawn_failures_complete() -> None:
         assert _plan(shape) == FollowUp(
             "complete", (FollowUpStep(FEED_STATUS, Failed("wrapper_spawn_failed")),)
         )
+
+
+def test_a_schedule_halt_completes_an_attempt_that_would_rerun() -> None:
+    natural = AttemptOutcome(
+        "natural", record=exit_record_from_status(exited(7), stop_in_progress=False)
+    )
+    retry = Semantics(n_retrys=1)
+    assert _plan(natural, cmd_semantics=retry).kind == "rerun"
+    assert _plan(natural, cmd_semantics=retry, schedule_halted=True) == FollowUp(
+        "complete", (FollowUpStep(FEED_STATUS, 7),)
+    )
+    assert _plan(AttemptOutcome("unobservable"), schedule_halted=True) == FollowUp(
+        "complete", (FollowUpStep(FEED_STATUS, Failed("interrupted")),)
+    )
+    assert _plan(marked=True, schedule_halted=True).kind == "hold"
 
 
 def test_a_step_is_marked_done_with_its_transaction() -> None:

@@ -78,6 +78,8 @@ def start_answer(oracle: Oracle, job: str) -> dict[str, Any]:
     answer: dict[str, Any] = {"as_of": oracle._now.isoformat()}
     if row.status in LIVE:
         return answer | {"attempt": None, "disposition": "running", "gates": []}
+    if row.schedule_halt is not None:
+        return answer | {"attempt": None, "disposition": "halted", "gates": []}
     active = row_configuration(row)
     data = job_data(oracle, job)
     key = oracle.store.job_key(job)
