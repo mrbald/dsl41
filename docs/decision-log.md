@@ -29257,3 +29257,24 @@ relitigate an entry; append a new one.
   target. Ordinary startup handles only its own state version. Wrapper input,
   spool, public control dialect, configuration and SQLite schema versions
   remain unchanged.
+- DL-595 Run one offline root upgrade between the installation stop and start
+  (2026-12-09; owner approval; extends DL-594 for ordinary installations;
+  cold_upgrade, runner_journal.py, runner_startup.py; docs: deploy,
+  protocol-evolution)
+  THE RULE. Packaging selects the ordinary target unit. The offline upgrade
+  uses the main configuration to locate the stopped root. It leaves a
+  genuine fresh root or compatible current root unchanged. It reads the
+  qualified companion runtimes only for v29 conversion. A damaged root
+  or unsupported pair refuses by name. An unsettled source requires
+  verified recovery evidence for each carried fact, including the identity
+  and relevant definition changes of open file watches. Native v30 startup
+  owns the recovery effects.
+  The native leader and archive locks fence conversion. The tool stores
+  authenticated preparation and whole-root backups by source cut inside
+  the run root. A v29 root that advances before the fence is published
+  prepares its new cut. Before the first archive change the live version
+  becomes a non-runnable value naming the sealed cut. Retry uses that cut
+  through the archive handoff and live conversion. Publish state 30 only
+  after verifying both stores and durably recording verification. Ordinary
+  startup refuses any other live state version. The history and request
+  cutoff and managed maintenance procedure follow DL-594.

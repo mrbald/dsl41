@@ -1243,11 +1243,13 @@ def _watch_changes(
         if (job_ir := catalog.jobs.get(attempt.job)) is not None and job_ir.job_type == "FW"
     ]
     watched = {attempt.job for attempt in watches}
-    latest: dict[str, int] = {}
+    latest = {job: seq for job, seq in tail.open.watch_changes.items() if job in watched}
 
     def note(seq: int, record: Record) -> None:
         if record.kind == "config" and record.payload.get("event") == "applied":
-            latest.update((job, seq) for job in changed_jobs(record.payload) if job in watched)
+            for job in changed_jobs(record.payload):
+                if job in watched:
+                    latest[job] = max(seq, latest.get(job, 0))
 
     if not watches:
         return latest

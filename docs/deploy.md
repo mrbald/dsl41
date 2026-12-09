@@ -53,6 +53,11 @@ See the [control dialect](control-protocol.md) for version refusals.
    /opt/dsl41/releases/<version>/bin/pip install dsl41==<version>
    ```
 
+   For a site packaged with the [selected runtime link](#upgrade-a-compatible-store-with-a-fixed-path-package),
+   the site installer points `/opt/dsl41/.venv` at the selected runtime as
+   part of installation. Use `/opt/dsl41/.venv/bin/dsl41` in the service unit
+   and failure helper, so both follow the same selection.
+
 2. Prepare the `dsl41` system user and group using the site's account tools.
    Jobs run as this user; an `owner` naming another user refuses preflight.
    As root, create the service and application directories:
@@ -1428,6 +1433,38 @@ those definitions; the old root's state is not migrated.
 
 ## Upgrade the engine
 
+Use these three commands on each installation of the target runtime for a
+main-config service (DL-595). This example uses the selected runtime link
+that the site installer sets up for the ordinary service unit. Use the
+service account, unit and paths from that installation.
+
+```sh
+sudo systemctl stop dsl41-engine.service &&
+sudo -u dsl41 -- /opt/dsl41/.venv/bin/dsl41-cold upgrade --config /etc/dsl41/dsl41.toml &&
+sudo systemctl start dsl41-engine.service
+```
+
+The offline command prints `fresh root`, `already current` or `upgraded` as
+its JSON `status`. A fresh root or a compatible current root needs no changes.
+For a v29 conversion the response's `backup` names the verified whole-root
+copy inside the run root's private upgrade directory. The active history
+and request retry window begin at the cut. Reconcile uncertain pre-cut
+requests with the retained v29 evidence before sending new work.
+
+For a v29 root, the packager keeps the verified `v29-build` and
+`migr8-33c5d4e` prefixes beside the selected target prefix. The source must
+already resume with `run --config` and use its own private `archive.db`. The conversion
+preserves qualified recovery work, including open file watches. Ordinary
+v30 startup resumes that work.
+
+On refusal or interruption, keep the service stopped and retain the reported
+evidence. After correcting the reported condition, rerun `upgrade` with the
+same installed runtimes and migr8. Keep those inputs until verification
+succeeds. If the command reports unsupported unfinished v29 work before
+conversion begins, recover it under the installed v29 release first.
+An interrupted conversion that has begun its archive handoff must finish
+through `upgrade` before either runtime can start the root.
+
 This section upgrades one 2.x release to another. A 1.x site does not
 upgrade in place: 2.0.0 refuses a 1.x run root and has no supervisor.
 Under 1.x, stopping the engine unit stops no job, so drain and retire the
@@ -1457,14 +1494,10 @@ Keep its legacy invocation or use a fresh root to switch to the main-config
 service. The [v29 to v30 conversion](#convert-a-quiet-v29-root-to-v30) requires
 a root that already resumes with `run --config`.
 
-1. Drain the engine with `systemctl stop dsl41-engine.service`.
-2. Install the new release in its own `/opt/dsl41/releases/<version>` directory.
-3. Select that release in the engine's `ExecStart` and `ExecStop` and the
-   failure unit's helper `ExecStart`.
-4. Run `systemctl daemon-reload`.
-5. Run `systemctl start dsl41-engine.service` and check status.
-
-Application inputs and reviewed updates are independent of that selection.
+For a same-state upgrade that keeps a legacy invocation or uses versioned
+unit paths, install the compatible release in its own prefix, select it in
+the engine unit's `ExecStart` and `ExecStop` and the failure unit's
+`ExecStart`, and run `systemctl daemon-reload` if those paths change.
 
 The first start of a release with DL-557 checks the run root at its first
 snapshot. That first round removes, over several steps, every finished
@@ -1703,7 +1736,8 @@ systemctl start dsl41-engine.service
 
 For one package that replaces the engine at the unit's fixed executable path,
 use the following variant (DL-474). It also covers a package that carries estate
-files. The unit's `ExecStart` must use `run --config`.
+files. Use a package that leaves the service stopped. The unit's `ExecStart`
+must use `run --config`.
 Replace `ENGINE` in every command with the absolute executable named by
 the installed unit's `ExecStart`. Replace `PACKAGE.rpm` with the new package.
 The repo's reference RPM prepares a runtime without selecting it (DL-389).
@@ -1748,9 +1782,11 @@ This variant follows the same [engine and client rollout rule](#upgrade-the-engi
    On rollback, reinstall the old RPM first: an upgrade removes its delivery
    directory. Then repeat these commands with the old delivery and its profile.
 
-3. As root, start the service:
+3. As root, run the offline upgrade with `dsl41-cold` from the same directory
+   as `ENGINE`. Start the service after it succeeds.
 
    ```sh
+   sudo -u dsl41 -- "$(dirname ENGINE)/dsl41-cold" upgrade --config /etc/dsl41/dsl41.toml &&
    systemctl start dsl41-engine.service
    ```
 

@@ -1196,6 +1196,8 @@ class OpenTable:
         self.dispatches: dict[str, dict[str, Any]] = {}
         self.pending: dict[int, PendingDispatch] = {}
         self.plans: dict[str, OpenPlan] = {}
+        #: Applied changes that still affect an open watch after the v29 journal cut (DL-594).
+        self.watch_changes: dict[str, int] = {}
         #: the update in STOPPING: its `config intent` record's body with the record's seq, until
         #: a `config applied` names its token (the restart resumes it); None when no update stops
         self.update: dict[str, Any] | None = None
@@ -1306,6 +1308,13 @@ class OpenTable:
         )
         if (stop_owner_hash := self._stop_owner_hash()) is not None:
             body["stop_owner_hash"] = stop_owner_hash
+        watch_changes = {
+            attempt.job: last
+            for attempt in self.attempts.values()
+            if (last := self.watch_changes.get(attempt.job, 0)) > attempt.seq
+        }
+        if watch_changes:
+            body["watch_changes"] = watch_changes
         return body
 
     @classmethod
@@ -1379,6 +1388,14 @@ class OpenTable:
             plan = _open_plan(p["seq"], p, p.get("ended"))
             plan.done = {int(step): seq for step, seq in p["done"]}
             table.plans[plan.attempt] = plan
+        changes = payload.get("watch_changes", {})
+        if not isinstance(changes, dict) or any(
+            not is_wire_int(seq)
+            or not any(a.job == job and a.seq < seq for a in table.attempts.values())
+            for job, seq in changes.items()
+        ):
+            raise ValueError("snapshot watch change names no earlier open attempt")
+        table.watch_changes = dict(changes)
         if payload.get("stop_owner_hash") != table._stop_owner_hash():
             raise ValueError("snapshot first stop owner hash disagrees with its open work")
         return table
@@ -1979,6 +1996,8 @@ def decode_snapshot(seq: int, data: bytes, *, where: str, remedy: str = STORED_R
         RuntimeState.check_stop_eligibility(rows.jobs, opened.protected_runs())
         if any(d["seq"] > seq for d in opened.dispatches.values()):
             raise ValueError("snapshot dispatch lies beyond its sequence")
+        if any(last > seq for last in opened.watch_changes.values()):
+            raise ValueError("snapshot watch change lies beyond its sequence")
         return Snapshot(
             seq=seq,
             rows=rows,

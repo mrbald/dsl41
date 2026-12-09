@@ -501,9 +501,10 @@ digest-bound source evidence. The IR-F step from
 0.3 to 0.4 uses the drain and fresh-root rule (DL-561). A later IR-F
 version change follows §2.
 
-DL-594 qualifies one offline transformation from v29 to v30. The source
-is a clean stopped v29 root with its private, canonical local archive.
-The managed procedure verifies a whole-root backup and catches the
+DL-594 qualifies the offline transformation from v29 to v30. The source
+uses its private, canonical local archive and has a clean stop. The managed
+procedure requires all work to settle before that stop. It verifies a
+whole-root backup and catches the
 archive up using the installed v29 runtime. It checks the rollback
 staging location before conversion and commits the archive layout change
 before the live state conversion. A split pair can be resumed through the
@@ -517,6 +518,16 @@ The backup and old runtime are conversion and restore inputs.
 After the release verifies all maintenance work, return the service to the
 ordinary v30 entry point. An unfinished conversion, restore or release
 remains fenced. A later same-state update uses the ordinary service procedure.
+
+For ordinary installations, run the [offline root upgrade](deploy.md#upgrade-the-engine)
+between stop and start (DL-595). A fresh or compatible current root is read
+without changing it. For an eligible v29 root the command verifies its backup
+and qualifies recovery evidence under the native locks. It publishes a
+non-runnable live state bound to that backup before touching the archive.
+Qualified open file watches keep their attempt and change evidence for native
+restart. The command publishes state 30 only after verifying the completed
+archive and live conversion. An interrupted invocation resumes its sealed
+cut. Ordinary startup refuses the pending state.
 
 The conversion copies the approved v29 frontier and decided set into
 job-owned boundaries. It does not evaluate recurrence during conversion.

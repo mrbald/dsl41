@@ -14,13 +14,14 @@ def migrate(ctx):
     )
     [(root,)] = ctx.query("SELECT value FROM meta WHERE key = 'root_id'")
     if (source, version, root, sha256(data).hexdigest()) != (
-        "29",
+        cutover.get("pending_state", "29"),
         29,
         cutover["root_id"],
         cutover["source_digest"],
     ):
         raise ValueError("live conversion v29 snapshot or root binding changed")
-    ctx.execute("UPDATE meta SET value = ? WHERE key = 'state_version'", (str(TARGET_STATE),))
+    if "pending_state" not in cutover:
+        ctx.execute("UPDATE meta SET value = ? WHERE key = 'state_version'", (str(TARGET_STATE),))
     ctx.execute(
         "UPDATE snapshots SET state_version = ?, data = ? WHERE seq = ?",
         (TARGET_STATE, ctx.sql("snapshot.json").encode(), cut),

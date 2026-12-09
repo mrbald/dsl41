@@ -593,3 +593,4 @@ This file is generated from the decision log; regenerate it with `uv run python 
 | DL-592 | A named schedule refusal halts new starts until an operator clear | [docs/blocks/scheduler.md](blocks/scheduler.md), [docs/protocol-evolution.md](protocol-evolution.md), [docs/simulation-coverage.md](simulation-coverage.md) |
 | DL-593 | Bind the first stop and the eventual outcome to the observed attempt | [docs/control-protocol.md](control-protocol.md), [docs/protocol-evolution.md](protocol-evolution.md), [docs/simulation-coverage.md](simulation-coverage.md) |
 | DL-594 | Convert an eligible quiet v29 root to v30 under service exclusion | [docs/deploy.md](deploy.md), [docs/protocol-evolution.md](protocol-evolution.md) |
+| DL-595 | Run one offline root upgrade between the installation stop and start | [docs/deploy.md](deploy.md), [docs/protocol-evolution.md](protocol-evolution.md) |

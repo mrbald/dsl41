@@ -16,11 +16,16 @@ from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from itertools import chain
 from pathlib import Path
-from typing import Any, TypeAlias
+from typing import TYPE_CHECKING, Any, TypeAlias
+
+if TYPE_CHECKING:
+    from dsl41.runner_config import Configuration
 
 SOURCE_LAYOUT = "dsl41-archive-content-1"
 TARGET_LAYOUT = "dsl41-archive-content-2"
 TARGET_STATE = 30
+OFFLINE_STATE_DIR = ".dsl41-v29-to-v30"
+PENDING_STATE_PREFIX = "v29-to-v30-pending:"
 ARCHIVE_TABLES = (
     "roots",
     "records",
@@ -100,10 +105,23 @@ def digest(path: Path) -> str:
         return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
-def manifest(root: Path) -> Inventory:
+def inventory_digest(inventory: Inventory) -> str:
+    return hashlib.sha256(json.dumps(inventory, sort_keys=True).encode()).hexdigest()
+
+
+def _offline_source_paths(root: Path) -> Iterator[Path]:
+    for directory, subdirectories, files in root.walk():
+        if directory == root and OFFLINE_STATE_DIR in subdirectories:
+            subdirectories.remove(OFFLINE_STATE_DIR)
+        for name in chain(subdirectories, files):
+            yield directory / name
+
+
+def manifest(root: Path, *, exclude_offline: bool = False) -> Inventory:
     require(root.is_dir() and not root.is_symlink(), f"invalid root {root}")
     files: Inventory = {".": [stat.S_IMODE(root.stat().st_mode), "directory"]}
-    for path in sorted(root.rglob("*")):
+    paths = _offline_source_paths(root) if exclude_offline else root.rglob("*")
+    for path in sorted(paths):
         mode = path.lstat()
         if stat.S_ISDIR(mode.st_mode):
             files[str(path.relative_to(root))] = [
@@ -164,11 +182,13 @@ def _flush_copy(root: Path, expected: Inventory) -> None:
                 os.fsync(stream.fileno())
 
 
-def clone_root(source: Path, destination: Path, expected: Inventory) -> None:
+def clone_root(
+    source: Path, destination: Path, expected: Inventory, *, exclude_offline: bool = False
+) -> None:
     """Publish an independently verified whole-root copy; retry only its own private stage."""
     stage = destination.with_name(f".{destination.name}.copying")
     intent = stage.with_name(stage.name + ".json")
-    inventory = hashlib.sha256(json.dumps(expected, sort_keys=True).encode()).hexdigest()
+    inventory = inventory_digest(expected)
     owner = {"source": str(source), "destination": str(destination), "inventory": inventory}
     pending = os.path.lexists(intent)
     if pending:
@@ -191,7 +211,13 @@ def clone_root(source: Path, destination: Path, expected: Inventory) -> None:
         elif os.path.lexists(stage):
             _discard_copy(stage, expected)
         stage.mkdir(mode=0o700)
-        shutil.copytree(source, stage, dirs_exist_ok=True)
+
+        def ignore_work(directory: str, _names: list[str]) -> list[str]:
+            return [OFFLINE_STATE_DIR] if directory == str(source) else []
+
+        shutil.copytree(
+            source, stage, dirs_exist_ok=True, ignore=ignore_work if exclude_offline else None
+        )
         require(manifest(stage) == expected, "whole-root copy differs")
         _flush_copy(stage, expected)
         require(not os.path.lexists(destination), f"copy destination appeared: {destination}")
@@ -218,6 +244,20 @@ def inspect(path: Path) -> Iterator[sqlite3.Connection]:
 
 def meta(db: sqlite3.Connection) -> dict[str, str]:
     return dict(db.execute("SELECT key, value FROM meta"))
+
+
+def publish_state(live: Path, before: str, after: str) -> None:
+    """Durably change the live format under the native leader fence (DL-594)."""
+    with closing(sqlite3.connect(f"{live.as_uri()}?mode=rw", uri=True)) as db:
+        db.execute("PRAGMA synchronous=FULL")
+        if sys.platform == "darwin":
+            db.execute("PRAGMA fullfsync=ON")
+        result = db.execute(
+            "UPDATE meta SET value = ? WHERE key = 'state_version' AND value = ?", (after, before)
+        )
+        require(result.rowcount == 1, f"{live}: live format changed before publication")
+        db.commit()
+    sync_dir(live.parent)
 
 
 def archive_path(root: Path) -> Path:
@@ -292,15 +332,37 @@ def _v29_schedule_cut(raw: Json) -> tuple[str, list[list[str]]]:
     return frontier, [[job, at] for job, at in sorted(decided)]
 
 
-def check(root: Path) -> Json:
+def _check_main_config_capture(configuration: Configuration, *, where: str) -> None:
+    """Check the stored source views the ordinary main-config start reads (DL-437)."""
+    from dsl41 import main_config
+    from dsl41.reload_plan import RereadRefused
+
+    require(
+        configuration.source_capture,
+        f"{where}: main-config restart requires a stored main-config capture",
+    )
+    try:
+        estate = main_config.decoded_parts(configuration.source_capture, applied=configuration)
+        main_config.source_baseline(estate)
+    except (ValueError, RereadRefused, KeyError, TypeError) as exc:
+        raise ValueError(f"{where}: unreadable stored main-config capture: {exc}") from exc
+
+
+def check(root: Path, *, native: bool = False) -> Json:
     """Read a clean v29 stop. The coordinator repeats this check under both native locks."""
     from dsl41.runner_journal import load_configuration
     from dsl41.runner_ledger import STATE_MACHINE_VERSION
-    from dsl41.runner_startup import _inspect_store, _read_stored
+    from dsl41.runner_startup import (
+        _inspect_store,
+        _load_active_configuration,
+        _read_stored,
+        _watch_changes,
+    )
 
     require(STATE_MACHINE_VERSION == 29, "eligibility requires the installed v29 runtime")
     require(root.resolve() == root, "root path must be canonical")
-    manifest(root)
+    if not native:
+        manifest(root)
     archive = archive_path(root)
     live = root / "engine.db"
     with _inspect_store(live) as store:
@@ -331,7 +393,8 @@ def check(root: Path) -> Json:
             },
             "not a matching clean shutdown and snapshot marker",
         )
-        require(durable.tail.open.floor() is None, "source has unsettled attempts or debts")
+        if not native:
+            require(durable.tail.open.floor() is None, "source has unsettled attempts or debts")
         require(
             snapshot.frontiers.applied_index == snapshot.frontiers.committed_index,
             "unapplied input",
@@ -340,7 +403,11 @@ def check(root: Path) -> Json:
             durable.rev == store.current_config_rev(),
             "latest configuration is not applied",
         )
-        configuration = load_configuration(store, durable.rev, where=str(live))
+        if native:
+            configuration = _load_active_configuration(store, durable.rev, where=str(live))
+            _check_main_config_capture(configuration, where=str(live))
+        else:
+            configuration = load_configuration(store, durable.rev, where=str(live))
         stored = store.latest_snapshot()
         if stored is None or (stored.seq, stored.state_version) != (snapshot.seq, 29):
             raise ValueError("stored snapshot disagrees with the validated v29 cut")
@@ -349,17 +416,39 @@ def check(root: Path) -> Json:
             configuration.catalog.jobs.keys() <= snapshot.rows.jobs.keys(),
             "configured job missing from the source snapshot",
         )
-        require(
-            not (snapshot.rows.wake_owed or snapshot.rows.woken or snapshot.rows.seeded),
-            "source has unpaid configuration work",
-        )
-        require(
-            not any(
-                snapshot.rows.jobs[name].status in ("STARTING", "RUNNING", "QUE_WAIT")
-                for name in configuration.catalog.jobs
-            ),
-            "source has unpaid or live job work",
-        )
+        opened = durable.tail.open
+        native_facts = {}
+        if native:
+            require(opened.update is None, "clean v29 stop has an unfinished configuration intent")
+            for attempt in opened.attempts.values():
+                job = configuration.catalog.jobs.get(attempt.job)
+                require(
+                    job is not None and job.job_type == "FW",
+                    f"clean v29 stop has an unresolved non-watcher attempt {attempt.attempt}",
+                )
+            latest = _watch_changes(
+                store, durable.tail, snapshot.seq, configuration.catalog, str(live)
+            )
+            native_facts = {
+                "native": True,
+                "watch_changes": {
+                    attempt.job: change_seq
+                    for attempt in opened.attempts.values()
+                    if (change_seq := latest.get(attempt.job, 0)) > attempt.seq
+                },
+            }
+        else:
+            require(
+                not (snapshot.rows.wake_owed or snapshot.rows.woken or snapshot.rows.seeded),
+                "source has unpaid configuration work",
+            )
+            require(
+                not any(
+                    snapshot.rows.jobs[name].status in ("STARTING", "RUNNING", "QUE_WAIT")
+                    for name in configuration.catalog.jobs
+                ),
+                "source has unpaid or live job work",
+            )
         job_cut = {
             name: {
                 "held": row.on_hold,
@@ -407,6 +496,7 @@ def check(root: Path) -> Json:
         "job_cut": job_cut,
         "source_histories": histories,
         "observed_spool_pids": no_live_processes(root, identity["root_id"]),
+        **native_facts,
     }
 
 
@@ -625,11 +715,28 @@ def prepare_snapshot(backup: Path, identity: Json) -> tuple[Json, str]:
     rows["schedule_floor"] = None
     raw["position"] = {"last_at": raw["position"]["last_at"]}
     raw["state_version"] = TARGET_STATE
-    raw["runs"] = {}
+    if identity.get("native"):
+        opened = raw["open"]
+        carried = {
+            (entry["job"], entry["run_number"])
+            for kind in ("attempts", "pending", "plans")
+            for entry in opened[kind]
+        }
+        raw["runs"] = {
+            job: windows
+            for job, entries in raw["runs"].items()
+            if (windows := [entry for entry in entries if (job, entry["run"]) in carried])
+        }
+        if identity["watch_changes"]:
+            opened["watch_changes"] = dict(identity["watch_changes"])
+    else:
+        raw["runs"] = {}
     return raw, hashlib.sha256(data).hexdigest()
 
 
-def verified_conversion(root: Path, backup: Path, identity: Json, archive_digest: str) -> Json:
+def verified_conversion(
+    root: Path, backup: Path, identity: Json, archive_digest: str, *, pending: str | None = None
+) -> Json:
     from dsl41.runner_archive import _check_layout
     from dsl41.runner_journal import read_snapshot
     from dsl41.runner_startup import _inspect_store
@@ -637,7 +744,7 @@ def verified_conversion(root: Path, backup: Path, identity: Json, archive_digest
     live = root / "engine.db"
     cut = identity["snapshot_seq"]
     require(
-        check_pair(root) == (str(TARGET_STATE), TARGET_LAYOUT),
+        check_pair(root) == (pending or str(TARGET_STATE), TARGET_LAYOUT),
         "converted pair disagrees",
     )
     with _inspect_store(live) as store:
@@ -688,8 +795,8 @@ if __name__ == "__main__":
     try:
         require(STATE_MACHINE_VERSION == 29, "worker requires installed v29")
         action, root, *arguments = sys.argv[1:]
-        if action == "check":
-            result = check(Path(root))
+        if action in ("check", "check-native"):
+            result = check(Path(root), native=action == "check-native")
         elif action == "catch-up":
             backup, fd = arguments
             result = capture_archive(Path(root), live=Path(backup), fence=int(fd))

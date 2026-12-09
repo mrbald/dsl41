@@ -137,16 +137,21 @@ class Site:
     def path(self, name: str) -> Path:
         return self.state / name
 
-    def create_state(self) -> None:
+    def create_state(self, *, managed: bool = True) -> None:
         self.state.mkdir(mode=0o700, exist_ok=True)
-        mode = self.state.stat()
-        if mode.st_uid != os.geteuid() or stat.S_IMODE(mode.st_mode) != 0o700:
+        mode = self.state.lstat()
+        if (
+            not stat.S_ISDIR(mode.st_mode)
+            or mode.st_uid != os.geteuid()
+            or stat.S_IMODE(mode.st_mode) != 0o700
+        ):
             raise ValueError(
                 f"{self.state}: expected a private directory owned by the service user"
             )
-        for name in ("service.lock", "actions.lock"):
-            fd = os.open(self.path(name), os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW, 0o600)
-            os.close(fd)
+        if managed:
+            for name in ("service.lock", "actions.lock"):
+                fd = os.open(self.path(name), os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW, 0o600)
+                os.close(fd)
         store.sync_dir(self.state)
         store.sync_dir(self.state.parent)
 
@@ -202,9 +207,9 @@ class Site:
         )
 
 
-def _restore_sibling(site: Site) -> Path:
-    key = sha256(os.fsencode(site.root)).hexdigest()[:16]
-    return site.root.with_name(f".dsl41-restore-{key}")
+def _restore_sibling(root: Path) -> Path:
+    key = sha256(os.fsencode(root)).hexdigest()[:16]
+    return root.with_name(f".dsl41-restore-{key}")
 
 
 def _mountpoint(path: Path) -> bool:
@@ -226,7 +231,7 @@ def _mountpoint(path: Path) -> bool:
 
 def _rollback_topology(site: Site, *, restoring: bool = False) -> Path:
     parent = site.root.parent
-    shelf = _restore_sibling(site)
+    shelf = _restore_sibling(site.root)
     store.require(
         not site.state.is_relative_to(shelf),
         "state directory overlaps the reserved restore sibling",
@@ -279,7 +284,7 @@ def inhibit(site: Site) -> Json:
     return {"inhibited": True}
 
 
-def _units(site: Site, identity: Json, backup: Path) -> store.Inventory:
+def _units(site: Site, identity: Json, backup: Path, *, pending: str | None) -> store.Inventory:
     units = site.path("migrations")
     units.mkdir(exist_ok=True)
     raw, source_digest = store.prepare_snapshot(backup, identity)
@@ -299,6 +304,8 @@ def _units(site: Site, identity: Json, backup: Path) -> store.Inventory:
         )
         ctx = {key: identity[key] for key in ("root_id", "first_source_seq", "last_source_seq")}
         ctx["source_digest"] = source_digest
+        if pending is not None and database == "engine":
+            ctx["pending_state"] = pending
         store.persist(directory / "unit/cutover.json", ctx)
         if database == "engine":
             snapshot = directory / "unit/snapshot.json"
@@ -351,27 +358,43 @@ def _migr8(site: Site, database: str, verb: str, fences: tuple[int, ...]) -> Jso
     return report
 
 
-def _sealed_inputs(site: Site, artifacts: Json, fences: tuple[int, ...]) -> Json:
+def _sealed_inputs(
+    site: Site, artifacts: Json, fences: tuple[int, ...], *, pending: str | None
+) -> Json:
+    offline = pending is not None
     seal, backup = site.path("source.json"), site.path("backup")
     if seal.exists():
         known = store.json_file(seal)
         store.require(
-            known["site"] == site.binding() and known["artifacts"] == artifacts,
+            known.get("pending_state") == pending
+            and known["site"] == site.binding()
+            and known["artifacts"] == artifacts,
             "site bindings or installed artifacts changed since the source seal",
         )
         store.require(known["backup"] == store.manifest(backup), "sealed backup changed")
+        if pending is not None:
+            store.require(
+                pending == store.PENDING_STATE_PREFIX + store.inventory_digest(known["backup"]),
+                "backup inventory does not match the pending upgrade",
+            )
         store.require(
             known["units"] == store.manifest(site.path("migrations")), "migration units changed"
         )
         return known
-    identity = site.worker("check", fences=fences)
-    from .watch import check_holds
+    identity = site.worker("check-native" if offline else "check", fences=fences)
+    if not offline:
+        from .watch import check_holds
 
-    check_holds(site, identity)
-    original = store.manifest(site.root)
-    store.clone_root(site.root, backup, original)
+        check_holds(site, identity)
+    original = store.manifest(site.root, exclude_offline=offline)
+    if pending is not None:
+        store.require(
+            pending == store.PENDING_STATE_PREFIX + store.inventory_digest(original),
+            "source inventory changed before sealing the offline upgrade",
+        )
+    store.clone_root(site.root, backup, original, exclude_offline=offline)
     store.require(
-        store.manifest(backup) == original == store.manifest(site.root),
+        store.manifest(backup) == original == store.manifest(site.root, exclude_offline=offline),
         "whole-root backup or source differs; retain the copy for diagnosis",
     )
     known = {
@@ -379,16 +402,18 @@ def _sealed_inputs(site: Site, artifacts: Json, fences: tuple[int, ...]) -> Json
         "artifacts": artifacts,
         "identity": identity,
         "backup": original,
-        "units": _units(site, identity, backup),
+        "units": _units(site, identity, backup, pending=pending),
         "holds": store.digest(site.path("holds.json")) if site.hold_jobs else None,
     }
+    if pending is not None:
+        known["pending_state"] = pending
     store.persist(seal, known)
     return known
 
 
-def _unchanged_live(site: Site, known: Json, state: str) -> None:
+def _unchanged_live(site: Site, known: Json, state: str, *, pending: str | None) -> None:
     before = dict(known["backup"])
-    after = store.manifest(site.root)
+    after = store.manifest(site.root, exclude_offline=pending is not None)
     # The archive is allowed to gain verified batches. Only SQLite sidecars can change
     # before the live transaction; the logical live store is checked below.
     remove = {
@@ -408,7 +433,10 @@ def _unchanged_live(site: Site, known: Json, state: str) -> None:
             all(meta[key] == identity[key] for key in ("root_id", "baseline_id")),
             "live root identity changed",
         )
-        if state == "29":
+        snapshot = live.execute(
+            "SELECT state_version FROM snapshots WHERE seq = ?", (identity["snapshot_seq"],)
+        ).fetchone()
+        if state == "29" or (state == pending and snapshot == (29,)):
             with store.inspect(site.path("backup/engine.db")) as sealed:
                 for table in (
                     "journal",
@@ -424,8 +452,11 @@ def _unchanged_live(site: Site, known: Json, state: str) -> None:
                     "transitions_pruned",
                     "sqlite_sequence",
                 ):
-                    held = sealed.execute(f"SELECT * FROM {table}")
-                    current = live.execute(f"SELECT * FROM {table}")
+                    sql = f"SELECT * FROM {table}"
+                    if table == "meta" and state == pending:
+                        sql += " WHERE key <> 'state_version'"
+                    held = sealed.execute(sql)
+                    current = live.execute(sql)
                     store.require(
                         all(a == b for a, b in zip(held, current, strict=True)),
                         f"source table {table} changed since sealing",
@@ -448,61 +479,80 @@ def convert(site: Site) -> Json:
             not site.path("released.json").exists(), "this conversion has released workload"
         )
         _rollback_topology(site)
-        fences = (service_fd, leader_fd, archive_fd)
-        artifacts = {
-            "v29": site.runtime(False),
-            "v30": site.runtime(True),
-            "migr8": identify(site.migr8, "migr8"),
-        }
-        store.require(
-            artifacts["v29"]["prefix"] != artifacts["v30"]["prefix"], "use two installed runtimes"
-        )
-        store.require(
-            artifacts["migr8"]["digest"] == MIGR8_PIN,
-            "migr8 package differs from qualified 33c5d4e",
-        )
-        known = _sealed_inputs(site, artifacts, fences)
-        identity = known["identity"]
         pair = store.check_pair(site.root)
         store.require(
             pair in (V29, ("29", store.TARGET_LAYOUT), V30), f"invalid database pair {pair}"
         )
-        _unchanged_live(site, known, pair[0])
-        handoff_path = site.path("archive-handoff.json")
-        seal = store.digest(site.path("source.json"))
-        backup = site.path("backup")
-        if handoff_path.exists():
-            handoff = store.json_file(handoff_path)
-            store.require(handoff["source"] == seal, "archive handoff names another source")
-        else:
-            store.require(pair == V29, "a converted database has no verified source handoff")
-            copied = site.worker("catch-up", str(backup), str(archive_fd), fences=fences)
-            lineage = store.archive_lineage(site.root, backup, identity)
-            with store.inspect(site.root / "archive.db") as archive:
-                archive_digest = store.archive_data_digest(archive)
-            handoff = {
-                "source": seal,
-                "digest": archive_digest,
-                "copied": copied,
-                "lineage": lineage,
-            }
-            store.persist(handoff_path, handoff)
-        store.verify_handoff(site.root, identity, handoff["digest"])
-        _migr8(site, "archive", "migrate", fences)
-        _migr8(site, "archive", "status", fences)
-        store.require(
-            store.check_pair(site.root)[1] == store.TARGET_LAYOUT,
-            "archive conversion did not commit",
-        )
-        store.verify_handoff(site.root, identity, handoff["digest"])
-        _migr8(site, "engine", "migrate", fences)
-        for database in ("archive", "engine"):
-            _migr8(site, database, "validate", fences)
-        verified = store.verified_conversion(site.root, backup, identity, handoff["digest"])
-        store.require(store.manifest(backup) == known["backup"], "whole-root backup changed")
-        result = {"source": seal, "handoff": store.digest(handoff_path), "verification": verified}
-        store.persist(site.path("verified.json"), result)
-        return result
+        return _convert(site, pair, archive_fd, (service_fd, leader_fd, archive_fd))
+
+
+def _convert(
+    site: Site,
+    pair: tuple[str, str],
+    archive_fd: int,
+    fences: tuple[int, ...],
+    *,
+    pending: str | None = None,
+) -> Json:
+    artifacts = {
+        "v29": site.runtime(False),
+        "v30": site.runtime(True),
+        "migr8": identify(site.migr8, "migr8"),
+    }
+    store.require(
+        artifacts["v29"]["prefix"] != artifacts["v30"]["prefix"], "use two installed runtimes"
+    )
+    store.require(
+        artifacts["migr8"]["digest"] == MIGR8_PIN,
+        "migr8 package differs from qualified 33c5d4e",
+    )
+    if pending is not None:
+        site.create_state(managed=False)
+    known = _sealed_inputs(site, artifacts, fences, pending=pending)
+    identity = known["identity"]
+    _unchanged_live(site, known, pair[0], pending=pending)
+    live = site.root / "engine.db"
+    if pending is not None and pair == V29:
+        store.publish_state(live, V29[0], pending)
+    handoff_path = site.path("archive-handoff.json")
+    seal = store.digest(site.path("source.json"))
+    backup = site.path("backup")
+    if handoff_path.exists():
+        handoff = store.json_file(handoff_path)
+        store.require(handoff["source"] == seal, "archive handoff names another source")
+    else:
+        store.require(pair[1] == store.SOURCE_LAYOUT, "a converted archive has no source handoff")
+        copied = site.worker("catch-up", str(backup), str(archive_fd), fences=fences)
+        lineage = store.archive_lineage(site.root, backup, identity)
+        with store.inspect(site.root / "archive.db") as archive:
+            archive_digest = store.archive_data_digest(archive)
+        handoff = {
+            "source": seal,
+            "digest": archive_digest,
+            "copied": copied,
+            "lineage": lineage,
+        }
+        store.persist(handoff_path, handoff)
+    store.verify_handoff(site.root, identity, handoff["digest"])
+    _migr8(site, "archive", "migrate", fences)
+    _migr8(site, "archive", "status", fences)
+    store.require(
+        store.check_pair(site.root)[1] == store.TARGET_LAYOUT,
+        "archive conversion did not commit",
+    )
+    store.verify_handoff(site.root, identity, handoff["digest"])
+    _migr8(site, "engine", "migrate", fences)
+    for database in ("archive", "engine"):
+        _migr8(site, database, "validate", fences)
+    verified = store.verified_conversion(
+        site.root, backup, identity, handoff["digest"], pending=pending
+    )
+    store.require(store.manifest(backup) == known["backup"], "whole-root backup changed")
+    result = {"source": seal, "handoff": store.digest(handoff_path), "verification": verified}
+    store.persist(site.path("verified.json"), result)
+    if pending is not None:
+        store.publish_state(live, pending, V30[0])
+    return result
 
 
 def _verified(site: Site) -> Json:
@@ -707,6 +757,8 @@ def main() -> int:
     commands = parser.add_subparsers(dest="mode", required=True)
     describe = commands.add_parser("identify", help="print installed runtime digest and formats")
     describe.add_argument("--python", type=Path, default=Path(sys.executable))
+    installation = commands.add_parser("upgrade", help="upgrade the stopped installation's root")
+    installation.add_argument("--config", type=Path, required=True)
     for name, description in (
         ("holds", "record and apply the selected maintenance holds on v29"),
         ("inhibit", "inhibit managed starts after the service drains"),
@@ -723,6 +775,10 @@ def main() -> int:
         result: Json | None
         if args.mode == "identify":
             result = identify(args.python)
+        elif args.mode == "upgrade":
+            from .upgrade import upgrade
+
+            result = upgrade(_absolute(str(args.config), "--config"))
         else:
             from .watch import holds, release
 
