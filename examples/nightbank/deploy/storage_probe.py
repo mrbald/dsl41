@@ -384,7 +384,8 @@ def assert_first_decision(result):
     assert result.returncode == 0
     assert {key: answer[key] for key in ("decision", "index", "request_id", "revisions")} == {
         "decision": "applied",
-        "index": 1,
+        # The start's RESUME input takes index 1 (DL-591).
+        "index": 2,
         "request_id": "storage-first",
         "revisions": {"job:probe": 1},
     }
