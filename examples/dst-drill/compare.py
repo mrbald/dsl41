@@ -2,7 +2,7 @@
 lint output. No clock, no processes; tests/test_dst_drill.py covers them.
 
 A journal record is the wire projection of the store's record (`rec` input,
-decision, dispatch, drop) or an `outcome` record's payload with `rec` set;
+decision, dispatch) or an `outcome` record's payload with `rec` set;
 the drill builds both from `engine.db` (runner-design §7, DL-424).
 
 A trace line is `<UTC instant> <job> <what> [<reason>]`, the format of
@@ -25,8 +25,8 @@ with the rehearsal over the same window:
   the deadline;
 - each run ends in the same status;
 - a scheduled start the rehearsal makes while the real engine was down is a
-  `drop` record in the real journal at the same instant (E9), and a
-  follow-on of it does not happen.
+  slot a decision of the real journal settles with reason `downtime`, at the
+  same instant (E9, DL-591), and a follow-on of it does not happen.
 """
 
 from __future__ import annotations
@@ -143,8 +143,25 @@ def ticks_of(records: Iterable[Mapping[str, object]]) -> list[Tick]:
 
 
 def drops_of(records: Iterable[Mapping[str, object]]) -> list[Tick]:
-    """(job, instant) of each scheduler tick a journal dropped at resume."""
-    return _records(records, "drop")
+    """(job, instant) of each slot a journal settled as missed in a downtime (DL-591).
+    A settlement names its count with its first and last slot only, so a third slot
+    of one job in one downtime is refused, not guessed."""
+    out: list[Tick] = []
+    for record in records:
+        settlements = record.get("schedule_settlements")
+        if record.get("rec") != "decision" or not isinstance(settlements, list):
+            continue
+        for item in settlements:
+            if item["reason"] != "downtime":
+                continue
+            slots = sorted({_stamp(item["first"]), _stamp(item["last"])})
+            if item["count"] != len(slots):
+                raise ValueError(
+                    f"{item['job']}: {item['count']} slots missed in one downtime,"
+                    " and the journal names the first and the last only"
+                )
+            out.extend((str(item["job"]), at) for at in slots)
+    return sorted(out)
 
 
 def _stamp(text: object) -> datetime:

@@ -341,6 +341,35 @@ def test_dst_drill_a_tick_inside_a_downtime_must_be_a_drop() -> None:
     assert rows([], [kill, tick]) == [("tick", "DD_KILL")]
 
 
+def test_dst_drill_reads_a_downtime_settlement_as_its_drops() -> None:
+    """DL-591: a slot missed in a downtime is a settlement on a decision. A `busy` one is no
+    drop, and a third slot of one job is refused: the journal names the first and last only."""
+
+    def decision(*items: dict[str, object]) -> dict[str, object]:
+        return {"rec": "decision", "schedule_settlements": list(items)}
+
+    def item(job: str, reason: str, count: int, first: str, last: str) -> dict[str, object]:
+        return {"job": job, "reason": reason, "count": count, "first": first, "last": last}
+
+    one = item("DD_AT_0100", "downtime", 1, "2026-10-25T01:00:00", "2026-10-25T01:00:00")
+    two = item("DD_EVERY", "downtime", 2, "2026-10-25T00:45:00", "2026-10-25T01:15:00")
+    busy = item("DD_WINDOW", "busy", 1, "2026-10-25T01:15:00", "2026-10-25T01:15:00")
+    records = [
+        {"rec": "input", "kind": "STARTJOB"},
+        decision(one, busy),
+        decision(two),
+        {"rec": "decision"},
+    ]
+    assert compare.drops_of(records) == [
+        ("DD_AT_0100", _at("2026-10-25T01:00:00")),
+        ("DD_EVERY", _at("2026-10-25T00:45:00")),
+        ("DD_EVERY", _at("2026-10-25T01:15:00")),
+    ]
+    three = item("DD_EVERY", "downtime", 3, "2026-10-25T00:45:00", "2026-10-25T01:45:00")
+    with pytest.raises(ValueError, match="names the first and the last only"):
+        compare.drops_of([decision(three)])
+
+
 LINT = (
     "estate.jil:34: L023 warn: start_times 01:00 of 'DD_AT_0100' is changed by DST in"
     " Europe/London. Under the runner's rules, on a day the clock skips 01:00-01:59 (unverified"

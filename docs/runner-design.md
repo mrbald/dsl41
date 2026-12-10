@@ -802,7 +802,7 @@ Record kinds (`runner_journal.KINDS`):
 | `dispatch_pending` | A decided start awaiting dispatch, or its discharge. |
 | `outcome` | An attempt's `natural`, `spawn_failed`, `stopped` or `unobservable` end and its evidence. |
 | `follow_up` | The plan committed with an outcome, and each step's done mark committed with its effect. |
-| `drop` | A scheduler tick missed across downtime (E9, DL-45). |
+| `drop` | A scheduler tick missed across downtime, in a record written before state 30 (E9, DL-45). State 30 writes none: the RESUME's decision settles such slots (DL-591). |
 | `preflight` | The WARN items the engine starts under. |
 | `config` | An update intent or an applied configuration revision. |
 | `engine` | Started, draining, clean or unclean shutdown, shutdown during startup, interrupted drain, or snapshot. |

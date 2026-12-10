@@ -165,10 +165,12 @@ The v2 runs, one scenario at a time at x60, measured:
   A kill starts no process, so a kill one grace period or one drain late fails.
 - `clock-step` at x1: the largest launch was 0.1 s.
 
-A tick the rehearsal admits while the real engine was down must be a `drop`
-record in the real journal, at the same instant.
-The runner drops a missed tick at resume and never fires it late
+A tick the rehearsal admits while the real engine was down must be a slot the
+real journal settled with reason `downtime`, at the same instant (DL-591).
+The runner settles a missed slot at resume and never fires it late
 (`docs/runner-design.md`, E9).
+A settlement names its count with its first and last slot, so the drill refuses
+a third missed slot of one job in one downtime.
 A follow-on of a dropped start does not happen, so it is left out.
 The drill compares ticks from the journals, not from the trace.
 A tick that finds the job's start already deferred to its run_window prints no trace line.
