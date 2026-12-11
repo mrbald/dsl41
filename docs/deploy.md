@@ -1274,8 +1274,8 @@ same path. Restore any unit drop-ins. If you restore unit files, run
 When the live-store backup and the archive use the same supported archive
 layout, you can restore the live store beside a newer archive. Its first
 rounds record the restored line's history, and the archive keeps both lines.
-Across the [v29 to v30 conversion](#convert-a-quiet-v29-root-to-v30), restore
-both databases from the same backup (DL-594).
+Across the [upgrade from state 29](#upgrade-the-engine), restore both
+databases from the same backup (DL-601).
 
 ## Reload a changed estate
 
@@ -1433,37 +1433,64 @@ those definitions; the old root's state is not migrated.
 
 ## Upgrade the engine
 
-Use these three commands on each installation of the target runtime for a
-main-config service (DL-595). This example uses the selected runtime link
-that the site installer sets up for the ordinary service unit. Use the
-service account, unit and paths from that installation.
+An upgrade is stop, install, start. Copy the stopped root before the install
+to keep a way back. As root:
 
-```sh
-sudo systemctl stop dsl41-engine.service &&
-sudo -u dsl41 -- /opt/dsl41/.venv/bin/dsl41-cold upgrade --config /etc/dsl41/dsl41.toml &&
-sudo systemctl start dsl41-engine.service
-```
+1. Stop the service and wait for the stop to finish.
 
-The offline command prints `fresh root`, `already current` or `upgraded` as
-its JSON `status`. A fresh root or a compatible current root needs no changes.
-For a v29 conversion the response's `backup` names the verified whole-root
-copy inside the run root's private upgrade directory. The active history
-and request retry window begin at the cut. Reconcile uncertain pre-cut
-requests with the retained v29 evidence before sending new work.
+   ```sh
+   systemctl stop dsl41-engine.service
+   ```
 
-For a v29 root, the packager keeps the verified `v29-build` and
-`migr8-33c5d4e` prefixes beside the selected target prefix. The source must
-already resume with `run --config` and use its own private `archive.db`. The conversion
-preserves qualified recovery work, including open file watches. Ordinary
-v30 startup resumes that work.
+2. Copy the stopped root to keep a way back, as described below.
 
-On refusal or interruption, keep the service stopped and retain the reported
-evidence. After correcting the reported condition, rerun `upgrade` with the
-same installed runtimes and migr8. Keep those inputs until verification
-succeeds. If the command reports unsupported unfinished v29 work before
-conversion begins, recover it under the installed v29 release first.
-An interrupted conversion that has begun its archive handoff must finish
-through `upgrade` before either runtime can start the root.
+3. Install the new release and select its runtime.
+
+4. Start the service.
+
+   ```sh
+   systemctl start dsl41-engine.service
+   ```
+
+A release with DL-601 converts a state-29 root to state 30 at that start.
+No other command is needed. The start keeps every journal row. It records
+the cut: the last record the old release wrote.
+
+The start converts a state-29 root only after a clean stop by the release
+that wrote it. The stop finished: the engine was not killed and did not time
+out. Finish any open update before the stop (`status.update` absent). The
+start checks the root before it writes anything.
+
+A start that a check refuses leaves the root unchanged. Its message names the
+failed check and the remedy. For a stop that was not clean or an open update,
+select the release that wrote the root and start it. Let any open update
+finish, stop the service again, and repeat steps 2 to 4. When the message
+says the store does not read as a state-29 root, restore a known-good copy of
+the root. The copy from step 2 can hold the same fault. A root of any other
+state version gets the state-version refusal below.
+
+A start can also fail after the conversion, for example when the control
+socket cannot bind. It leaves a state-30 root. Fix the cause and start this
+release again. The old release does not start that root.
+
+The engine makes no backup, and the old release does not start a converted
+root. To keep a way back, copy the stopped root in step 2 with
+[Take a backup for restore](#take-a-backup-for-restore). If `archive_path`
+puts the archive outside the run root, copy it at the same time. To go back,
+stop the service, restore the root and that archive together, and select the
+old release. Engines that share one archive file are stopped, copied and
+restored together. Never put one root back alone beside a shared archive.
+
+After the upgrade, `history` shows runs from before it. `dsl41 runs` and
+`dsl41 journal` read the time before the upgrade as they read a pruned store.
+A root that was never pruned and is older than its retention window lists
+fewer old runs. Engines that share one archive file upgrade together and go
+back together. The archive keeps one cut per root. Its worker stops and names
+the root when it is about to record the root's cut and the archive already
+holds a record of that root above the cut. It also stops when the archive's
+cut for the root differs from the live store's. It then writes no cut row and
+no batch data. The archive's step to its new layout may already be committed.
+Records above a recorded, matching cut are ordinary.
 
 This section upgrades one 2.x release to another. A 1.x site does not
 upgrade in place: 2.0.0 refuses a 1.x run root and has no supervisor.
@@ -1491,8 +1518,7 @@ build: an older build can refuse to resume an update a newer one admitted (DL-53
 
 A root created through legacy files or a manifest has no main-config capture.
 Keep its legacy invocation or use a fresh root to switch to the main-config
-service. The [v29 to v30 conversion](#convert-a-quiet-v29-root-to-v30) requires
-a root that already resumes with `run --config`.
+service.
 
 For a same-state upgrade that keeps a legacy invocation or uses versioned
 unit paths, install the compatible release in its own prefix, select it in
@@ -1516,221 +1542,6 @@ release to read the old root's history, and start the new release on a fresh
 run root with the [fresh-root steps](#upgrade-the-engine) below. Record the
 held and iced jobs first: a fresh root does not know them. The owner ruled
 this for now; it may change.
-
-### Convert a quiet v29 root to v30
-
-For a v29 service with a private archive, run this command as the engine's
-service account after you [drain, fence and stop the service](#drain-and-fence-the-v29-service).
-The [packager supplies `cold.toml` and the separate verified
-runtimes](#prepare-the-conversion-inputs). Use the paths and account supplied
-for your site. The v29 service must already resume with `run --config`.
-
-```sh
-sudo -u dsl41 -- /opt/dsl41/releases/v30-build/bin/dsl41-cold \
-  --site /etc/dsl41/cold.toml convert
-```
-
-Exit 0 prints JSON with `verification.target_decoder` set to `30`.
-`verification.archive_lineage.matched_retained` counts the retained records
-verified on their original archive line. The active history begins at the cut.
-The converter keeps the whole-root v29 backup at `state_dir/backup`. In this
-example it is `/srv/dsl41/maintenance/nightbank-v30/backup`. Leave the service
-stopped and starts inhibited while you review the result.
-
-On exit 2, leave the service stopped and starts inhibited. Retain the named
-refusal and any backup, and correct the reported condition before retrying.
-After an interruption, keep the guard in place and rerun the same command
-with the same site file, installed runtimes and state directory.
-
-To start the converted service, follow [Admit and start the verified
-target](#admit-and-start-the-verified-target). When `release` records its
-start, the supported [restore window](#restore-before-release) closes, even
-if release is interrupted.
-
-#### Prepare the conversion inputs
-
-The packager supplies the site file for a v29 root with a private `archive.db`
-at its canonical run root (DL-594). The converter rejects external, shared
-and absent archives.
-
-Use separate installed prefixes for the old DSL41, new DSL41 and the
-qualified migr8 from source `33c5d4e`. Use their verified release wheels.
-Two DSL41 wheels can have the same filename or project version. Use each
-wheel's published digest to select it. Get the installed package digests
-for the site file using the new entry point. The old interpreter must report
-state 29 with archive layout `dsl41-archive-content-1`. The new one must
-report state 30 with `dsl41-archive-content-2`.
-
-```sh
-V29=/opt/dsl41/releases/v29-build
-V30=/opt/dsl41/releases/v30-build
-MIGR8=/opt/dsl41/releases/migr8-33c5d4e
-COLD="$V30/bin/dsl41-cold"
-SITE=/etc/dsl41/cold.toml
-"$COLD" identify --python "$V29/bin/python"
-"$COLD" identify
-```
-
-Use the verified installed package digests in the site file. Put
-the service user's private state directory outside the run root, with room
-for the backup. It can use a different filesystem. The service user needs a
-writable, searchable parent of the run root, with room on that filesystem for
-a staged restore. The run root itself cannot be a mountpoint. Keep the site
-configuration and exact package inputs until the restore window is over. `force_watchers` only names file watchers from
-`hold_jobs` that are approved for explicit kickoff when unhold leaves them
-idle.
-
-```toml
-config = "/etc/dsl41/dsl41.toml"
-state_dir = "/srv/dsl41/maintenance/nightbank-v30"
-v29_python = "/opt/dsl41/releases/v29-build/bin/python"
-migr8_python = "/opt/dsl41/releases/migr8-33c5d4e/bin/python"
-v29_digest = "<installed v29 digest>"
-v30_digest = "<installed v30 digest>"
-hold_jobs = ["file_watch"]
-force_watchers = ["file_watch"]
-```
-
-#### Drain and fence the v29 service
-
-1. As the service user, apply the selected maintenance holds while v29 is
-   serving. `holds` records existing holds and applies holds to eligible jobs.
-   Its `waiting` array names jobs that still need attention. An active watch
-   keeps watching. Let the work settle or end it through the ordinary estate
-   procedure. Run `holds` again until `complete` is true. Keep other operators
-   and automatic submissions out of the maintenance window.
-
-   ```sh
-   "$COLD" --site "$SITE" holds
-   "$COLD" --site "$SITE" inhibit
-   ```
-
-2. Install the guarded `ExecStart` in a drop-in for the existing service. Keep
-   its user, cgroup, mount and clock ordering and exit 2 restart prevention.
-   Keep `ExecStop` on the same control socket. Reload the manager and verify
-   that its effective `ExecStart` uses the guard before stopping v29. Exclude
-   any other service, timer, or direct command that can start this root.
-
-   ```ini
-   [Service]
-   ExecStart=
-   ExecStart=/opt/dsl41/releases/v30-build/bin/dsl41-cold --site /etc/dsl41/cold.toml launch
-   ExecStop=
-   ExecStop=/opt/dsl41/releases/v30-build/bin/dsl41 engine stop --wait --socket /srv/dsl41/runs/nightbank/control.sock
-   ```
-
-   ```sh
-   systemctl daemon-reload
-   systemctl show -p ExecStart dsl41-engine.service
-   systemctl stop dsl41-engine.service
-   systemctl show -p ActiveState -p MainPID dsl41-engine.service
-   ```
-
-3. Run the [stopped-root conversion command](#convert-a-quiet-v29-root-to-v30).
-   A clean stop marker alone does not qualify. The converter also checks the
-   snapshot for unpaid attempts, dispatches, follow-ups and updates with the
-   service, leader and archive locks held. It verifies a whole-root backup,
-   catches the v29 archive up and verifies the original records and lineage.
-   It commits the archive before cutting the live store.
-
-   For a separate eligibility check before converting, run this command as
-   the service user.
-
-   ```sh
-   "$COLD" --site "$SITE" check
-   ```
-
-#### Admit and start the verified target
-
-1. After `convert` succeeds, admit the verified target as the service user.
-
-   ```sh
-   "$COLD" --site "$SITE" admit
-   ```
-
-2. Start the guarded unit and inspect the target status while holds remain in
-   force. Keep the estate under maintenance control until you finish these
-   checks. An old request ID can receive a new decision in v30, so reconcile
-   any uncertain pre-cut request with v29 records before sending work. Keep
-   the guarded unit through release. To restart after a
-   later stop and `inhibit`, run `admit` again. It checks the installed
-   runtime and the same live root and archive using the recorded admission.
-   Accepted configuration edits at the same path do not require conversion.
-
-   ```sh
-   systemctl start dsl41-engine.service
-   "$V30/bin/dsl41" query status --socket /srv/dsl41/runs/nightbank/control.sock
-   ```
-
-3. Release the recorded maintenance holds when ready to run work. The tool
-   records release before acting. It checks each watcher again after unhold
-   and pins an explicit kickoff to the observed job revision. After a lost
-   reply, rerun `release` with the same site file. Use the site-approved
-   procedure for parent boxes. Check retained box, run and watcher evidence
-   before repeating a kickoff or applying a seed.
-
-   ```sh
-   "$COLD" --site "$SITE" release
-   ```
-
-#### Return to ordinary service after release
-
-Keep the guard until conversion or restore is complete. For a successful
-upgrade, use the successful `release` result and check that each recorded
-operation has `done: true`. The presence of `released.json` alone does not
-show that release finished. Check the active unit and the completed release
-before changing the launcher.
-
-During a quiet service window, stop the unit and check the admitted v30
-root and archive again. `admit` must succeed before you change the unit.
-
-```sh
-"$V30/bin/dsl41" query status --json --socket /srv/dsl41/runs/nightbank/control.sock
-systemctl stop dsl41-engine.service
-"$COLD" --site "$SITE" inhibit
-"$COLD" --site "$SITE" admit
-```
-
-Replace the cold drop-in with the ordinary packaged v30 command. Keep the
-same user, mounts, clock ordering, cgroup and stop socket.
-
-```ini
-[Service]
-ExecStart=
-ExecStart=/opt/dsl41/releases/v30-build/bin/dsl41 run --config /etc/dsl41/dsl41.toml
-ExecStop=
-ExecStop=/opt/dsl41/releases/v30-build/bin/dsl41 engine stop --wait --socket /srv/dsl41/runs/nightbank/control.sock
-```
-
-```sh
-systemctl daemon-reload
-systemctl show -p ExecStart dsl41-engine.service
-systemctl start dsl41-engine.service
-"$V30/bin/dsl41" query status --json --socket /srv/dsl41/runs/nightbank/control.sock
-```
-
-Check `RUNNING` and the intended configuration on the restored ordinary
-launcher. Follow the supported upgrade procedure again for a future state
-transition. Keep the conversion evidence according to the site's retention
-policy.
-
-#### Restore before release
-
-Stop the guarded unit and inhibit starts. `rollback` refuses after release
-begins, after a post-cut dispatch or admitted start, or when the journal
-cannot establish that no work ran. Resolve external effects before any restore
-outside this procedure. Restore copies the sealed backup to a private sibling
-of the run root before replacing it. The sibling keeps the withdrawn root,
-and `rollback` reports its path. The backup stays in the external state
-directory. Rerun an interrupted restore with the same site file. Admission selects the old runtime when the restored pair verifies.
-
-```sh
-systemctl stop dsl41-engine.service
-"$COLD" --site "$SITE" inhibit
-"$COLD" --site "$SITE" rollback
-"$COLD" --site "$SITE" admit
-systemctl start dsl41-engine.service
-```
 
 ### Upgrade a compatible store with a fixed-path package
 
@@ -1782,11 +1593,10 @@ This variant follows the same [engine and client rollout rule](#upgrade-the-engi
    On rollback, reinstall the old RPM first: an upgrade removes its delivery
    directory. Then repeat these commands with the old delivery and its profile.
 
-3. As root, run the offline upgrade with `dsl41-cold` from the same directory
-   as `ENGINE`. Start the service after it succeeds.
+3. As root, start the service. This start converts a state-29 root, as
+   [Upgrade the engine](#upgrade-the-engine) says.
 
    ```sh
-   sudo -u dsl41 -- "$(dirname ENGINE)/dsl41-cold" upgrade --config /etc/dsl41/dsl41.toml &&
    systemctl start dsl41-engine.service
    ```
 

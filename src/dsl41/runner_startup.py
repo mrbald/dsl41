@@ -119,9 +119,18 @@ from dsl41.runner_journal import (
     replay_inputs,
     restore_oracle,
 )
+from dsl41.runner_cutover import SOURCE_STATE, read_cutover
 from dsl41.runner_ledger import STATE_MACHINE_VERSION, LeaderLock, acquire_run_root
 from dsl41.runner_scheduler import Scheduler
-from dsl41.runner_store import Record, SqliteStore, Store, StoreError, UnreadableRecord
+from dsl41.runner_store import (
+    Cutover,
+    Record,
+    SqliteStore,
+    Store,
+    StoreError,
+    UnreadableRecord,
+    uncovered_cut,
+)
 from dsl41.runner_transitions import begin as begin_transitions
 from dsl41.runner_transitions import settle_history
 from dsl41.semantics import ADAPTER_SWITCHES, SCHEDULER_SWITCHES, check_overrides
@@ -686,8 +695,9 @@ async def _resume_under_lock(
         raise EngineError(
             f"{run_root}: no {STORE_NAME} to resume: `dsl41 run` starts a new run in this root"
         )
+    converted: list[Cutover] = []
     try:
-        store = inspections.enter_context(_inspect_store(path))
+        store = inspections.enter_context(_inspect_store(path, converted))
     except StoreError as exc:
         raise EngineError(f"{path}: {exc}") from exc
     meta = store.meta()
@@ -842,7 +852,17 @@ async def _resume_under_lock(
         preflight_warnings.extend(active_warnings)
     assert lock is not None
     # DL-433: replay and every refusal precede the first write to the restored root.
-    journal.store = SqliteStore(path)
+    writer = SqliteStore(path)
+    if converted:
+        # DL-601: the first write converts the store, with what the inspection worked out
+        try:
+            writer.cut_over(converted[-1])
+        except BaseException as exc:
+            writer.close()
+            if isinstance(exc, StoreError):
+                raise EngineError(str(exc)) from exc
+            raise
+    journal.store = writer
     engine.decisions.fallback = _decision_lookup(journal.store)
     os.chmod(run_root, 0o700)
     # every refusal has had its chance (spec-restart §1); the steps write only the transition
@@ -872,11 +892,15 @@ async def _resume_under_lock(
 
 
 @contextlib.contextmanager
-def _inspect_store(path: Path) -> Iterator[SqliteStore]:
+def _inspect_store(path: Path, converted: list[Cutover] | None = None) -> Iterator[SqliteStore]:
     """DL-433: inspect a stopped store without SQLite writing its sidecars.
 
     Immutable SQLite opens can omit WAL commits. A private copy keeps those
     commits and confines reader-created WAL/SHM files to the inspection.
+
+    A copy that says state 29 is converted before it is read, so every check reads state 30;
+    the conversion is worked out once, here, and appended to `converted` for the start's
+    write to the real store (DL-601).
     """
     evidence = path
     try:
@@ -891,8 +915,19 @@ def _inspect_store(path: Path) -> Iterator[SqliteStore]:
                     if evidence.is_symlink():
                         raise
             evidence = path
-            with contextlib.closing(SqliteStore(copied, read_only=True)) as store:
+            store = SqliteStore(copied, read_only=True)
+            try:
+                if store.meta().get("state_version") == str(SOURCE_STATE):
+                    cutover = read_cutover(store, where=str(path))
+                    store.close()
+                    with contextlib.closing(SqliteStore(copied)) as writer:
+                        writer.cut_over(cutover)
+                    if converted is not None:
+                        converted.append(cutover)
+                    store = SqliteStore(copied, read_only=True)
                 yield store
+            finally:
+                store.close()
     except OSError as exc:
         raise EngineError(f"{evidence}: cannot inspect stopped store: {exc}") from exc
 
@@ -999,6 +1034,9 @@ def _read_stored(store: Store, path: Path) -> _Stored:
     where = str(path)
     snapshot = read_snapshot(store, where=where)
     after = snapshot.seq if snapshot is not None else 0
+    uncovered = uncovered_cut(store.meta(), None if snapshot is None else after)
+    if uncovered is not None:
+        raise EngineError(f"{where}: {uncovered}")
     tail = read_tail(
         store,
         after,

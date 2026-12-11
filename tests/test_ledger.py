@@ -357,7 +357,8 @@ def test_an_older_build_s_store_is_refused_for_its_version_not_its_hash(
     changed estate."""
     run_root = tmp_path / "run"
     _close(_start(run_root))
-    _set_state_version(run_root, STATE_MACHINE_VERSION - 1)
+    # the state just before this one is converted at the start instead (DL-601)
+    _set_state_version(run_root, STATE_MACHINE_VERSION - 2)
     changed = lower_source(_SOLO_JIL.replace("command: x", "command: y"))
     with pytest.raises(EngineError, match="state version") as refused:
         asyncio.run(

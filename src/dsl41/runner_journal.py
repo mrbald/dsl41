@@ -89,6 +89,7 @@ from dsl41.ir import IRVersionError, check_ir_version
 from dsl41.runner_config import IR_VERSION_REMEDY, Configuration, oracle_reading
 from dsl41.runner_ledger import STATE_MACHINE_VERSION, Proof
 from dsl41.runner_store import (
+    CUTOVER_SEQ,
     ConfigRow,
     Record,
     RecordOwner,
@@ -97,6 +98,7 @@ from dsl41.runner_store import (
     Store,
     StoreError,
     UnreadableRecord,
+    uncovered_cut,
 )
 from dsl41.state_machine import (
     Context,
@@ -3269,14 +3271,16 @@ def load_configuration(store: Store, rev: int, *, where: str) -> Configuration:
 def replay_store(store: Store, *, where: str, fallback: Configuration | None = None) -> StoreReplay:
     """Replay a store for a reader, through a fresh oracle over the configuration it ran first,
     read under that configuration's profile, swapping to each configuration an update applied
-    where its `segment` stands. A store whose oldest records were pruned replays from its latest
-    snapshot, as a restart does, under the snapshot's configuration, and its trace covers what
-    follows the snapshot; a pruned store with no snapshot, or with one another state version
-    wrote, is refused by name. `fallback` stands in for a store that holds no configuration
-    row yet. The records are read as a restart reads its tail (`read_offline`): a record the
-    replay needs that does not read is refused by name, any other is left out and named in
-    `damaged` (DL-585)."""
-    version = store.meta().get("state_version")
+    where its `segment` stands. A store whose oldest records were pruned, or which was converted
+    from the state before (`meta.cutover_seq`, DL-601), replays from its latest snapshot, as a
+    restart does, under the snapshot's configuration, and its trace covers what follows the
+    snapshot; a pruned store with no snapshot, or with one another state version wrote, is
+    refused by name. `fallback` stands in for a store that holds no configuration row yet. The
+    records are read as a restart reads its tail (`read_offline`): a record the replay needs
+    that does not read is refused by name, any other is left out and named in `damaged`
+    (DL-585)."""
+    meta = store.meta()
+    version = meta.get("state_version")
     if version is not None and version != str(STATE_MACHINE_VERSION):
         raise EngineError(f"{where}: state version {version} requires its own replay build")
     try:
@@ -3284,8 +3288,12 @@ def replay_store(store: Store, *, where: str, fallback: Configuration | None = N
     except UnreadableRecord as exc:
         raise StoredStateRefused(where, f"journal record at seq {exc.seq}", exc) from exc
     anchor: Snapshot | None = None
-    if first is not None and first[0] > 1:
+    # the records another state wrote are never replayed (DL-424, DL-601)
+    if CUTOVER_SEQ in meta or (first is not None and first[0] > 1):
         anchor = read_snapshot(store, where=where)
+        uncovered = uncovered_cut(meta, None if anchor is None else anchor.seq)
+        if uncovered is not None:
+            raise EngineError(f"{where}: {uncovered}")
         if anchor is None:
             raise EngineError(
                 f"{where}: the store's oldest records are pruned and it holds no snapshot to"
@@ -3307,8 +3315,8 @@ def replay_store(store: Store, *, where: str, fallback: Configuration | None = N
     records = read.wires
     # the first record has passed its check above when the replay starts at genesis
     rev = first_rev(store) if anchor is None else anchor.config_rev
-    if fallback is not None and first is None:
-        # a store with no record holds no configuration of its own yet
+    if fallback is not None and first is None and anchor is None:
+        # a store with no record and no snapshot holds no configuration of its own yet
         configuration = fallback.model_copy()
     else:
         configuration = load_configuration(store, rev, where=where)

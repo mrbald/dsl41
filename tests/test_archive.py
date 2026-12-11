@@ -849,7 +849,7 @@ def test_a_layout_this_build_does_not_write_is_refused_naming_both_versions(
 ) -> None:
     """A writer opens only its own layout: the earlier layouts, which a `layout_version`
     names (the seq-keyed one and the branch one were both 1), and any other, are refused by
-    name before anything changes. No step from another layout exists."""
+    name before anything changes. No step from any of these layouts exists."""
     run_root = tmp_path / "run"
     run_root.mkdir()
     with closing(sqlite3.connect(run_root / "archive.db")) as db:

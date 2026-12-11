@@ -1,0 +1,12 @@
+format_version = 1
+
+[engine]
+run_root = "/srv/dsl41-fixture/run"
+machine_policy = "local-eligible"
+
+[estate]
+include = ["*.jil"]
+properties = []
+non_idempotent = "non-idempotent.toml"
+
+[lint]

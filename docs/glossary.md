@@ -198,7 +198,8 @@ Deadman and period-manifest fields resolve to [DL-424 and DL-428](decision-log.m
 
 ### scheduler frontier
 
-The v29 global scheduler position used during cold conversion. In v30 each job
+The v29 global scheduler position that the start converts into job boundaries
+(DL-601). In v30 each job
 carries its own settled boundary and RESUME records missed downtime intervals (DL-591).
 See [scheduler rules](runner-design.md#5-scheduler--the-calendar-the-oracle-deliberately-lacks)
 and [snapshot recovery](runner-design.md#7-journal-and-recovery-e1-prod-grade).

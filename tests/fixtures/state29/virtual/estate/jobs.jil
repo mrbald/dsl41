@@ -1,0 +1,38 @@
+insert_job: tick_a
+job_type: c
+command: true
+date_conditions: 1
+days_of_week: all
+start_times: "08:20"
+
+insert_job: tick_b
+job_type: c
+command: true
+date_conditions: 1
+days_of_week: all
+start_times: "08:40"
+
+insert_job: w
+job_type: f
+watch_file: /srv/dsl41-fixture/incoming/never.dat
+watch_interval: 90
+date_conditions: 1
+days_of_week: all
+start_times: "08:15"
+
+insert_job: v
+job_type: f
+watch_file: /srv/dsl41-fixture/incoming/never.dat
+watch_interval: 60
+
+insert_job: m
+job_type: c
+command: true
+
+insert_job: j
+job_type: c
+command: sleep 31
+
+insert_job: k
+job_type: c
+command: sleep 30

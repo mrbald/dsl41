@@ -29257,6 +29257,7 @@ relitigate an entry; append a new one.
   target. Ordinary startup handles only its own state version. Wrapper input,
   spool, public control dialect, configuration and SQLite schema versions
   remain unchanged.
+  SUPERSEDED BY DL-601: the state-30 start converts a cleanly stopped v29 root.
 - DL-595 Run one offline root upgrade between the installation stop and start
   (2026-12-09; owner approval; extends DL-594 for ordinary installations;
   cold_upgrade, runner_journal.py, runner_startup.py; docs: deploy,
@@ -29278,6 +29279,7 @@ relitigate an entry; append a new one.
   after verifying both stores and durably recording verification. Ordinary
   startup refuses any other live state version. The history and request
   cutoff and managed maintenance procedure follow DL-594.
+  SUPERSEDED BY DL-601: no offline upgrade; the ordinary start converts the root.
 - DL-596 Halt the owning job when its scheduled start decision faults
   (2026-12-09; owner approval; narrows DL-592; docs: runner-design,
   control-protocol, protocol-evolution, incident-triage)
@@ -29367,3 +29369,43 @@ relitigate an entry; append a new one.
   supported. Observed: when no later input depends on that waiter, the root
   resumes and the waiter starts at the restart. Otherwise replay stops with a
   divergence refusal at the first input whose revisions differ.
+- DL-601 A release converts the previous state's root at its own start
+  (2026-12-11; owner approval; supersedes DL-594 and DL-595; narrows DL-424;
+  runner_cutover.py, runner_startup.py, runner_store.py, runner_journal.py,
+  runner_archive.py, cold_upgrade removed; docs: deploy, protocol-evolution,
+  runner-design, glossary, blocks/policies, blocks/scheduler)
+  THE RULE. A release converts the root of the state before it at its own start,
+  from that state's last snapshot. This release converts a state-29 root that
+  the build which wrote it stopped cleanly. The ordinary start command does it;
+  no other program, environment or setting takes part. The start checks the
+  precondition on a private copy of the store, converts the copy once and runs
+  every start check on it. Every refusal precedes the first write (DL-433). A
+  refusal names the failed item, says the root is unchanged and names the
+  remedy. The one write checks that the real last snapshot row holds the bytes
+  the copy was converted from, then writes the copy's result; it derives
+  nothing again. It is one SQLite transaction, with the writer at busy_timeout=0.
+  The conversion reads the last snapshot, the clean_shutdown record at its seq
+  and the snapshot marker after it. It never replays an input that state 29
+  wrote (DL-424); reading that state's snapshot is not replay. Each job of the
+  snapshot's configuration takes the old frontier as its boundary, exclusive
+  when the old ticks list the job there. meta.cutover_seq holds the last seq
+  state 29 wrote, and meta.cutover_state holds 29. No row is deleted. The rows
+  at or below the cut stay as history and are never replayed. The offline
+  readers anchor at the latest snapshot when the cut is set. The archive steps
+  from layout 1 to layout 2. Its worker records one cut row per root and is the
+  only writer of the archive (DL-545). It stops when it is about to record the root's
+  cut and the archive already holds a record of the root above it, or when the root's
+  recorded cut differs from the live store's. It then writes no cut row and no batch
+  data; the open's layout step may already be committed. Records above a recorded,
+  matching cut are ordinary. A release that changes the state version ships the
+  conversion and a stored root the previous release wrote, as a test fixture.
+  THE REASON. The new release owns the upgrade; no old build takes part in it,
+  in any form. An upgrade keeps the journal. The upgrade is a step of the
+  engine's start, and it guards only against honest operator mistakes.
+  LIMITS. A root that was killed or timed out of its stop is refused; the
+  release that wrote it starts and stops it once. The engine makes no backup.
+  Engines that share one archive file upgrade together and go back together.
+  The archive holds one cut per root; the next state change adds a layout
+  step. A root the removed offline tool converted keeps open.watch_changes and
+  lacks the rows before its cut. Such roots exist only on development
+  machines, and this rule does not serve them.

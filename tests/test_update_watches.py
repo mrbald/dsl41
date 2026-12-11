@@ -16,6 +16,8 @@ writes it. Each `Engine._launch` is counted, and each line of `watch.jsonl` is o
 from __future__ import annotations
 
 import asyncio
+from contextlib import closing
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -30,6 +32,7 @@ from test_update_owned_processes import _crash, _observed, _stopping
 from test_update_settlement import SIGNALED, _close, _jil, _plan, _request
 
 from dsl41 import main_config as main
+from dsl41.canon import canonical_bytes, decode
 from dsl41.oracle_state import Event
 from dsl41.reload_update import Admitted
 from dsl41.runner import Engine
@@ -42,6 +45,7 @@ from dsl41.runner_adapters import (
 )
 from dsl41.runner_clock import VirtualClock
 from dsl41.runner_config import EngineSettings
+from dsl41.runner_journal import StoredStateRefused, decode_snapshot, open_reader
 from dsl41.runner_startup import resume_run, start_run
 from dsl41.runner_update import EngineUpdate, UpdateRequest
 
@@ -822,6 +826,43 @@ def test_a_watch_an_update_takes_up_while_the_engine_drains_is_left_to_the_resta
             ("outcome", "natural"),
             ("follow_up", "complete"),
         ]
+
+
+def test_a_snapshot_s_watch_change_is_read_and_written_while_its_watch_is_older(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DL-594: a snapshot's `open.watch_changes` maps a job to the seq of a `config applied`
+    that changed it. It is read when an open attempt of the job is older than that seq and the
+    seq is not above the snapshot's, else the snapshot is refused by name. It is written again
+    only while the job's open attempt is older than it."""
+    _Procs(monkeypatch)
+    launches = _launches(monkeypatch)
+    seen = asyncio.run(_drained_update(tmp_path, monkeypatch, "current", launches))
+    with closing(open_reader(tmp_path / "run")) as reader:
+        saved = reader.latest_snapshot()
+        assert saved is not None
+        [change] = [
+            seq
+            for seq, record in reader.read_kind("config", 0, saved.seq)
+            if "w" in record.payload.get("changed", [])
+        ]
+    raw = decode(saved.data)
+    assert isinstance(raw, dict)
+    raw["open"]["watch_changes"] = {"w": change}
+    read = decode_snapshot(saved.seq, canonical_bytes(raw), where="snapshot")
+    assert read.open.watch_changes == {"w": change}
+    assert read.open.to_payload()["watch_changes"] == {"w": change}
+    read.open.attempts[seen["w"]] = replace(read.open.attempts[seen["w"]], seq=change + 1)
+    assert "watch_changes" not in read.open.to_payload()
+    for malformed, reason in [
+        (None, "names no earlier open attempt"),
+        ({"w": True}, "names no earlier open attempt"),
+        ({"missing": change}, "names no earlier open attempt"),
+        ({"w": saved.seq + 1}, "lies beyond its sequence"),
+    ]:
+        raw["open"]["watch_changes"] = malformed
+        with pytest.raises(StoredStateRefused, match=reason):
+            decode_snapshot(saved.seq, canonical_bytes(raw), where="snapshot")
 
 
 def test_a_watch_an_update_closes_while_the_engine_drains_is_closed_once(

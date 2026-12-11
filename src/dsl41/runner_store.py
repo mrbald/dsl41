@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import bisect
 import dataclasses
+import hashlib
 import sqlite3
 import sys
 from collections.abc import Collection, Iterator, Mapping, Sequence
@@ -65,6 +66,25 @@ _CHUNK: Final[int] = 500
 
 #: How long a reader waits for a lock. The writer waits for none.
 _READER_WAIT_S: Final[float] = 5.0
+
+#: The meta rows of a store converted from the state before at a start (DL-601): the last seq
+#: that state wrote, and its state version. A store created by this release has neither.
+CUTOVER_SEQ: Final[str] = "cutover_seq"
+CUTOVER_STATE: Final[str] = "cutover_state"
+
+
+def uncovered_cut(meta: Mapping[str, str], seq: int | None) -> str | None:
+    """Why a store's records may not be folded from its latest snapshot, at `seq` or None, or
+    None when they may. A store converted from the state before (`meta.cutover_seq`) is read
+    from a snapshot at or above the cut's seq less one, the one the conversion wrote, so no
+    record at or below the cut is folded (DL-424, DL-601)."""
+    cut = meta.get(CUTOVER_SEQ)
+    if cut is None or (seq is not None and cut.isdecimal() and seq >= int(cut) - 1):
+        return None
+    return (
+        f"the store's snapshot does not cover its cut at seq {cut}, and the records at or below"
+        " the cut are never replayed. Restore a known-good copy of the root (DL-601)"
+    )
 
 
 class StoreError(Exception):
@@ -105,6 +125,20 @@ class Snapshot:
     seq: int
     state_version: int
     data: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class Cutover:
+    """A store's conversion from state `source` to state `target`, worked out once from its
+    last snapshot (DL-601): that snapshot's `seq`, the sha256 hex digest of the bytes it was
+    converted from, the converted bytes, and `cut`, the last seq state `source` wrote."""
+
+    seq: int
+    source_digest: str
+    data: bytes
+    cut: int
+    source: int
+    target: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -1515,6 +1549,40 @@ class SqliteStore:
                 )
             except sqlite3.IntegrityError as exc:
                 raise StoreError(f"snapshots: {exc}") from exc
+
+    def cut_over(self, cutover: Cutover) -> None:
+        """Write `cutover` in one transaction (DL-601): `meta.state_version` becomes its target,
+        `meta.cutover_seq` and `meta.cutover_state` name its cut and its source, and the last
+        snapshot row holds the converted bytes under the target. The store must still say the
+        source state, with the last snapshot and the last seq the conversion read, or
+        `StoreError` is raised and nothing is written. No row is deleted."""
+        with self._transaction():
+            last = self._db.execute(
+                "SELECT seq, data FROM snapshots ORDER BY seq DESC LIMIT 1"
+            ).fetchone()
+            if (
+                self._meta_value("state_version") != str(cutover.source)
+                or last is None
+                or int(last[0]) != cutover.seq
+                or hashlib.sha256(_blob(last[1], "the last snapshot data")).hexdigest()
+                != cutover.source_digest
+                or self.last_seq() != cutover.cut
+            ):
+                raise StoreError(
+                    f"{self._path} changed after it was inspected: not converted from state"
+                    f" {cutover.source}"
+                )
+            self._db.execute(
+                "UPDATE meta SET value = ? WHERE key = 'state_version'", (str(cutover.target),)
+            )
+            self._db.executemany(
+                "INSERT INTO meta(key, value) VALUES (?, ?)",
+                [(CUTOVER_SEQ, str(cutover.cut)), (CUTOVER_STATE, str(cutover.source))],
+            )
+            self._db.execute(
+                "UPDATE snapshots SET state_version = ?, data = ? WHERE seq = ?",
+                (cutover.target, cutover.data, cutover.seq),
+            )
 
     def prune_snapshots(self) -> None:
         with self._transaction():

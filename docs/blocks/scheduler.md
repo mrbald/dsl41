@@ -10,7 +10,8 @@ work in order (DL-591).
 
 A committed pending occurrence survives snapshot and replay. A valid exhausted
 calendar leaves its job dormant. `leader.lock` fences the single writer (DL-424).
-The v29 frontier and decided set are conversion inputs. V30 stores job boundaries
+The v29 frontier and decided set are read when the start converts a v29 root
+(DL-601). V30 stores job boundaries
 and the durable admission position.
 
 ## Interface

@@ -1479,7 +1479,9 @@ starting with non-empty state (DL-433):
 1. Hold `leader.lock`. Refuse foreign schema/state versions, a missing
    `root_id`, a store with no journal record, a different clock domain, an
    invalid launch configuration, or a missing interrupted-update plan before
-   writes or signals.
+   writes or signals. A cleanly stopped state-29 root is converted on a copy,
+   these checks run on the copy, and the conversion is the first write
+   (DL-601; protocol-evolution §4).
 
    A store with no journal record (the store's sequence high-water mark is 0)
    is a first start that did not finish: genesis commits the schema, the
@@ -2534,8 +2536,9 @@ its rule, with the entry or section that holds it.
   run-history surface (`autorep -r`, and the average-run-time notion
   behind its runtime alarms). A dossier question with a citation sweep in
   front of it [?] (DL-230).
-- **E23** — state-version changes require drain and a fresh root; no
-  snapshot migration is provided (DL-424; protocol-evolution §1).
+- **E23** — a release converts the previous state's cleanly stopped root at
+  its start, from that state's last snapshot; other state-version changes
+  require drain and a fresh root (DL-424, DL-601; protocol-evolution §4).
 - Inherited from the oracle: Q3 (SEM-32 arm-and-wait, DL-58; the Q3c
   box-arm-scope residue is oracle-side). Q4 retries remain unmodeled in
   play and rehearse (DL-485). The runner implements the

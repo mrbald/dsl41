@@ -838,8 +838,8 @@ def test_a_failed_inspection_close_leaves_a_restart_running(
     inspect = runner_startup._inspect_store
 
     @contextlib.contextmanager
-    def failing(path: Path) -> Any:
-        with inspect(path) as store:
+    def failing(path: Path, *args: Any) -> Any:
+        with inspect(path, *args) as store:
             yield store
         raise EngineError("test: the copy was not removed")
 

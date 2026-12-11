@@ -6,8 +6,8 @@ This page is not a block card. It gives each policy one paragraph: what it decid
 
 ## Scheduler frontier
 
-The [scheduler frontier](../glossary.md#scheduler-frontier) is read during v29
-conversion. In v30 the job's boundary and its pending token settle work, and an
+The [scheduler frontier](../glossary.md#scheduler-frontier) is read when the start
+converts a v29 root (DL-601). In v30 the job's boundary and its pending token settle work, and an
 admitted RESUME supplies the downtime floor (DL-591). The engine's durable
 admission position is separate. See the [scheduler card](scheduler.md).
 

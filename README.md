@@ -747,6 +747,9 @@ Runner:
   and resume (acquire, replay, end what carries the run root's cookie,
   reconcile the spool, dispatch the starts the previous engine decided and
   never launched).
+- `src/dsl41/runner_cutover.py`: the conversion of a cleanly stopped
+  state-29 store to state 30 at the engine's start, from its last snapshot
+  (DL-601).
 - `src/dsl41/runner_clock.py`: the Clock protocol, VirtualClock, RealClock,
   and EngineError.
 - `src/dsl41/runner_codes.py`: the stable codes of the control protocol's

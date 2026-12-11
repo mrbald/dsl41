@@ -54,10 +54,21 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Final
 
-from dsl41.runner_store import RawBatch, SqliteStore, covered_parts
+from dsl41.runner_store import (
+    CUTOVER_SEQ,
+    CUTOVER_STATE,
+    RawBatch,
+    SqliteStore,
+    covered_parts,
+)
 
-#: The layout this build writes and reads; a file with any other is refused by name.
+#: The layout this build writes and reads; a file with any other is refused by name, but for
+#: `PREVIOUS_LAYOUT`.
 ARCHIVE_LAYOUT: Final[str] = "dsl41-archive-content-2"
+
+#: The layout before `ARCHIVE_LAYOUT`, which has neither `archive_cutovers` nor `record_state`:
+#: the open creates both and steps the file's label to `ARCHIVE_LAYOUT` (DL-601).
+PREVIOUS_LAYOUT: Final[str] = "dsl41-archive-content-1"
 
 #: How long the shutdown waits for the worker to end.
 STOP_DEADLINE_S: Final[float] = 5.0
@@ -782,12 +793,15 @@ def _admitted(real: Path) -> bool:
 
 
 def _check_layout(db: sqlite3.Connection, path: Path) -> None:
-    """Refuse a file that is not new and not this layout, naming the layout it has, before
-    anything in it is changed. No step from another layout exists."""
+    """Refuse a file that is not new and not this layout or `PREVIOUS_LAYOUT`, naming the layout
+    it has, before anything in it is changed. The open steps a file of `PREVIOUS_LAYOUT` to this
+    layout (DL-601); no step from any other layout exists."""
     found: dict[str, str] = {}
     tables = {str(row[0]) for row in db.execute("SELECT name FROM sqlite_master")}
     if "meta" in tables:
         found = {str(k): str(v) for k, v in db.execute("SELECT key, value FROM meta")}
+    if found.get("layout") == PREVIOUS_LAYOUT:
+        return
     if found.get("layout") == ARCHIVE_LAYOUT:
         if {"archive_cutovers", "record_state"} <= tables:
             return
@@ -1000,6 +1014,11 @@ class Archive:
                     "INSERT OR IGNORE INTO meta(key, value) VALUES ('layout', ?)",
                     (ARCHIVE_LAYOUT,),
                 )
+                # the statements above have created what the layout before lacks (DL-601)
+                db.execute(
+                    "UPDATE meta SET value = ? WHERE key = 'layout' AND value = ?",
+                    (ARCHIVE_LAYOUT, PREVIOUS_LAYOUT),
+                )
                 db.execute("COMMIT")
             except BaseException:
                 if db.in_transaction:
@@ -1051,6 +1070,7 @@ class Archive:
         commit. A difference raises `ArchiveStopped`, and nothing of the image stays."""
 
         def write() -> None:
+            self._place_cutover()
             self._expect(image)
             self._write(image)
             self._compare(self._db, image, "inside the transaction")
@@ -1088,6 +1108,41 @@ class Archive:
                 f"the archive's {what} cannot be read as text, for root {self.root}; pruning stops"
             )
         return value
+
+    def _place_cutover(self) -> None:
+        """Insert the root's cutover row when the live store was converted from the state
+        before (its meta names `cutover_seq`, DL-601) and the archive has none for the root:
+        the records at or below the cut are that state's. The worker stops, writing nothing,
+        when the archive holds a record of the root above the cut, or a cutover row for the
+        root other than the live store's."""
+        if CUTOVER_SEQ not in self.meta:
+            return
+        cut = (self.meta[CUTOVER_STATE], self.meta["state_version"], int(self.meta[CUTOVER_SEQ]))
+        found = self._db.execute(
+            "SELECT source_state, target_state, last_source_seq FROM archive_cutovers"
+            " WHERE root_id = ?",
+            (self.root,),
+        ).fetchone()
+        if found is not None:
+            if tuple(found) != cut:
+                raise ArchiveStopped(
+                    f"root {self.root}: the archive's cutover {tuple(found)} is not the live"
+                    f" store's {cut}"
+                )
+            return
+        above = self._db.execute(
+            "SELECT seq FROM records WHERE root_id = ? AND seq > ? LIMIT 1", (self.root, cut[2])
+        ).fetchone()
+        if above is not None:
+            raise ArchiveStopped(
+                f"root {self.root}: the archive holds a record at seq {above[0]}, above the"
+                f" live store's cutover at seq {cut[2]}"
+            )
+        self._db.execute(
+            "INSERT INTO archive_cutovers(root_id, source_state, target_state, last_source_seq)"
+            " VALUES (?, ?, ?, ?)",
+            (self.root, *cut),
+        )
 
     def _expect(self, image: _Image) -> None:
         """Complete the expected image before the transaction's first write: the time each

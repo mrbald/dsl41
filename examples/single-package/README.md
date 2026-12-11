@@ -375,9 +375,9 @@ its original writer with `rpm -Uvh --oldpackage OLD.rpm`. This template's
 Check RUNNING and the saved statuses and holds. Arbitrary downgrades after the
 new engine has written state are not supported. Restore the complete stopped
 backup with its matching inputs and binary if compatibility requires it.
-Drain and snapshot do not convert state. For a quiet v29 root with a private
-root-local archive, follow the [guarded v30 conversion](../../docs/deploy.md#convert-a-quiet-v29-root-to-v30)
-(DL-594). Put its guarded service start in place before this template's
-`%posttrans` can start the new engine. For a deliberate fresh root, use the
+Drain and snapshot do not convert state. The start of a release with DL-601
+converts a cleanly stopped v29 root: this template's `%pre` stops the unit and
+its `%posttrans` starts it. See [Upgrade the engine](../../docs/deploy.md#upgrade-the-engine)
+for its precondition and the way back. For a deliberate fresh root, use the
 [explicit reset procedure](../../docs/deploy.md#upgrade-the-engine). That resets
 active state.

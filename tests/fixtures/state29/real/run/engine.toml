@@ -1,0 +1,4 @@
+grace_term_s = 10.0
+grace_kill_s = 5.0
+snapshot_interval_s = 300.0
+retention_days = 90
