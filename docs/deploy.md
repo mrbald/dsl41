@@ -655,6 +655,30 @@ The foreground run prints the same shutdown record to its terminal.
 Output and refusal handling: [run CLI](../src/dsl41/cli_run.py) and
 [shared CLI](../src/dsl41/cli_common.py).
 
+The engine writes one line for each step of its life, usually in this order (DL-602).
+Each line is for a person; no program should depend on its text.
+`engine up` and a drain's `engine stopped: RECORD` go to stdout. The other lines go
+to stderr, as does an `engine stopped: ...` line for a fault.
+
+1. `dsl41: engine starting: version V, run root P`, before the root is locked or read.
+2. `dsl41: run root converted from state 29 to state 30; the cut is seq N (DL-601)`,
+   only at the start that converts a state-29 root.
+3. `engine up; control socket: PATH`, when startup finishes.
+4. `dsl41: engine running: state S, catalog revision R, J jobs, new run`, or `restart`
+   in place of `new run`. It follows `engine up`; a start that fails before
+   `engine up` writes neither.
+5. `dsl41: catalog revision R applied: J jobs`, after each applied update.
+6. `dsl41: stop requested: STATE`, when the engine takes a stop request.
+7. `engine stopped: RECORD`, last.
+
+An update admitted before a stop request can be applied after it, so its line can
+follow the stop line.
+
+The archive adds a line when it steps its file to this release's layout, and one
+when it records a converted root's cut. Each names the file:
+`dsl41: archive PATH: layout OLD stepped to NEW (DL-601)` and
+`dsl41: archive PATH: recorded the cut of root ID at seq N (DL-601)`.
+
 On restart, startup stderr reports scheduled starts missed while the engine
 was down (DL-476):
 
@@ -1455,6 +1479,9 @@ to keep a way back. As root:
 A release with DL-601 converts a state-29 root to state 30 at that start.
 No other command is needed. The start keeps every journal row. It records
 the cut: the last record the old release wrote.
+Once the conversion commits, the start writes
+`dsl41: run root converted from state 29 to state 30; the cut is seq N (DL-601)`
+([Read the engine's output](#read-the-engines-output)).
 
 The start converts a state-29 root only after a clean stop by the release
 that wrote it. The stop finished: the engine was not killed and did not time

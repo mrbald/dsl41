@@ -363,6 +363,7 @@ def run(
         raise typer.Exit(refuse("legacy run requires --run-root"))
     from dsl41.runner_clock import EngineError
 
+    _say_starting(run_root)
     try:
         _check_genesis(run_root)
     except (OSError, EngineError) as exc:
@@ -457,6 +458,8 @@ def _run_main_config(path: Path, *, ui: bool) -> None:
         if isinstance(root_value, str) and os.path.isabs(root_value) and "\x00" not in root_value
         else None
     )
+    if root is not None:
+        _say_starting(root)
     try:
         code = _run_main_config_checked(path, ui=ui, hooks=hooks, raw=raw)
     except typer.Exit as exc:
@@ -891,6 +894,18 @@ def _say(line: str) -> None:
         typer.echo(line, err=True)
 
 
+def _say_starting(run_root: Path) -> None:
+    """The run's first line, where the root is first known and before it is locked or read:
+    the engine logs each event of its lifecycle once, for an operator. A line that cannot be
+    made is dropped and changes no exit code (DL-602)."""
+    from dsl41.runner_journal import best_effort_report
+
+    with contextlib.suppress(Exception):
+        from dsl41.ir import tool_version
+
+        best_effort_report(f"dsl41: engine starting: version {tool_version()}, run root {run_root}")
+
+
 def _refused(exc: BaseException | str) -> int:
     """`refuse`, whose line a broken stream cannot turn into another code (DL-581)."""
     with contextlib.suppress(Exception):
@@ -1248,7 +1263,8 @@ async def _serve(
     from dsl41.runner_clock import EngineError, RealClock
     from dsl41.runner_config import load_settings
 
-    from dsl41.runner_ledger import acquire_run_root
+    from dsl41.runner_journal import best_effort_report
+    from dsl41.runner_ledger import STATE_MACHINE_VERSION, acquire_run_root
     from dsl41.reload_plan import RereadRefused
 
     clock = RealClock()
@@ -1448,6 +1464,12 @@ async def _serve(
         return await _stop_and_judge(engine, server, _RunEnd(loop_task, None, None, done), held)
     held.running = True
     typer.echo(f"engine up; control socket: {server.path}")
+    # the engine logs each event of its lifecycle once, for an operator (DL-602)
+    best_effort_report(
+        f"dsl41: engine running: state {STATE_MACHINE_VERSION}, catalog revision"
+        f" {engine.config_rev}, {len(engine.oracle.catalog.jobs)} jobs,"
+        f" {'restart' if resume else 'new run'}"
+    )
     if resume and captured_estate is not None:
         from dsl41.main_config import pending_source_changes
         from dsl41.runner_config import Configuration

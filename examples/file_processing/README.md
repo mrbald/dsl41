@@ -535,7 +535,7 @@ kill -TERM "$(cat "$work/engine.pid")"
 <!-- exercise: engine-stopped repeat -->
 ```sh
 tail -n 2 "$work/engine.log"
-# engine up; control socket: …/control.sock
+# dsl41: stop requested: DRAINING
 # engine stopped: clean_shutdown
 ```
 

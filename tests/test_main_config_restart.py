@@ -19,6 +19,7 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
+from lifecycle_lines import without_lifecycle
 
 import dsl41.runner_stops
 from typer.testing import CliRunner
@@ -1381,7 +1382,7 @@ def test_k1_captured_compiler_changes_keep_applied_ir(
     result = CliRunner().invoke(app, ["run", "--config", str(path)])
     assert result.exit_code == 0, result.output
     assert seen == [1] and "engine up; control socket:" in result.output
-    assert result.stderr == (
+    assert without_lifecycle(result.stderr) == (
         "known-unsupported warn: 1 finding\n"
         f"files on disk (may differ from applied estate until update): dsl41 lint --config {path}\n"
     )

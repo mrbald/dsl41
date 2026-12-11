@@ -29409,3 +29409,18 @@ relitigate an entry; append a new one.
   step. A root the removed offline tool converted keeps open.watch_changes and
   lacks the rows before its cut. Such roots exist only on development
   machines, and this rule does not serve them.
+- DL-602 The engine logs its lifecycle
+  (2026-12-11; owner approval; cli_run.py, runner.py, runner_startup.py,
+  runner_update.py, runner_archive.py; docs: deploy)
+  THE RULE. The engine writes one line for each event that happens a fixed
+  number of times per engine life or per operator action. It writes nothing per
+  job, run, input or timer round. Each line starts `dsl41: ` and goes to stderr
+  through the one existing writer, best_effort_report; a broken stderr drops it
+  and changes no exit code. The events are: the start, before the root is
+  locked; a state-29 root's conversion, after it commits; the running state,
+  after `engine up`; an applied catalog revision; a stop request; the archive's
+  layout step; and the archive's record of a root's cut. The last two are
+  written after their transaction commits. The output the engine wrote before
+  is unchanged in text, stream and order.
+  THE REASON. An operator reads the engine's life from its journal without a
+  query. The lines are for people. No program depends on their text.

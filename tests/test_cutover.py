@@ -713,6 +713,34 @@ def test_a_state_29_root_starts_with_the_ordinary_run_command(
 
 
 @pytest.mark.usefixtures("cli_env")
+def test_a_converting_start_logs_its_lifecycle_once_each_in_order(
+    short_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """the run's lines on its two streams as a terminal shows them: the start, the conversion
+    after it commits, `engine up`, the running state, the stop request and the last line
+    (DL-602)."""
+    from lifecycle_lines import LIFECYCLE_PREFIXES
+
+    from dsl41.ir import tool_version
+
+    _root("real", short_root, monkeypatch)
+    _stop_once_serving(monkeypatch)
+    result = CliRunner().invoke(app, RUN)
+    assert result.exit_code == 0, result.output
+    kept = LIFECYCLE_PREFIXES + ("engine up; control socket: ", "engine stopped: ")
+    lines = [line for line in result.output.splitlines() if line.startswith(kept)]
+    assert lines == [
+        f"dsl41: engine starting: version {tool_version()}, run root run",
+        "dsl41: run root converted from state 29 to state 30; the cut is seq 5 (DL-601)",
+        f"engine up; control socket: {lines[2].removeprefix('engine up; control socket: ')}",
+        "dsl41: engine running: state 30, catalog revision 1, 1 jobs, restart",
+        "dsl41: stop requested: STOPPED",
+        "engine stopped: clean_shutdown",
+    ]
+    assert lines[2].endswith("control.sock")
+
+
+@pytest.mark.usefixtures("cli_env")
 def test_a_start_that_fails_after_the_conversion_leaves_a_state_30_root(
     short_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -752,14 +780,19 @@ def test_a_launch_estate_that_differs_refuses_a_state_29_root_unchanged(
     result = CliRunner().invoke(app, RUN)
     assert result.exit_code != 0 and "catalog hash mismatch" in result.output
     assert _files(run) == files
+    # the converted copy commits nothing, so the start logs no conversion (DL-602)
+    assert "dsl41: run root converted" not in result.output
 
 
 # ---------------------------------------------------------------- a state-30 root
 
 
-def test_a_state_30_root_starts_as_it_did(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_state_30_root_starts_as_it_did(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     """a root this release wrote is never converted: its start reads and writes what it did
-    with the conversion's selection taken out, and `meta` gains no key (DL-601)."""
+    with the conversion's selection taken out, `meta` gains no key (DL-601), and it logs no
+    conversion (DL-602)."""
     from genesis_harness import _close as _closed
     from genesis_harness import _genesis
     from genesis_harness import _resume as _resumed
@@ -783,6 +816,7 @@ def test_a_state_30_root_starts_as_it_did(tmp_path: Path, monkeypatch: pytest.Mo
     assert [(seq, kind) for seq, kind, _ in _journal(tmp_path / "with")] == [
         (seq, kind) for seq, kind, _ in _journal(tmp_path / "without")
     ]
+    assert "dsl41: run root converted" not in capsys.readouterr().err
 
 
 _C1 = "insert_job: a\njob_type: c\ncommand: x\n\ninsert_job: b\njob_type: c\ncommand: y\n"

@@ -821,6 +821,29 @@ def test_a_changed_job_gets_a_rebuilt_tick_and_an_unchanged_one_keeps_its_own(
     assert (after["moved"] - before["moved"]) % timedelta(days=1) == timedelta(hours=1)
 
 
+def test_an_applied_revision_is_logged_once_with_its_job_count(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """DL-602: the `config applied` record commits, then one line names the revision and the
+    number of jobs it runs."""
+    estate = Estate(tmp_path, _jil({"a": "true"}))
+    run_root = tmp_path / "run"
+
+    async def scenario() -> None:
+        engine = _start(run_root, estate)
+        loop = asyncio.ensure_future(engine.run_until_quiescent(datetime.max))
+        estate.write(_jil({"a": "true", "b": "true"}))
+        await _applied(await _update(engine, _plan(engine, estate)))
+        await _finish(engine, loop)
+
+    asyncio.run(scenario())
+    lines = capsys.readouterr().err.splitlines()
+    assert [line for line in lines if line.startswith("dsl41: catalog revision ")] == [
+        "dsl41: catalog revision 2 applied: 3 jobs"
+    ]
+    assert [c["event"] for c in _configs(run_root)] == ["applied", "intent", "applied"]
+
+
 def test_a_crash_between_intent_and_application_resumes_to_applied_before_any_dispatch(
     tmp_path: Path,
 ) -> None:

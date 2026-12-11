@@ -15,6 +15,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
+from lifecycle_lines import without_lifecycle
 from retention import prune
 from typer.testing import CliRunner
 
@@ -1391,7 +1392,7 @@ def test_missed_start_from_uses_normal_stop_after_idle_stretch(
         assert engine.journal.store.latest_snapshot() is not None
         await engine.shutdown()
         engine.journal.close()
-        assert capsys.readouterr().err == ""
+        assert without_lifecycle(capsys.readouterr().err) == ""
 
         resumed = await resume_run(
             catalog,
@@ -1503,7 +1504,7 @@ def test_missed_start_from_clamps_after_shutdown_during_startup(
         engine.journal.close()
 
     asyncio.run(resume(True))
-    assert capsys.readouterr().err == (
+    assert without_lifecycle(capsys.readouterr().err) == (
         "engine was down 2026-07-01T11:00:00 to 2026-07-01T13:00:00; "
         "1 scheduled start was missed and will not run late\n"
         "  catchup: 1 missed, last 2026-07-01T12:00:00\n"

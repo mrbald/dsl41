@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from lifecycle_lines import without_lifecycle
 from test_nightbank_example import SMALL, _launcher
 from typer.testing import CliRunner
 
@@ -346,7 +347,7 @@ def _refused_before_any_write(
     result = _invoke(*argv)
     assert result.exit_code == 2, result.output
     assert result.stdout == ""
-    assert result.stderr == sentence + "\n"
+    assert without_lifecycle(result.stderr) == sentence + "\n"
     assert sorted(str(path) for path in tmp_path.rglob("*")) == before
 
 

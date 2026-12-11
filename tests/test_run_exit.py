@@ -151,6 +151,35 @@ def test_a_late_failure_keeps_a_decided_code(
     acquire_run_root(short_root / "root").release()
 
 
+class _Broken:
+    """A standard error whose every write fails, as a closed pipe's does; it keeps what it
+    was given."""
+
+    def __init__(self) -> None:
+        self.tried: list[str] = []
+
+    def write(self, text: str) -> int:
+        self.tried.append(text)
+        raise BrokenPipeError("test: stderr is closed")
+
+    def flush(self) -> None:
+        raise BrokenPipeError("test: stderr is closed")
+
+
+def test_a_broken_stderr_drops_the_lifecycle_lines_and_keeps_the_code(
+    short_root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The running and stop lines are written where stderr is broken; a clean drain still exits
+    0, with its last line as before (DL-602)."""
+    broken = _Broken()
+    monkeypatch.setattr(sys, "stderr", broken)
+    assert _serve(monkeypatch, short_root / "root") == 0
+    tried = [text for text in broken.tried if text.startswith("dsl41: ")]
+    assert [text.split(":")[1] for text in tried] == [" engine running", " stop requested"]
+    assert capsys.readouterr().out.splitlines()[-1] == "engine stopped: clean_shutdown"
+    assert _events(short_root / "root")[-2:] == ["clean_shutdown", "snapshot"]
+
+
 @pytest.mark.parametrize("step", ["store_close", "unlock"])
 def test_a_failed_close_after_a_clean_stop_exits_0_with_one_line(
     short_root: Path,

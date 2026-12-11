@@ -855,13 +855,19 @@ async def _resume_under_lock(
     writer = SqliteStore(path)
     if converted:
         # DL-601: the first write converts the store, with what the inspection worked out
+        cut = converted[-1]
         try:
-            writer.cut_over(converted[-1])
+            writer.cut_over(cut)
         except BaseException as exc:
             writer.close()
             if isinstance(exc, StoreError):
                 raise EngineError(str(exc)) from exc
             raise
+        # the engine logs the conversion once, after it commits, for an operator (DL-602)
+        best_effort_report(
+            f"dsl41: run root converted from state {cut.source} to state {cut.target};"
+            f" the cut is seq {cut.cut} (DL-601)"
+        )
     journal.store = writer
     engine.decisions.fallback = _decision_lookup(journal.store)
     os.chmod(run_root, 0o700)

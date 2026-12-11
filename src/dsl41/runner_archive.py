@@ -490,7 +490,9 @@ class Report:
     `stopped` is the reason the archive stopped. `verified` is the seq range this round read
     back and found identical so far, from its first batch's first seq. `completed` says the whole round,
     expiry included, completed and verified, with `histories`, the count of the root's
-    histories the archive holds, and `last_seq`, the last seq of the newest list."""
+    histories the archive holds, and `last_seq`, the last seq of the newest list. `lines` are
+    what the loop writes on standard error for a change to the file the worker committed: the
+    engine logs it once, for an operator (DL-602)."""
 
     round: int
     stopped: str | None = None
@@ -498,6 +500,7 @@ class Report:
     completed: bool = False
     histories: int | None = None
     last_seq: int | None = None
+    lines: tuple[str, ...] = ()
 
 
 # ---- digests
@@ -971,7 +974,7 @@ class Archive:
             refused = _mode_refusal(self.real)
             if refused is not None:
                 raise ArchiveStopped(refused)
-            self._db = self._open(self.real, new)
+            self._db, self.stepped = self._open(self.real, new)
         except BaseException:
             os.close(self._lock_fd)
             raise
@@ -991,7 +994,8 @@ class Archive:
         return fd
 
     @staticmethod
-    def _open(path: Path, new: bool) -> sqlite3.Connection:
+    def _open(path: Path, new: bool) -> tuple[sqlite3.Connection, bool]:
+        """The connection, and whether the open stepped the file from `PREVIOUS_LAYOUT`."""
         db = sqlite3.connect(path, isolation_level=None, timeout=0)
         try:
             db.execute("PRAGMA busy_timeout=0")
@@ -1015,10 +1019,10 @@ class Archive:
                     (ARCHIVE_LAYOUT,),
                 )
                 # the statements above have created what the layout before lacks (DL-601)
-                db.execute(
+                stepped = db.execute(
                     "UPDATE meta SET value = ? WHERE key = 'layout' AND value = ?",
                     (ARCHIVE_LAYOUT, PREVIOUS_LAYOUT),
-                )
+                ).rowcount
                 db.execute("COMMIT")
             except BaseException:
                 if db.in_transaction:
@@ -1027,7 +1031,7 @@ class Archive:
         except BaseException:
             db.close()
             raise
-        return db
+        return db, stepped == 1
 
     def close(self) -> None:
         try:
@@ -1064,18 +1068,22 @@ class Archive:
 
     # ---- writing an image
 
-    def take(self, image: _Image) -> None:
+    def take(self, image: _Image) -> int | None:
         """The image's one transaction: complete the expected image from the archive as it
         is before any write, write, read it back by its keys, compare the two whole, and
-        commit. A difference raises `ArchiveStopped`, and nothing of the image stays."""
+        commit. A difference raises `ArchiveStopped`, and nothing of the image stays. Answers
+        the cut's seq when the transaction inserted the root's cutover row."""
+        placed: int | None = None
 
         def write() -> None:
-            self._place_cutover()
+            nonlocal placed
+            placed = self._place_cutover()
             self._expect(image)
             self._write(image)
             self._compare(self._db, image, "inside the transaction")
 
         self._transaction(write)
+        return placed
 
     def check(self, image: _Image) -> None:
         """After the commit, on a connection opened now: read the image back and
@@ -1109,14 +1117,14 @@ class Archive:
             )
         return value
 
-    def _place_cutover(self) -> None:
+    def _place_cutover(self) -> int | None:
         """Insert the root's cutover row when the live store was converted from the state
         before (its meta names `cutover_seq`, DL-601) and the archive has none for the root:
         the records at or below the cut are that state's. The worker stops, writing nothing,
         when the archive holds a record of the root above the cut, or a cutover row for the
-        root other than the live store's."""
+        root other than the live store's. Answers the cut's seq when it inserted the row."""
         if CUTOVER_SEQ not in self.meta:
-            return
+            return None
         cut = (self.meta[CUTOVER_STATE], self.meta["state_version"], int(self.meta[CUTOVER_SEQ]))
         found = self._db.execute(
             "SELECT source_state, target_state, last_source_seq FROM archive_cutovers"
@@ -1129,7 +1137,7 @@ class Archive:
                     f"root {self.root}: the archive's cutover {tuple(found)} is not the live"
                     f" store's {cut}"
                 )
-            return
+            return None
         above = self._db.execute(
             "SELECT seq FROM records WHERE root_id = ? AND seq > ? LIMIT 1", (self.root, cut[2])
         ).fetchone()
@@ -1143,6 +1151,7 @@ class Archive:
             " VALUES (?, ?, ?, ?)",
             (self.root, *cut),
         )
+        return cut[2]
 
     def _expect(self, image: _Image) -> None:
         """Complete the expected image before the transaction's first write: the time each
@@ -1614,6 +1623,17 @@ class ArchiveWorker:
             if self._store is None:
                 self._store = SqliteStore(self.live, read_only=True)
             archive = Archive(self.path, self._root, self._now)
+            if archive.stepped:
+                # the engine logs the file's step once, after it commits (DL-602)
+                self._post(
+                    Report(
+                        round,
+                        lines=(
+                            f"dsl41: archive {self.path}: layout {PREVIOUS_LAYOUT} stepped to"
+                            f" {ARCHIVE_LAYOUT} (DL-601)",
+                        ),
+                    )
+                )
             self._work(round, target, self._store, archive)
         except Exception as exc:  # noqa: BLE001 -- any failure stops the archive, not the engine
             stopped = (
@@ -1641,7 +1661,18 @@ class ArchiveWorker:
                 store.first_seq() if after is None else after, target, self._step, known
             )
             image = _image(batch, archive.meta, _stamp(self._now()))
-            archive.take(image)
+            placed = archive.take(image)
+            if placed is not None:
+                # the engine logs the root's cut row once, after it commits (DL-602)
+                self._post(
+                    Report(
+                        round,
+                        lines=(
+                            f"dsl41: archive {self.path}: recorded the cut of root"
+                            f" {archive.root} at seq {placed} (DL-601)",
+                        ),
+                    )
+                )
             # committed: read again on a connection opened now, and only that makes a report
             archive.check(image)
             self._configs = (archive.created(), {*known, *image.configs})

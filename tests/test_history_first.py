@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from lifecycle_lines import without_lifecycle
 from restart_sweep import refusal
 from test_archive import _take, _view
 from test_genesis_eligibility import invocation, running
@@ -86,7 +87,7 @@ def _named(result: subprocess.CompletedProcess[str], root: Path) -> None:
     (DL-553). Before the traceback no other line stands beside it, and no other `dsl41:
     ERROR:` line is anywhere."""
     diagnostic = f"dsl41: ERROR: {root / 'engine.db'}: {LINE}"
-    stderr = _err(result)
+    stderr = without_lifecycle(_err(result))
     lines = stderr.splitlines()
     traceback = next(
         at for at, line in enumerate(lines) if line.startswith(("╭", "Traceback"))

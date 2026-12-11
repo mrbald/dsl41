@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 from genesis_harness import C1_JIL, _catalog
+from lifecycle_lines import without_lifecycle
 from typer.testing import CliRunner
 
 from dsl41 import runner_startup
@@ -226,6 +227,88 @@ def test_main_config_restart_reports_only_positive_pending_count(short_root, mon
 
 
 @pytest.mark.usefixtures("cli_env")
+def test_main_config_start_logs_its_root_and_a_new_run_then_a_restart(short_root, monkeypatch):
+    """The first line names the configured root before it is read; the running line says
+    whether the store was new, once per start (DL-602)."""
+    from dsl41.ir import tool_version
+
+    estate = short_root / "estate.jil"
+    estate.write_text("insert_job: utility\njob_type: c\ncommand: true\nmachine: localhost\n")
+    config = short_root / "dsl41.toml"
+    config.write_text(
+        f'format_version = 1\n[engine]\nrun_root = "{short_root}/run"\n'
+        '[estate]\ninclude = ["estate.jil"]\n[lint]\nignore = ["L011"]\n'
+    )
+    _stop_once_serving(monkeypatch)
+    starting = f"dsl41: engine starting: version {tool_version()}, run root {short_root}/run"
+    for how in ("new run", "restart"):
+        result = CliRunner().invoke(app, ["run", "--config", str(config)])
+        assert result.exit_code == 0, result.output
+        lines = result.stderr.splitlines()
+        assert lines.count(starting) == 1 and lines[0] == starting
+        running = [line for line in lines if line.startswith("dsl41: engine running: ")]
+        assert running == [f"dsl41: engine running: state 30, catalog revision 1, 1 jobs, {how}"]
+
+
+def _one_job_config(short_root: Path, engine: str = "") -> Path:
+    (short_root / "estate.jil").write_text(
+        "insert_job: utility\njob_type: c\ncommand: true\nmachine: localhost\n"
+    )
+    config = short_root / "dsl41.toml"
+    config.write_text(
+        f'format_version = 1\n[engine]\nrun_root = "{short_root}/run"\n{engine}'
+        '[estate]\ninclude = ["estate.jil"]\n[lint]\nignore = ["L011"]\n'
+    )
+    return config
+
+
+@pytest.mark.usefixtures("cli_env")
+def test_main_config_refusal_of_a_host_setting_follows_the_first_line(short_root):
+    """The first line is written where the configured root is first known, so a refusal of a
+    host setting read after it has the line above it (DL-602)."""
+    from dsl41.ir import tool_version
+
+    config = _one_job_config(short_root, f'expired_dir = "{short_root}/run/expired"\n')
+    result = CliRunner().invoke(app, ["run", "--config", str(config)])
+    assert result.exit_code == 2, result.output
+    lines = result.stderr.splitlines()
+    assert (
+        lines[0] == f"dsl41: engine starting: version {tool_version()}, run root {short_root}/run"
+    )
+    assert "expired_dir must lie outside engine.run_root" in "\n".join(lines[1:])
+
+
+@pytest.mark.usefixtures("cli_env")
+def test_a_version_lookup_that_raises_drops_the_first_line_and_keeps_the_run(
+    short_root, monkeypatch
+):
+    """A line that cannot be made is dropped: the run starts, serves and stops as it does,
+    with its exit code (DL-602)."""
+    import sys
+
+    from dsl41 import ir
+
+    real = ir.tool_version
+
+    def raising() -> str:
+        if sys._getframe(1).f_code.co_name == "_say_starting":
+            raise RuntimeError("test: the version lookup fails")
+        return real()
+
+    monkeypatch.setattr(ir, "tool_version", raising)
+    config = _one_job_config(short_root)
+    _stop_once_serving(monkeypatch)
+    result = CliRunner().invoke(app, ["run", "--config", str(config)])
+    assert result.exit_code == 0, result.output
+    lines = result.stderr.splitlines()
+    assert not [line for line in lines if line.startswith("dsl41: engine starting: ")]
+    assert [line for line in lines if line.startswith("dsl41: engine running: ")] == [
+        "dsl41: engine running: state 30, catalog revision 1, 1 jobs, new run"
+    ]
+    assert result.stdout.splitlines()[-1] == "engine stopped: clean_shutdown"
+
+
+@pytest.mark.usefixtures("cli_env")
 def test_main_config_restart_logs_a_slow_pending_source_scan(short_root, monkeypatch, slow_reads):
     """DL-572: the restart's scan of the estate files for changes runs on the engine's loop,
     so a slow one is logged."""
@@ -284,7 +367,7 @@ def test_run_reports_missed_starts_on_stderr(
     _stop_once_serving(monkeypatch)
     result = CliRunner().invoke(app, ["run", str(estate), "--run-root", str(run_root)])
     assert result.exit_code == 0, result.output
-    assert result.stderr == (
+    assert without_lifecycle(result.stderr) == (
         "engine was down 2026-07-01T11:00:00 to 2026-07-01T12:05:00; "
         "1 scheduled start was missed and will not run late\n"
         "  daily: 1 missed, last 2026-07-01T12:00:00\n"

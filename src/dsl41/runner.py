@@ -110,6 +110,7 @@ oracle store between feeds, which is safe because feed() never yields.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import heapq
 import time
 import uuid
@@ -1014,6 +1015,10 @@ class Engine:
             )
             if self.lifecycle.state == "STOPPED":
                 self._drop_catch_up()
+            # the engine logs each stop request it takes once, for an operator; a line that
+            # cannot be made is dropped (DL-602)
+            with contextlib.suppress(Exception):
+                best_effort_report(f"dsl41: stop requested: {self.lifecycle.state}")
         else:
             self.lifecycle.abort_deadline()
         if pending.reply is not None and not pending.reply.done():
@@ -3038,6 +3043,10 @@ class Engine:
         below the live store's first seq as the loop reads it now: then no unverified row
         lies below its end. One that begins above it owes nothing and stops the archive. Only
         a completed round says the archive works again and carries its lineage."""
+        # a line states what the worker committed, so it is written whatever the round
+        # (DL-602)
+        for line in report.lines:
+            best_effort_report(line)
         if report.round != self._archive_round or self.draining:
             return
         if report.stopped is not None:

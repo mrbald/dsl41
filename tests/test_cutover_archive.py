@@ -141,6 +141,28 @@ def test_the_archive_of_a_converted_root_reads_each_record_in_its_state(
     assert set(held) <= set(_records(virtual))
 
 
+@pytest.mark.parametrize("case", ["absent", "behind the cut"])
+def test_the_worker_logs_the_layout_step_and_the_cut_once_after_they_commit(
+    virtual: Path, case: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """over two rounds: a file of the layout before is stepped once and a file this release
+    created is not; the root's cut row is recorded once (DL-602)."""
+    _CASES[case](virtual)
+    root = _meta(virtual)["root_id"]
+
+    async def scenario() -> None:
+        await _closed(await _upgraded())
+
+    _run(scenario)
+    lines = [line for line in capsys.readouterr().err.splitlines() if "dsl41: archive " in line]
+    step = (
+        f"dsl41: archive run/archive.db: layout {PREVIOUS_LAYOUT} stepped to {ARCHIVE_LAYOUT}"
+        " (DL-601)"
+    )
+    cut = f"dsl41: archive run/archive.db: recorded the cut of root {root} at seq {CUT} (DL-601)"
+    assert lines == ([step] if case == "behind the cut" else []) + [cut]
+
+
 def _stopped_without_writing(run: Path, reason: str) -> None:
     """The worker's first round stops with `reason`; the file holds no cut row and nothing
     of the batch; its layout step may have been committed."""
@@ -225,9 +247,12 @@ def test_an_archive_whose_root_row_disagrees_with_its_cut_stops_the_worker(
     assert _records(virtual) == before
 
 
-def test_a_root_of_this_release_takes_the_layout_step_and_no_cut(tmp_path: Path) -> None:
+def test_a_root_of_this_release_takes_the_layout_step_and_no_cut(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     """a root this release created, with an archive in the layout before: the file is
-    stepped, no cut row is written, and the rounds copy and prune as they do (DL-601)."""
+    stepped, no cut row is written, and the rounds copy and prune as they do (DL-601). The
+    step is logged and no cut is (DL-602)."""
     from test_archive import T0, _start
     from test_archive import _resume as _resumed
 
@@ -257,7 +282,12 @@ def test_a_root_of_this_release_takes_the_layout_step_and_no_cut(tmp_path: Path)
         assert _store(engine).first_seq() > 1
         await _closed(engine)
 
+    capsys.readouterr()
     _run(resumed)
+    assert [line for line in capsys.readouterr().err.splitlines() if "dsl41: archive " in line] == [
+        f"dsl41: archive {run / 'archive.db'}: layout {PREVIOUS_LAYOUT} stepped to"
+        f" {ARCHIVE_LAYOUT} (DL-601)"
+    ]
     assert "cutover_seq" not in _meta(run)
     with closing(_archive(run)) as db:
         assert _stepped(db)

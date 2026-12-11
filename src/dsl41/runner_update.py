@@ -828,6 +828,11 @@ class EngineUpdate:
             last = journal.append(
                 intent, applied, *discharged, transitions=[mark], produced_by=1, config=row
             )
+        # the engine logs each applied revision once, after its record commits (DL-602)
+        best_effort_report(
+            f"dsl41: catalog revision {application.rev} applied:"
+            f" {len(engine.oracle.catalog.jobs)} jobs"
+        )
         for fault in engine.oracle.schedule_calculations.faults:
             best_effort_report(fault.alert())
         # what a watch's take-up reads: the jobs this committed record names changed (DL-566)

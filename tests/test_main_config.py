@@ -15,6 +15,7 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
+from lifecycle_lines import without_lifecycle
 from typer.testing import CliRunner
 
 from dsl41 import main_config as main
@@ -719,7 +720,7 @@ def test_finding_shaped_input_text_is_verbatim_at_start_and_reread(
     start = CliRunner().invoke(app, ["run", "--config", str(path)])
     assert start.exit_code == (0 if input_kind == "glob" else 2), start.output
     footer = ["preflight: refusing to run (runner-design ss8)"] if input_kind == "machine" else []
-    assert start.stderr.splitlines() == [policy.describe(), expected, *footer]
+    assert without_lifecycle(start.stderr).splitlines() == [policy.describe(), expected, *footer]
     view = reread_worker.preview(candidate, live_of(candidate))
     assert (
         reread_command(
@@ -961,7 +962,7 @@ def test_known_unsupported_start_journals_full_order(short_root, ignored):
     if not ignored:
         expected += "known-unsupported warn: 1 finding\n"
     expected += f"full list: dsl41 lint --config {shlex.quote(str(path))}\n"
-    assert errors.read_text() == expected
+    assert without_lifecycle(errors.read_text()) == expected
     cycle = (
         "cycle in the AND-success skeleton (A -> B -> A): legal AutoSys"
         " (edge-triggered re-runs, DL-13/L010); `plan` is disabled for this estate"
@@ -1079,7 +1080,7 @@ def test_known_unsupported_restart_reports_without_refusal(short_root, ignored):
             f"files on disk (may differ from applied estate until update): dsl41 lint --config {path}\n"
         )
     )
-    assert errors.read_text() == (
+    assert without_lifecycle(errors.read_text()) == (
         stderr + f"1 pending source changes; run dsl41 reread -S {root / 'control.sock'}\n"
     )
     assert "job A: group:" not in output
