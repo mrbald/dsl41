@@ -526,7 +526,7 @@ This file is generated from the decision log; regenerate it with `uv run python 
 | DL-522 | An update is atomic across the jobs it names | [docs/operations.md](operations.md), [docs/runner-design.md](runner-design.md) |
 | DL-523 | A process report takes effect in the turn it arrives | [docs/runner-design.md](runner-design.md) |
 | DL-524 | An attempt that ends as its stop sequence finishes still gets its survivor reading |  |
-| DL-525 | An update stops every process the engine owns for a job it names, whatever the row says | [docs/blocks/update.md](blocks/update.md), [docs/operations.md](operations.md) |
+| DL-525 | An update stops every process the engine owns for a job it names, whatever the row says | [docs/blocks/update.md](blocks/update.md), [docs/deploy.md](deploy.md), [docs/operations.md](operations.md) |
 | DL-526 | A file watch an update holds or has stopped is not launched while the update waits | [docs/blocks/fw-observation.md](blocks/fw-observation.md), [docs/blocks/update.md](blocks/update.md), [docs/runner-design.md](runner-design.md) |
 | DL-527 | While an update waits, no job it names is launched, unchanged box members included | [docs/blocks/update.md](blocks/update.md), [docs/operations.md](operations.md) |
 | DL-528 | The job row's `held` field says nothing about a start that waits | [docs/control-protocol.md](control-protocol.md), [docs/runner-design.md](runner-design.md) |

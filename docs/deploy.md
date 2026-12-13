@@ -1329,28 +1329,39 @@ A 1 MiB byte budget bounds the whole difference field; omitted differences
 are counted as `N more differences not shown`. The `read from:` line is capped
 at 240 characters and marks a cut.
 The footer names the staged read when the shared candidate check passes, the
-files differ from the running estate, and the engine is neither draining nor
-stopping an update. It offers `update NAME` then, except under a forecast
+files differ from the running estate, the revision read is still current
+and the engine is neither draining nor stopping jobs for an update. It offers `update NAME` then, except under a forecast
 `tree_active` refusal: the read is staged and named, and no apply command is
-printed until the named jobs are quiet. Otherwise it says nothing is staged and
+printed for that preview. Otherwise it says nothing is staged and
 explains the refusal while retaining the passive difference.
 When update is allowed, source-only edits say that update still applies the estate files. A header
 saying no job, setting or estate file changed reports those comparisons;
 only update's `unchanged` answer proves no application (DL-478).
 Update prints `stop requested for N running jobs: NAMES` for a nonempty
-stop set, whether pending or applied. An empty set adds no stop line.
+stop set, whether pending or applied. It lists up to three names and counts
+the rest. An empty set adds no stop line.
 Per-job outcome lines come from the application answer. The answer does not
 report box outcomes; use the box rules below.
 Its applied and unchanged lines both name the catalog revision and hash.
 
-Reread only reports current launch-config and glob inputs: added, changed,
-removed and unchanged jobs, findings, and what update would stop, rerun, hold
-or remove. A running box does not refuse a preview; when the update would be
-refused `tree_active`, reread prints one line that names the jobs in the way.
-A job the update retypes is shown as replaced by a new job of its name.
-Broken input explains why no diff is available. Exit 0 means no running stop
-and no forecast `tree_active` refusal, 1 means running stops or that refusal,
-and 2 means no diff or failure to reach the engine. A finding that would make
+The CLI reads the launch config and its glob inputs. It shows added,
+changed, removed and unchanged jobs, findings and the expected effects.
+A retyped job appears as a replacement. A running box does not prevent a
+preview. For a forecast `tree_active` refusal, focused output lists up to
+three names and counts the rest. Use `dsl41 reread --style neutral` to see
+all the names. That command reads the files again.
+
+**Exit 0 does not guarantee a stop-free update.** The preview lists
+changed and removed non-box jobs whose rows are STARTING or RUNNING.
+At admission the engine also stops processes it still owns for those
+changed or removed jobs. For example, a command can keep running after
+someone sets its row to INACTIVE. The preview can omit that command and
+the update can stop it (DL-525).
+
+Exit 0 means the preview lists no stops and forecasts no `tree_active`
+refusal. Exit 1 means it lists stops or forecasts that refusal.
+Exit 2 means no diff is available or the engine could not be reached.
+A finding that would make
 update refuse at its preparation (a blocking lint finding, changed host launch
 settings, a preflight error) is printed as `update would refuse: ...` and does
 not change the exit status; reread then forecasts no `tree_active`, since
@@ -1372,8 +1383,9 @@ members the update changes counts as any member of that box (DL-533, DL-559).
 Status in the CLI and TUI annotates changed and removed jobs with the staged
 read's forecast. It describes the time of the read. The staged read is held only
 in engine memory: the next `reread` replaces it, with its own read or with
-nothing, and an applied update and an engine restart drop it. A refused update
-keeps it. `query status --json` shows it as `staged_read`, with whether the files
+nothing, and an applied update and an engine restart drop it. A refused named
+application keeps the read. `update --reread` clears it when preparation
+from disk begins, even if that preparation fails. `query status --json` shows it as `staged_read`, with whether the files
 on disk have changed since the read (DL-569).
 
 `update NAME` applies the read, checked again against the engine's state when it
@@ -1392,9 +1404,13 @@ same-ID check command. With `--wait`, exit 0 means applied or unchanged and
 1 means still pending. Exit 2 means
 refusal/failure. No token or stop-consent argument is used.
 
-Affected ordinary jobs stop through TERM, grace and KILL. A retained idempotent
-job gets another attempt of the same run under the new definition; a marked
-job is held; a removed job gets no replacement (DL-424, DL-432).
+The wrapper stops affected commands with TERM, a grace period and KILL.
+A removed job or an interrupted attempt outside the current live run gets
+no replacement. For a retained live run interrupted by the update, the
+engine holds a marked job or one at the attempt limit. Otherwise it starts
+another attempt of the same run under the new definition, unless a schedule
+halt requires completion instead. A natural exit follows the ordinary
+result and retry rules (DL-424, DL-432, DL-525).
 An update never restarts a box (DL-559). An update that changes box
 membership (a job added, removed, moved to another box or retyped that is a
 box or sits in one) is applied only when it stops nothing and every job of the
@@ -1402,8 +1418,9 @@ touched box trees is quiet: not QUE_WAIT, STARTING or RUNNING, and with no
 process left. The touched trees are the outermost box or job holding each of
 those jobs, before and after the edit, with everything in them. Otherwise update prints
 `update: refused tree_active: NAMES` and exits 2; nothing is written. To apply
-such a change to a busy tree, stop the named jobs (or wait for them), run
-update, then start the box again. One busy job refuses the whole update. A job
+such a change, wait for the jobs to clear or stop them in a safe window.
+If the approved read is still staged, apply it with `dsl41 update NAME --wait`.
+Start a retained box again only if it should run. One busy job refuses the whole update. A job
 outside every box is added, removed or retyped as before, with its stop.
 
 A file watch the update changes starts watching again. Its run goes on, but what it saw
@@ -1709,18 +1726,23 @@ This variant follows the same [engine and client rollout rule](#upgrade-the-engi
 
    Restart keeps the applied revision. The TUI's banner says `FILES CHANGED on disk,
    not read`. Review the preview's findings and affected jobs before applying it. Then
-   apply the read it staged, with the `NAME` it printed:
+   check that the read was staged and the jobs are ready. Even exit 0 can
+   [omit a process the update stops](#reload-a-changed-estate).
+   To apply the approved read, substitute the printed `NAME`.
 
    ```sh
    sudo -u dsl41 ENGINE update NAME --wait \
      --socket /srv/dsl41/runs/nightbank/control.sock
    ```
 
-   In the TUI, `u` opens the update pane, which reads the files as reread does and shows
-   the read, the jobs applying it would stop now, the changes and the findings. `a` and
-   then `y` apply the read the pane shows, as `update NAME` does; the console line says
-   what was applied and stopped, or the refusal. `a` is not offered once the status names
-   another read or the TUI is disconnected; `r` reads again. The confirmation takes only
+   In the TUI, `u` opens the update pane. It previews the staged read if the
+   latest status names one and reports no disk changes since that read.
+   Otherwise it reads the files. Use `r` to read the files again. Review
+   the changes, findings and forecast stops. When offered, `a` then `y`
+   applies the displayed read as `update NAME` does. The engine checks
+   current state again. The console reports application, pending work or
+   refusal. A blocked preview, a forecast refusal, a different read in
+   status or a disconnected TUI prevents confirmation. The confirmation takes only
    keys made after it opened, so keys typed before `a` do not answer it; a `y` typed after
    `a` does, even before the dialog reaches a slow screen. If the connection drops after the
    request was sent, the line names the request id. In the terminal it also names the
@@ -1934,8 +1956,8 @@ After startup a synchronous source scan reports
 That count measures source drift, not compiler behavior. After a compiler
 fix, restart keeps the applied IR. The next `reread` lists jobs whose lowered
 definitions change, even if their sources did not change. `update` applies those
-definitions, stopping and rerunning affected running jobs; non-idempotent jobs
-follow the existing hold rule (DL-468). An interrupted update still uses its
+definitions under the [usual stop, replacement and hold rules](#reload-a-changed-estate)
+(DL-468). An interrupted update still uses its
 captured plan; if the new binary rejects that candidate or changes its recorded
 job diff, restart refuses before writes or signals. The drift refusal says:
 "Finish the update using the binary that began it, then upgrade."
