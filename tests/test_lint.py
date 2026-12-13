@@ -13,6 +13,7 @@ so every "whole corpus" lint pass here uses the same set test_ir.py lowers.
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from datetime import date
 from pathlib import Path
@@ -1579,10 +1580,18 @@ def test_l023_cli_refuses_an_unresolvable_base_zone(tmp_path: Path) -> None:
     assert result.exit_code == 2
 
 
-def test_l023_cli_timezone_map_help_says_what_it_is_for() -> None:
+@pytest.mark.usefixtures("cli_env")
+@pytest.mark.parametrize("width", ["80", "200"])
+def test_l023_cli_timezone_map_help_says_what_it_is_for(
+    monkeypatch: pytest.MonkeyPatch, width: str
+) -> None:
+    monkeypatch.setenv("COLUMNS", width)
     result = runner.invoke(app, ["lint", "--help"])
-    assert "Used only by L023" in result.stdout.replace("\n", " ")
-    assert "without a warning" in " ".join(result.stdout.split()).replace("│", "")
+    assert result.exit_code == 0
+    plain = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", result.stdout)
+    text = " ".join(re.sub(r"[\u2500-\u257f]", " ", plain).split())
+    assert "Used only by L023" in text
+    assert "without a warning" in text
 
 
 # ---------------------------- 14. L024 and L025, the idempotence sidecar (DL-424)
