@@ -158,8 +158,13 @@ are the expensive context items -- budget for them, not for diff reads.
 
 1. Run the merge train with `TRAIN_RECORDS=/absolute/outside/path python
    scripts/merge_train.py`; keep `queue.json`, PR bodies and the write journal
-   outside every checkout. Keep one open PR: the tip. Other branches wait
-   without a PR or rebasing. When a branch reaches the tip, the train rebases
+   outside every checkout. Only the tip has a pull request. Waiting branches
+   stay local and do not rebase. The train checks the server policy before
+   local gates and again before landing (DL-603). It reads the classic
+   protection API for strict checks, enforcement for admins and the eight
+   GitHub Actions bindings in `scripts/merge_train.py`. A ruleset alone
+   cannot prove these settings to the train. A missing or mismatched binding
+   stops the train. For a local tip, the train rebases
    it if conflict-free (DL-442). It carries acceptance only with proof that
    the whole accepted commit range is equivalent, then reruns gates and CI.
    Unproved equivalence pauses for acceptance of the new head.
@@ -172,22 +177,26 @@ are the expensive context items -- budget for them, not for diff reads.
    failed read of GitHub or the remote runs again, three attempts in all; a
    write runs once (DL-515). Announce parallel work before it starts and list
    it in train order.
-   On `atomic-base-guard-unavailable`, restore strict required-status-check
-   protection and `enforce_admins` before restarting. On `rebase-conflict`,
-   send the recorded commands to the implementer under rule 7.
-   On `rebase-review-required`, obtain acceptance and copy the candidate head
-   and base from `state.json` into `queue.json`. On `integration-review-required`,
-   record the resolved worktree's reviewed head and base in `queue.json`, with
-   `integration_reviewed_commit` for that head, then restart with `--recover`.
-   `implementer-push-required` needs rule 5's publication first. Recovery accepts
-   only that reviewed remote head. `rebase-ancestry-unproven` requires correcting
-   the reviewed base or head and its review receipt before retrying.
+   On `atomic-base-guard-unavailable`, report the missing protection to the
+   owner. The owner controls the settings. Never remove a safeguard to land.
+   On `check-unverified`, `check-runs-incomplete` or `checks-changed`, inspect
+   the PR check runs and the producer on its exact commit. After resolving
+   the cause, run the train again to obtain fresh evidence.
+   On `rebase-conflict`, send the recorded commands to the implementer as
+   in rule 7. On `rebase-review-required`, obtain acceptance and copy the
+   candidate head and base from `state.json` into `queue.json`.
+   On `integration-review-required`, obtain independent review of the
+   resolved local commit against its base. Set `accepted_commit` and
+   `accepted_base` in the entry and set `integration_reviewed_commit` to
+   that head. Restart normally. Leave publication to the train.
+   `rebase-ancestry-unproven` requires correcting the reviewed base or head
+   and its review receipt before retrying.
    To withdraw a pending conflict, remove its entry from `queue.json` while the
    train is stopped; restart to clear its local journal state. If merely reordered,
    `pending-conflict-not-tip` requires restoring it to the tip or withdrawing it.
    Other refusals retain evidence in `state.json` and `log.jsonl`.
    After an uncertain write, inspect remote state and use `--recover` only
-   when the recorded old ref, absent PR, or a main without the tested head and
+   when an absent new ref, absent PR, or a main without the tested head and
    a still-open PR proves no delivery.
 2. One branch, one worktree, one writing agent per slice. Create worktrees
    with `scripts/worktree.sh BRANCH`. Edit the decision log and the todo on
@@ -204,11 +213,35 @@ are the expensive context items -- budget for them, not for diff reads.
    `docs/agent-workflow.md` that no hook ran over the whole tree, under the
    session rules of [Verify a change](../agent-workflow.md#verify-a-change),
    and hands in the path of the gate log.
-5. The implementer publishes a conflict-resolved tip only with both lease flags:
-   `git push --force-with-lease --force-if-includes origin BRANCH`. If only
-   the forced update is blocked, push as `BRANCH-v2`, close the old PR, open
-   its replacement. The train pins its lease to the recorded remote head;
-   `remote-head-changed` requires inspection before resuming. Never force-push main.
+5. Publish once per branch (DL-603). Use an unused name. The train reuses
+   an exact remote match. Investigate `remote-head-changed` or
+   `remote-head-stale` before taking any action. Never force a push.
+   On `already-on-base`, verify prior delivery and the PR merge SHA before
+   retiring the entry. Do not create a successor for landed work.
+   On `successor-required`, preserve the stale published tip and its worktree.
+   Use these steps for a successor.
+
+   1. Stop the train. Reconcile any pending write under rule 1 first. If the
+      old head landed, finish its recovery. Otherwise save the queue, old
+      PR number, full head and base, remote identity and review evidence.
+   2. Create a new local branch on the latest main. Apply the original
+      range there. Resolve conflicts as in rule 7. Get independent acceptance
+      for the exact replacement and integration review for any conflict.
+   3. Recheck the old PR's identity and head. Close the superseded PR and
+      verify it reads CLOSED with that head. If closure is uncertain, read
+      it again before doing anything else. Keep the unmerged branch.
+   4. With no outstanding intent, archive the old records read-only. Stop
+      any automation using them. Use a fresh records directory with the
+      same Git common directory, remote and GitHub repository. Put the new
+      entry first and copy the waiting entries in order. Link both records
+      in the handoff. Never rename an entry in an active journal.
+   5. If there was a PR, include `"supersedes": {"number": 123, "branch":
+      "old", "head": "FULL_OLD_SHA"}` in the new entry with its actual values.
+      The train checks closure and branch identity. On
+      `predecessor-unverified`, hold both branches and investigate. With no
+      prior PR, omit this field. Restart normally with the new directory.
+      List unmerged superseded branches and their heads for the owner's
+      deletion decision. Closing a PR does not approve a branch deletion.
 6. Remove worktrees with `wt remove --discard-ignored`. The deletes that need
    the owner's yes are in the shared contract's "Shared work safeguards".
 7. On `rebase-conflict`, the train aborts and restores the old head. The implementer
@@ -220,8 +253,8 @@ are the expensive context items -- budget for them, not for diff reads.
    `git diff --check` and, for Markdown, `uv run pytest -q
    tests/test_docs_hygiene.py`. Stage explicit paths after both pass. Run
    `git diff --cached --check` before each `git rebase --continue`. After the
-   rebase finishes, publish under rule 5 and obtain integration-delta review
-   before resuming under rule 1. Never edit `state.json` to adopt a remote head.
+   rebase finishes, keep the result local and obtain integration-delta
+   review before resuming under rule 1. Never edit `state.json` to adopt a remote head.
 8. Read the failed CI step and retain its evidence. The change's implementer writes
    the diagnosis of an infrastructure transient; the operator then reruns once:
    `gh run rerun ID --failed`. Bring an unexplained failure to the owner. Trace a reported pre-existing failure to its first

@@ -1254,9 +1254,10 @@ gh pr create --base main --fill
 When every check on the pull request is green, fast-forward `main` to that
 commit. The commit keeps its hash, so the tag points at the commit the
 checks ran on. The chain stops at the first command that fails. If `main`
-moved meanwhile, the second one fails: rebase the branch onto
-`origin/main`, push it with `--force-with-lease` and wait for the checks
-again.
+moved meanwhile, stop. Keep the published head and follow the
+[successor procedure](docs/agents/coordination.md#workflow-rules) in rule 5.
+Use the replacement branch name in the remaining steps only after its own
+review and checks pass (DL-603).
 
 ```sh
 git fetch origin &&

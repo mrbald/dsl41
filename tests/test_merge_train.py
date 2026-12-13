@@ -23,7 +23,16 @@ GIT_ROUTING = (
     "GIT_PREFIX",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
 )
-JOBS = ["classify", "docs", "test (3.12)", "test (3.13)", "goldens", "coverage", "explore-page"]
+JOBS = [
+    "gitleaks",
+    "classify",
+    "docs",
+    "test (3.12)",
+    "test (3.13)",
+    "goldens",
+    "coverage",
+    "explore-page",
+]
 
 
 def clean_env() -> dict[str, str]:
@@ -122,6 +131,8 @@ if tool == 'notify':
     sys.exit(9)
 if tool == 'git':
     landing = args[0] == 'push' and args[-1].endswith(':refs/heads/trunk')
+    if args[0] == 'push':
+        assert args == ['push','upstream',args[-1]] and not args[-1].startswith('+'),args
     if landing:
         assert args == ['push', 'upstream', args[-1]] and not args[-1].startswith('+'), args
         if cfg.get('advance_at_push'):
@@ -192,13 +203,29 @@ if tool == 'uv':
         print(cfg.get('classification', 'code=false' if cfg['docs'] else 'code=true'))
     sys.exit(0)
 if tool != 'gh': sys.exit(91)
-protection = cfg.get('protection', dict(required_status_checks=dict(strict=True),
-                                     enforce_admins=dict(enabled=True)))
 if args[0] == 'api':
-    assert args == ['api', '--hostname', 'example.invalid',
-                    'repos/fixture/project/branches/trunk/protection']
-    if cfg.get('protection_failure'): sys.exit(9)
-    print(json.dumps(protection))
+    assert args[:3] == ['api', '--hostname', 'example.invalid']
+    api = args[3].removeprefix('repos/fixture/project/')
+    if api == 'branches/trunk/protection':
+        if cfg.get('protection_failure'): sys.exit(9)
+        protection = cfg.get('protection', dict(
+            required_status_checks=dict(strict=True, contexts=cfg['jobs'],
+                checks=[dict(context=n,app_id=15368) for n in cfg['jobs']]),
+            enforce_admins=dict(enabled=True)))
+        if cfg.get('late_failure') and cfg.get('views'):
+            protection['required_status_checks']['strict'] = False
+        print(json.dumps(protection))
+    elif api.startswith('commits/'):
+        head=api.split('/')[1]
+        assert api == f'commits/{head}/check-runs?filter=all&per_page=100'
+        rows=cfg['reported']
+        if cfg.get('wrong_app'): rows[0]['app']['id']=1
+        if cfg.get('wrong_commit'): rows[0]['head_sha']='a'*40
+        print(json.dumps(dict(check_runs=rows, total_count=len(rows)+int(cfg.get('partial',False)))))
+    else:
+        assert api=='actions/runs/42',api
+        print(json.dumps(dict(id=42,event=cfg.get('event','pull_request'),
+            head_sha=cfg['reported'][0]['head_sha'],head_branch=cfg['reported_branch'])))
     sys.exit(0)
 if args[:2] == ['repo', 'view']:
     assert args[2] == 'example.invalid/fixture/project'
@@ -219,6 +246,9 @@ elif args[:2] == ['pr', 'list']:
         rows = [dict(number=p['number'], headRefOid=p['head'], state=p['state']) for p in prs if p['branch'] == branch]
     print(json.dumps(rows))
 elif args[:2] == ['pr', 'view']:
+    if 'prior' in cfg and int(args[2])==cfg['prior']['number']:
+        print(json.dumps(cfg['prior']))
+        sys.exit(0)
     cfg['views'] = cfg.get('views', 0) + 1
     if cfg.get('advance_on_view') == cfg['views']:
         cmd('--git-dir', cfg['bare'], 'update-ref', 'refs/heads/trunk', cfg['advanced_base'])
@@ -240,6 +270,15 @@ elif args[:2] == ['pr', 'view']:
     if cfg.get('check_sequence'):
         checks = cfg['check_sequence'].pop(0); save()
     base = cmd('--git-dir', cfg['bare'], 'rev-parse', 'refs/heads/trunk').strip()
+    cfg['reported_branch']=p['branch']
+    cfg['reported']=[]
+    for job_id,c in enumerate(checks,1):
+        if cfg.get('rerun') and cfg['views']>=3:job_id+=100
+        c['detailsUrl']=f"https://example.invalid/fixture/project/actions/runs/42/job/{job_id}"
+        cfg['reported'].append(dict(id=job_id,name=c['name'],app=dict(id=15368),
+             head_sha=p['head'],status=c['status'].lower(),conclusion=c['conclusion'].lower(),
+             details_url=c['detailsUrl']))
+    save()
     row = dict(number=number, headRefName=cfg.get('view_branch', p['branch']), baseRefName='trunk', baseRefOid=base,
                headRefOid=p['head'], state=p['state'], isCrossRepository=False,
                isDraft=False, reviewDecision=cfg.get('review', ''), statusCheckRollup=checks,
@@ -721,12 +760,17 @@ def test_todo_mixed_with_code_cannot_explain_a_skip(train: Fixture) -> None:
     assert any(c[:3] == ["uv", "run", "pytest"] and "-n" in c for c in train.calls())
 
 
-@pytest.mark.parametrize("name", ["classify", "docs"])
+@pytest.mark.parametrize("name", ["classify", "docs", "gitleaks"])
 def test_docs_gate_itself_cannot_skip(train: Fixture, name: str) -> None:
     rows = checks()
     next(c for c in rows if c["name"] == name)["conclusion"] = "SKIPPED"
     train.configure(checks=rows)
     train.refused("check-not-green")
+
+
+def keep_local(train: Fixture) -> None:
+    git(train.bare, "update-ref", "-d", "refs/heads/slice")
+    train.configure(pr=False)
 
 
 def conflict(train: Fixture, other: bool = False) -> None:
@@ -747,6 +791,7 @@ def conflict(train: Fixture, other: bool = False) -> None:
     git(train.slice, "add", "--", *names)
     git(train.slice, "commit", "-qm", "tail")
     accept(train)
+    keep_local(train)
     git(train.root, "add", "--", *names)
     git(train.root, "commit", "-qm", "upstream")
     git(train.root, "push", "-q", str(train.bare), "trunk")
@@ -850,8 +895,6 @@ def test_publish_uses_external_body_and_derived_identity(train: Fixture) -> None
     assert push == [
         "git",
         "push",
-        "--force-with-lease=refs/heads/slice:",
-        "--force-if-includes",
         "upstream",
         f"{train.head}:refs/heads/slice",
     ]

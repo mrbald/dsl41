@@ -16,6 +16,8 @@ import pytest
 
 from test_merge_train import (
     GIT_ROUTING,
+    JOBS,
+    keep_local,
     SCRIPT,
     Fixture,
     accept,
@@ -39,7 +41,13 @@ def save_queue(train: Fixture, data: dict) -> None:
 
 
 def branch_protection(*, strict: object = True, admins: object = True) -> dict:
-    return {"required_status_checks": {"strict": strict}, "enforce_admins": {"enabled": admins}}
+    return {
+        "required_status_checks": {
+            "strict": strict,
+            "checks": [{"context": n, "app_id": 15368} for n in JOBS],
+        },
+        "enforce_admins": {"enabled": admins},
+    }
 
 
 def review(train: Fixture) -> None:
@@ -69,11 +77,8 @@ def test_production_stops_without_an_atomic_base_precondition(train: Fixture) ->
     state = train.state()
     assert state["reason"] == "atomic-base-guard-unavailable", result.stderr
     assert "server-side" in state["detail"]
-    assert (
-        state["ci"]
-        == state["tested"]
-        == {"head": train.head, "base": git(train.slice, "rev-parse", "HEAD^")}
-    )
+    assert state.get("tested") is None and state.get("ci") is None
+    assert not any(c[0] == "uv" for c in train.calls())
     assert not train.landings()
     assert train.slice.exists() and len(queue_data(train)["entries"]) == 1
 
@@ -106,12 +111,13 @@ def test_detached_extra_worktree_is_not_a_queue_failure(train: Fixture) -> None:
     assert extra.exists()
 
 
-def test_clean_rebase_preserves_whole_range_and_uses_the_recorded_lease(train: Fixture) -> None:
+def test_local_rebase_preserves_whole_range_and_publishes_once(train: Fixture) -> None:
     write(train.slice, "docs/second.md", "# Second commit\n")
     git(train.slice, "add", "--", "docs/second.md")
     git(train.slice, "commit", "-qm", "second accepted commit")
     accept(train)
     accepted = queue_data(train)["entries"][0]
+    keep_local(train)
     base = advance_main(train)
     result = train.run()
     assert result.returncode == 0, result.stderr
@@ -125,10 +131,7 @@ def test_clean_rebase_preserves_whole_range_and_uses_the_recorded_lease(train: F
     assert rebase["base"] == base and rebase["head"] != rebase["old_head"]
     assert rebase["equivalent"] and len(rebase["range_proof"]["old"]) == 2
     assert rebase["range_proof"]["new"] == rebase["range_proof"]["old"]
-    assert any(
-        f"--force-with-lease=refs/heads/slice:{accepted['accepted_commit']}" in c
-        for c in train.calls()
-    )
+    assert ["git", "push", "upstream", f"{rebase['head']}:refs/heads/slice"] in train.calls()
     assert train.landings() == [["git", "push", "upstream", f"{rebase['head']}:refs/heads/trunk"]]
     assert json.loads(train.config.read_text())["land_attempts"][-1]["base"] == base
     assert git(train.bare, "rev-parse", "trunk") == rebase["head"]
@@ -142,7 +145,6 @@ def test_two_accepted_entries_rebase_and_publish_without_manual_push(train: Fixt
     git(second_path, "add", "--", "docs/second.md")
     git(second_path, "commit", "-qm", "second")
     head = git(second_path, "rev-parse", "HEAD")
-    git(train.root, "push", "-q", str(train.bare), "second")
     original["entries"].append(
         {**original["entries"][0], "branch": "second", "accepted_commit": head}
     )
@@ -154,7 +156,12 @@ def test_two_accepted_entries_rebase_and_publish_without_manual_push(train: Fixt
     merges = train.landings()
     assert len(merges) == 2
     assert merges[1][-1] != f"{head}:refs/heads/trunk"
-    assert any(f"--force-with-lease=refs/heads/second:{head}" in c for c in train.calls())
+    assert [
+        "git",
+        "push",
+        "upstream",
+        merges[1][-1].replace("heads/trunk", "heads/second"),
+    ] in train.calls()
     calls = train.calls()
     rebases = [c for c in calls if c[:2] == ["git", "rebase"] and "--onto" in c]
     assert len(rebases) == 1
@@ -179,14 +186,7 @@ def test_unproved_clean_rebase_pauses_then_publishes_the_reviewed_head(train: Fi
     queue = queue_data(train)
     queue["entries"][0]["accepted_commit"] = train.head
     save_queue(train, queue)
-    old_remote = git(train.root, "ls-remote", str(train.bare), "refs/heads/slice").split()[0]
-    git(
-        train.root,
-        "push",
-        f"--force-with-lease=refs/heads/slice:{old_remote}",
-        str(train.bare),
-        "slice",
-    )
+    keep_local(train)
     train.configure(head=train.head, docs=False)
     write(train.root, "shared.txt", content.replace("line 2\n", "upstream 2\n"))
     git(train.root, "add", "--", "shared.txt")
@@ -201,14 +201,17 @@ def test_unproved_clean_rebase_pauses_then_publishes_the_reviewed_head(train: Fi
     review(train)
     result = train.run()
     assert result.returncode == 0, result.stderr
-    assert any(f"--force-with-lease=refs/heads/slice:{train.head}" in c for c in train.calls())
+    assert ["git", "push", "upstream", candidate["head"] + ":refs/heads/slice"] in train.calls()
 
 
-def test_publication_lease_rejects_a_remote_race(train: Fixture) -> None:
-    advance_main(train)
-    train.configure(change_before_push=git(train.root, "rev-parse", "trunk"))
+def test_unrelated_tip_appears_during_publication(train: Fixture) -> None:
+    keep_local(train)
+    unrelated = advance_main(train)
+    train.configure(change_before_push=queue_data(train)["entries"][0]["accepted_commit"])
     train.refused("command-failed")
     assert train.state()["intent"]["kind"] == "push"
+    assert git(train.bare, "rev-parse", "slice") == train.head
+    assert git(train.bare, "rev-parse", "trunk") == unrelated
 
 
 @pytest.mark.parametrize("when", ["poll", "before_merge", "fetch", "atomic_write"])
@@ -226,17 +229,12 @@ def test_base_movement_never_merges_an_untested_composition(train: Fixture, when
         advance_at_push=when == "atomic_write",
     )
     result = train.run()
-    assert result.returncode == 0, result.stderr
-    assert train.state()["status"] == "idle"
-    cfg = json.loads(train.config.read_text())
-    assert cfg["state"] == "MERGED" and not train.slice.exists()
-    attempts = cfg["land_attempts"]
-    assert attempts[-1]["base"] == advanced and attempts[-1]["head"] != train.head
-    if when == "atomic_write":
-        assert len(attempts) == 2 and not attempts[0]["contains_base"]
-    else:
-        assert len(attempts) == 1
-    assert len([c for c in train.calls() if "--docs" in c]) == 2
+    assert result.returncode != 0 and train.state()["reason"] == "successor-required", result.stderr
+    assert git(train.bare, "rev-parse", "trunk") == advanced
+    assert git(train.bare, "rev-parse", "slice") == train.head
+    assert git(train.slice, "rev-parse", "HEAD") == train.head
+    assert len(train.landings()) == int(when == "atomic_write")
+    assert not any(c[:2] == ["git", "rebase"] for c in train.calls())
 
 
 @pytest.mark.parametrize(
@@ -248,7 +246,7 @@ def test_strict_protection_must_be_proven_before_any_merge_intent(
     train.configure(protection=protection)
     train.refused("atomic-base-guard-unavailable")
     assert not train.state().get("intent")
-    assert train.state()["ci"] == train.state()["tested"]
+    assert train.state().get("ci") is None and train.state().get("tested") is None
     assert any(c[:2] == ["gh", "api"] for c in train.calls())
 
 
@@ -317,7 +315,7 @@ def test_conflict_pauses_for_the_implementer_and_preserves_waiting_branches(
     assert "git fetch upstream" in state["detail"]
     assert "git rebase --autostash upstream/trunk" in state["detail"]
     assert "--diff-filter=U at each conflicting commit" in state["detail"]
-    assert "git push --force-with-lease --force-if-includes upstream slice" in state["detail"]
+    assert "Keep the tip local" in state["detail"]
     assert state["rebase_pending"]["conflicting_paths"] == (
         ["docs/decision-index.md", "docs/decision-log.md"] if log_conflict else ["README.md"]
     )
@@ -356,15 +354,6 @@ def implementer_rebase(train: Fixture, contents: str = "# Upstream\n\nAccepted.\
     pytest.fail("implementer fixture exceeded its three conflicting commits")
 
 
-def implementer_push(train: Fixture) -> None:
-    result = call(
-        ["git", "push", "--force-with-lease", "--force-if-includes", "upstream", "slice"],
-        train.slice,
-        train.env,
-    )
-    assert result.returncode == 0, result.stderr
-
-
 def record_integration_review(train: Fixture, head: str, base: str) -> None:
     queue = queue_data(train)
     queue["entries"][0].update(
@@ -375,18 +364,17 @@ def record_integration_review(train: Fixture, head: str, base: str) -> None:
     save_queue(train, queue)
 
 
-def test_reviewed_conflict_needs_the_implementer_push_before_recovery(train: Fixture) -> None:
+def test_reviewed_conflict_is_published_by_train_after_gates(train: Fixture) -> None:
     conflict(train, other=True)
     train.refused("rebase-conflict")
     base = train.state()["rebase_pending"]["base"]
     head = implementer_rebase(train)
     record_integration_review(train, head, base)
-    result = train.run(recover=True)
-    assert result.returncode != 0 and train.state()["reason"] == "implementer-push-required"
-    assert not any(c[:2] == ["git", "push"] for c in train.calls())
-    implementer_push(train)
-    result = train.run(recover=True)
+    result = train.run()
     assert result.returncode == 0, result.stderr
+    calls = train.calls()
+    push = calls.index(["git", "push", "upstream", head + ":refs/heads/slice"])
+    assert any(c[:2] == ["uv", "run"] and "scripts/prepush_checks.py" in c for c in calls[:push])
 
 
 def test_conflict_recovery_refuses_an_unexpected_remote_head(train: Fixture) -> None:
@@ -486,39 +474,26 @@ def test_conflicting_base_move_resumes_only_after_implementer_and_integration_re
     train: Fixture,
     advance_after_pause: bool,
 ) -> None:
-    write(train.root, "README.md", "# Upstream\n")
-    git(train.root, "add", "--", "README.md")
-    git(train.root, "commit", "-qm", "future conflict")
-    base = git(train.root, "rev-parse", "HEAD")
-    git(train.root, "push", "-q", str(train.bare), "trunk:refs/heads/future")
-    train.configure(advance_at_push=True, advanced_base=base)
-    result = train.run()
-    assert result.returncode != 0 and train.state()["reason"] == "rebase-conflict", result.stderr
-    assert not train.state().get("intent")
-    assert train.state()["tested"] is None and train.state()["ci"] is None
-    assert json.loads(train.config.read_text())["state"] == "OPEN"
-    assert git(train.slice, "rev-parse", "HEAD") == train.head
+    conflict(train, other=True)
+    train.refused("rebase-conflict")
+    base = train.state()["rebase_pending"]["base"]
     if advance_after_pause:
         base = advance_main(train)
     head = implementer_rebase(train)
-    implementer_push(train)
     queue = queue_data(train)
     queue["entries"][0].update(accepted_commit=head, accepted_base=base)
     save_queue(train, queue)
     train.refused("integration-review-required")
     queue["entries"][0]["integration_reviewed_commit"] = head
     save_queue(train, queue)
-    train.refused("recovery-required")
-    result = train.run(recover=True)
+    result = train.run()
     assert result.returncode == 0, result.stderr
     assert train.state()["status"] == "idle" and not train.slice.exists()
     cfg = json.loads(train.config.read_text())
-    assert len(cfg["land_attempts"]) == 2
+    assert len(cfg["land_attempts"]) == 1
     assert cfg["land_attempts"][-1]["head"] == head and cfg["land_attempts"][-1]["base"] == base
     pushes = [c for c in train.calls() if c[:2] == ["git", "push"] and not is_landing(c)]
-    assert pushes == [
-        ["git", "push", "--force-with-lease", "--force-if-includes", "upstream", "slice"]
-    ]
+    assert pushes == [["git", "push", "upstream", f"{head}:refs/heads/slice"]]
 
 
 @pytest.mark.parametrize("kind", ["push", "create", "merge"])
@@ -765,8 +740,7 @@ def test_dl515_base_moved_before_the_push_lands_nothing(train: Fixture, when: st
         advance_at_push=when == "push",
     )
     result = train.run()
-    # The moved base conflicts, so the retest after base-moved pauses at the rebase.
-    assert result.returncode != 0 and train.state()["reason"] == "rebase-conflict", result.stderr
+    assert result.returncode != 0 and train.state()["reason"] == "successor-required", result.stderr
     assert any(e.get("event") == "base-moved" for e in train.events())
     assert not train.state().get("intent")
     assert git(train.bare, "rev-parse", "trunk") == advanced
@@ -852,7 +826,7 @@ def test_dl515_a_read_that_fails_three_times_stops(train: Fixture, read: str) ->
     assert not train.landings()
 
 
-@pytest.mark.parametrize("write", ["git push --force-with-lease", "pr create", ":refs/heads/trunk"])
+@pytest.mark.parametrize("write", ["git push upstream", "pr create", ":refs/heads/trunk"])
 def test_dl515_a_failed_write_runs_once(train: Fixture, write: str) -> None:
     if write != ":refs/heads/trunk":
         train.configure(pr=False)
@@ -906,3 +880,119 @@ def test_dl515_reconcile_refuses_an_undelivered_merge_whose_pr_is_not_open(
     assert train.state()["intent"]["kind"] == "merge"
     assert git(train.bare, "rev-parse", "trunk") == base
     assert len(train.landings()) == 1 and train.slice.exists()
+
+
+@pytest.mark.parametrize(
+    "damage", ["missing", "duplicate", "extra", "other", "wildcard", "unbound", "legacy"]
+)
+def test_binding_refusal_before_work(train: Fixture, damage: str) -> None:
+    policy = branch_protection()
+    bindings = policy["required_status_checks"]["checks"]
+    if damage == "missing":
+        bindings.clear()
+    elif damage == "duplicate":
+        bindings.append(bindings[0])
+    elif damage == "extra":
+        bindings.append(dict(context="other", app_id=15368))
+    elif damage == "legacy":
+        policy["required_status_checks"]["contexts"] = ["gitleaks"]
+    else:
+        bindings[0]["app_id"] = {"other": 7, "wildcard": -1, "unbound": None}[damage]
+    train.configure(protection=policy)
+    train.refused("atomic-base-guard-unavailable")
+    assert not any(c[0] == "uv" or c[:2] == ["git", "push"] or "create" in c for c in train.calls())
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        (dict(late_failure=True), "atomic-base-guard-unavailable"),
+        (dict(wrong_app=True), "check-unverified"),
+        (dict(wrong_commit=True), "check-unverified"),
+        (dict(event="push"), "check-unverified"),
+        (dict(partial=True), "check-runs-incomplete"),
+        (dict(rerun=True), "checks-changed"),
+    ],
+)
+def test_late_guard_and_check_identity(train: Fixture, change: dict, reason: str) -> None:
+    train.configure(**change)
+    train.refused(reason)
+    assert not train.landings() and not train.state().get("intent")
+    calls = train.calls()
+    guard = [i for i, c in enumerate(calls) if c[-1].endswith("/protection")]
+    gate = next(i for i, c in enumerate(calls) if c[0] == "uv")
+    assert guard[0] < gate
+    if change.get("late_failure") or change.get("rerun"):
+        assert len(guard) == 2 and gate < guard[1]
+
+
+def test_published_tip_needs_a_successor_before_any_rebase(train: Fixture) -> None:
+    advance_main(train)
+    train.refused("successor-required")
+    assert git(train.slice, "rev-parse", "HEAD") == train.head
+    assert git(train.bare, "rev-parse", "slice") == train.head
+    assert not any(
+        c[0] == "uv" or c[:2] in (["git", "push"], ["git", "rebase"]) for c in train.calls()
+    )
+
+
+def test_successor_requires_verified_closure_and_unchanged_predecessor(train: Fixture) -> None:
+    keep_local(train)
+    git(train.root, "push", str(train.bare), "slice:refs/heads/old")
+    prior = dict(
+        number=42,
+        headRefName="old",
+        headRefOid=train.head,
+        baseRefName="trunk",
+        isCrossRepository=False,
+        state="OPEN",
+    )
+    q = queue_data(train)
+    q["entries"][0]["supersedes"] = dict(number=42, branch="old", head=train.head)
+    save_queue(train, q)
+    train.configure(prior=prior)
+    train.refused("predecessor-unverified")
+    train.configure(prior={**prior, "state": "CLOSED", "headRefOid": "a" * 40})
+    train.refused("predecessor-unverified")
+    assert not any(c[0] == "uv" or c[:2] == ["git", "push"] for c in train.calls())
+    train.configure(prior={**prior, "state": "CLOSED"}, fail="pr view 42")
+    train.refused("command-failed")
+    train.configure(fail=None)
+    git(train.bare, "update-ref", "-d", "refs/heads/old")
+    train.refused("predecessor-unverified")
+    git(train.bare, "update-ref", "refs/heads/old", train.head)
+    result = train.run()
+    assert result.returncode == 0, result.stderr
+    assert git(train.bare, "rev-parse", "old") == train.head
+    assert all(
+        not any(a.startswith(("--force", "+")) for a in c)
+        for c in train.calls()
+        if c[:2] == ["git", "push"]
+    )
+
+
+def test_saved_local_candidate_can_resume_a_later_conflict(train: Fixture) -> None:
+    keep_local(train)
+    train.configure(fail="--classify")
+    train.refused("command-failed")
+    assert train.state()["candidate"]["head"] == train.head
+    train.configure(fail=None)
+    write(train.root, "README.md", "# Upstream\n")
+    git(train.root, "commit", "-qam", "conflicting upstream edit")
+    git(train.root, "push", "-q", str(train.bare), "trunk")
+    train.refused("rebase-conflict")
+    base = train.state()["rebase_pending"]["base"]
+    head = implementer_rebase(train)
+    record_integration_review(train, head, base)
+    result = train.run()
+    assert result.returncode == 0, result.stderr
+    assert [c for c in train.calls() if c[:2] == ["git", "push"]] == [
+        ["git", "push", "upstream", f"{head}:refs/heads/slice"],
+        ["git", "push", "upstream", f"{head}:refs/heads/trunk"],
+    ]
+
+
+def test_already_delivered_tip_never_requests_a_successor(train: Fixture) -> None:
+    git(train.bare, "update-ref", "refs/heads/trunk", train.head)
+    train.refused("already-on-base")
+    assert not any(c[0] == "uv" or c[:2] == ["git", "push"] for c in train.calls())

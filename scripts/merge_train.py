@@ -34,16 +34,17 @@ are used. The original acceptance and each old/new head/base are journalled.
 Unproved equivalence pauses: copy the candidate head and base from state.json into
 accepted_commit and accepted_base in queue.json after independent acceptance. Every conflict
 resolution additionally requires integration_reviewed_commit equal to that SHA.
-Then restart. Publication uses the recorded remote head as an explicit lease.
-The train rebases only the tip. Conflicts abort and restore the branch, then pause
-for the implementer to fetch, rebase --autostash, resolve or escalate, and push with
---force-with-lease --force-if-includes. Record independent acceptance and the
-integration_reviewed_commit in queue.json, then restart with --recover. Recovery
-accepts only that reviewed remote head; never hand-edit state.json.
+Then restart. Only local tips are rebased. For a stale published tip, stop
+and follow the successor procedure in docs/agents/coordination.md. A successor
+entry names the old PR in "supersedes": {"number": 123, "branch": "old",
+"head": "FULL_COMMIT_ID"}. It must be closed before publication.
+Conflicts abort and restore the local tip. Resolve locally, obtain independent
+acceptance and record the exact accepted head, base and integration_reviewed_commit
+in queue.json. Restart normally. Only the train publishes, without force.
 A withdrawn pending entry clears its local journal state without publishing it.
 
-Before landing, the API must prove strict required-status-check protection and
-enforce_admins.enabled on the default branch, or the train stops with
+Before gates and again before landing, the API must prove strict admin
+protection and the exact eight GitHub Actions bindings, or the train stops with
 atomic-base-guard-unavailable.
 The train lands the tested head by git push REMOTE HEAD:refs/heads/BASE, never
 forced, after a fetch proves the remote base an ancestor of HEAD. The commit on the
@@ -62,7 +63,7 @@ git fetch and ls-remote) runs again after --retry-pause seconds, three attempts 
 all; log.jsonl records each attempt. A write (git push, gh pr create) runs once.
 An uncertain push/create/landing is journalled before sending. On restart remote
 state must prove completion. --recover also permits retry when remote state
-proves no delivery (the old leased ref, no PR, or a base without HEAD while the
+proves no delivery (an absent branch, no PR, or a base without HEAD while the
 same PR is still OPEN).
 Unexpected remote changes stop. Recovery also completes an interrupted queue pop.
 After a verified merge only that entry's clean, unlocked, linked worktree may
@@ -91,8 +92,26 @@ from typing import Any, NoReturn, cast
 from urllib.parse import quote
 
 MARKER = re.compile(rb"^(?:<{7}|>{7}|\|{7}|={7})(?:\s|$)", re.MULTILINE)
-REQUIRED = {"classify", "docs", "test (3.12)", "test (3.13)", "goldens", "coverage", "explore-page"}
-DOC_SKIPS = (REQUIRED - {"classify", "docs"}) | {"workflow-examples"}
+# DL-603: bind each required context to the GitHub Actions app, including on docs PRs.
+ACTIONS_APP_ID = 15368
+REQUIRED = {
+    "gitleaks",
+    "classify",
+    "docs",
+    "test (3.12)",
+    "test (3.13)",
+    "goldens",
+    "coverage",
+    "explore-page",
+}
+DOC_SKIPS = {
+    "test (3.12)",
+    "test (3.13)",
+    "goldens",
+    "coverage",
+    "explore-page",
+    "workflow-examples",
+}
 GIT_ENV = (
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -268,6 +287,12 @@ class Train:
         # DL-515: every caller is a read, pr list or pr view.
         return json.loads(self.run("gh", "--repo", self.slug, *args, read=True))
 
+    def api(self, endpoint: str) -> Any:
+        host, repository = self.slug.split("/", 1)
+        return json.loads(
+            self.run("gh", "api", "--hostname", host, f"repos/{repository}/{endpoint}", read=True)
+        )
+
     def fetch(self) -> None:
         self.git("fetch", "--", self.remote, read=True)
 
@@ -414,6 +439,18 @@ class Train:
             )
             self.git("check-ref-format", "--branch", branch)
             seen.add(branch)
+            if "supersedes" in entry:
+                prior = entry["supersedes"]
+                require(
+                    isinstance(prior, dict)
+                    and type(prior.get("number")) is int
+                    and prior["number"] > 0
+                    and isinstance(prior.get("branch"), str)
+                    and prior["branch"] not in ("", branch, self.base)
+                    and isinstance(prior.get("head"), str)
+                    and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", prior["head"]) is not None,
+                    "invalid-predecessor",
+                )
             require(
                 isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head),
                 "acceptance-missing",
@@ -454,7 +491,7 @@ class Train:
         )
         return remote.split()[0].decode() if remote else None
 
-    def worktree(self, entry: dict[str, Any]) -> Path:
+    def worktree(self, entry: dict[str, Any], *, expected_head: str | None = None) -> Path:
         matches = [t for t in self.inventory() if t["branch"] == entry["branch"]]
         require(len(matches) == 1, "worktree-missing")
         tree = matches[0]
@@ -471,7 +508,8 @@ class Train:
             "worktree-dirty",
         )
         require(
-            self.git("rev-parse", "HEAD", cwd=path).decode().strip() == self.head(entry),
+            self.git("rev-parse", "HEAD", cwd=path).decode().strip()
+            == (expected_head or self.head(entry)),
             "local-head-stale",
         )
         return path
@@ -530,17 +568,8 @@ class Train:
             self.require_ancestor(pending["base"], entry["accepted_base"])
             self.require_ancestor(entry["accepted_base"], entry["accepted_commit"])
             remote = self.remote_head(entry)
-            require(
-                remote in (pending["remote_head"], entry["accepted_commit"]), "remote-head-changed"
-            )
-            require(
-                remote == entry["accepted_commit"], "implementer-push-required", pending["detail"]
-            )
-            require(
-                self.args.recover,
-                "recovery-required",
-                "integration-reviewed head is published; restart the train with --recover",
-            )
+            require(remote is None and pending["remote_head"] is None, "remote-head-changed")
+            self.worktree(entry, expected_head=entry["accepted_commit"])
             self.save(
                 candidate={
                     **pending,
@@ -553,7 +582,7 @@ class Train:
                 },
                 rebase_pending=None,
             )
-            self.event(event="implementer-push-recovered", **self.state["candidate"])
+            self.event(event="integration-reviewed", **self.state["candidate"])
         candidate = self.state.get("candidate")
         if not candidate:
             return None
@@ -594,12 +623,11 @@ class Train:
             "uv run pytest -q tests/test_docs_hygiene.py; inspect git diff --name-only "
             "--diff-filter=U at each conflicting commit, resolve and git add -- each resolved path; "
             "git diff --cached --check; git rebase --continue; repeat for every conflict. "
-            "Publish with git push --force-with-lease --force-if-includes "
-            f"{shlex.quote(self.remote)} {shlex.quote(candidate['entry']['branch'])}; "
+            "Keep the tip local. Then "
             "obtain integration-delta review of git rev-parse HEAD on git rev-parse "
             f"{shlex.quote(f'{self.remote}/{self.base}')}; "
             "set accepted_commit, accepted_base and integration_reviewed_commit "
-            "in queue.json before restarting the train with --recover"
+            "in queue.json before restarting the train normally"
         )
         self.save(
             rebase_pending={
@@ -616,13 +644,19 @@ class Train:
         current = self.accepted_candidate(entry)
         old_head = current["head"] if current else entry["accepted_commit"]
         old_base = current["base"] if current else entry["accepted_base"]
-        if current and base == old_base:
-            return
         self.require_ancestor(old_base, old_head, cwd=path)
         remote_head = current["remote_head"] if current else self.remote_head(entry)
         require(self.remote_head(entry) == remote_head, "remote-head-changed")
-        if not current:
-            require(remote_head in (None, old_head), "remote-head-stale")
+        require(remote_head in (None, old_head), "remote-head-stale")
+        if remote_head is not None and old_base != base:
+            if self.is_ancestor(old_head, base):
+                raise Stop("already-on-base", "verify prior delivery before creating a successor")
+            raise Stop(
+                "successor-required",
+                "published tip is stale; keep it and use the successor procedure in coordination rule 5",
+            )
+        if current and base == old_base:
+            return
         original = current["original_acceptance"] if current else entry
         candidate = {
             "entry": entry,
@@ -698,6 +732,8 @@ class Train:
                 require(not MARKER.search(contents), "conflict-marker", os.fsdecode(name))
 
     def prepare(self, entry: dict[str, Any], raw: bytes) -> bool:
+        self.protection()
+        self.predecessor(entry)
         self.accepted_candidate(entry)
         path = self.worktree(entry)
         self.fetch()
@@ -803,7 +839,30 @@ class Train:
             },
         )
 
+    def predecessor(self, entry: dict[str, Any]) -> None:
+        prior = entry.get("supersedes")
+        if prior is None:
+            return
+        pr = self.gh(
+            "pr",
+            "view",
+            str(prior["number"]),
+            "--json",
+            "number,state,headRefOid,headRefName,baseRefName,isCrossRepository",
+        )
+        require(
+            pr["number"] == prior["number"]
+            and pr["state"] == "CLOSED"
+            and pr["headRefName"] == prior["branch"]
+            and pr["headRefOid"] == prior["head"]
+            and pr["baseRefName"] == self.base
+            and pr["isCrossRepository"] is False
+            and self.remote_head(prior) == prior["head"],
+            "predecessor-unverified",
+        )
+
     def publish(self, entry: dict[str, Any], raw: bytes) -> int:
+        self.predecessor(entry)
         prs = self.prs(entry)
         require(len(prs) <= 1, "ambiguous-pr")
         self.queued_prs_only(prs[0]["number"] if prs else None)
@@ -813,13 +872,12 @@ class Train:
         require(remote == candidate["remote_head"], "remote-head-changed")
         if prs:
             require(prs[0]["headRefOid"] == remote, "pr-head-stale")
-        if remote != head:
+        require(remote in (None, head), "successor-required")
+        if remote is None:
             self.unchanged(raw)
             self.intent("push", entry, raw, remote_before=remote)
             self.git(
                 "push",
-                f"--force-with-lease=refs/heads/{entry['branch']}:{remote or ''}",
-                "--force-if-includes",
                 self.remote,
                 f"{head}:refs/heads/{entry['branch']}",
             )
@@ -863,6 +921,99 @@ class Train:
             "other-queued-pr",
         )
 
+    def protection(self) -> None:
+        reason = "atomic-base-guard-unavailable"
+        try:
+            policy = self.api(f"branches/{quote(self.base, safe='')}/protection")
+        except (Stop, ValueError) as exc:
+            raise Stop(reason, "cannot read server-side branch protection") from exc
+        require(isinstance(policy, dict), reason, "invalid server-side protection")
+        admins = policy.get("enforce_admins")
+        required = policy.get("required_status_checks")
+        require(
+            isinstance(admins, dict) and admins.get("enabled") is True,
+            reason,
+            "server-side admin enforcement missing",
+        )
+        require(
+            isinstance(required, dict) and required.get("strict") is True,
+            reason,
+            "server-side strict checks missing",
+        )
+        checks = required.get("checks")
+        require(isinstance(checks, list), reason, "missing check bindings")
+        names = []
+        for check in checks:
+            require(
+                isinstance(check, dict) and isinstance(check.get("context"), str),
+                reason,
+                "invalid check binding",
+            )
+            name = check["context"]
+            require(
+                type(check.get("app_id")) is int and check["app_id"] == ACTIONS_APP_ID,
+                reason,
+                f"wrong producer for {name}",
+            )
+            names.append(name)
+        require(
+            sorted(names) == sorted(REQUIRED),
+            reason,
+            f"expected {sorted(REQUIRED)}, got {sorted(names)}",
+        )
+        contexts = required.get("contexts", [])
+        require(
+            isinstance(contexts, list)
+            and all(isinstance(c, str) for c in contexts)
+            and (not contexts or sorted(contexts) == sorted(REQUIRED)),
+            reason,
+            "inconsistent contexts",
+        )
+
+    def verify_producers(self, pr: dict[str, Any]) -> None:
+        # DL-603: the same SHA can have push checks as well as PR checks.
+        head = pr["headRefOid"]
+        result = self.api(f"commits/{head}/check-runs?filter=all&per_page=100")
+        rows = result["check_runs"]
+        require(
+            isinstance(rows, list) and result["total_count"] == len(rows), "check-runs-incomplete"
+        )
+        runs = set()
+        for check in pr["statusCheckRollup"]:
+            name = check["name"]
+            if name not in REQUIRED:
+                continue
+            url = check.get("detailsUrl")
+            match = re.fullmatch(
+                rf"https://{re.escape(self.slug)}/actions/runs/(\d+)/job/(\d+)", url or ""
+            )
+            require(match is not None, "check-unverified", name)
+            run_id, job_id = map(int, match.groups())
+            matches = [r for r in rows if r["id"] == job_id]
+            require(len(matches) == 1, "check-unverified", name)
+            row = matches[0]
+            require(
+                row["name"] == name
+                and row["head_sha"] == head
+                and row["details_url"] == url
+                and (row.get("app") or {}).get("id") == ACTIONS_APP_ID
+                and row["status"] == "completed"
+                and row["conclusion"] == check["conclusion"].lower(),
+                "check-unverified",
+                name,
+            )
+            runs.add(run_id)
+        for run_id in sorted(runs):
+            run = self.api(f"actions/runs/{run_id}")
+            require(
+                run["id"] == run_id
+                and run["event"] == "pull_request"
+                and run["head_sha"] == head
+                and run["head_branch"] == pr["headRefName"],
+                "check-unverified",
+                f"run {run_id}",
+            )
+
     def green(self, number: int, entry: dict[str, Any], docs: bool) -> None:
         deadline = time.monotonic() + self.args.check_timeout
         while True:
@@ -897,7 +1048,11 @@ class Train:
                     str(check),
                 )
             if not pending:
-                self.save(ci=dict(self.state["tested"]))
+                self.verify_producers(pr)
+                self.save(
+                    ci=dict(self.state["tested"]),
+                    green_checks=sorted(checks, key=lambda c: c["name"]),
+                )
                 return
             require(time.monotonic() < deadline, "checks-timeout")
             time.sleep(min(self.args.poll_interval, max(0, deadline - time.monotonic())))
@@ -1016,34 +1171,16 @@ class Train:
             and self.state["ci"]["head"] == self.head(entry),
             "ci-candidate-mismatch",
         )
-        host, repository = self.slug.split("/", 1)
-        try:
-            protection = json.loads(
-                self.run(
-                    "gh",
-                    "api",
-                    "--hostname",
-                    host,
-                    f"repos/{repository}/branches/{quote(self.base, safe='')}/protection",
-                    read=True,
-                )
-            )
-        except (Stop, ValueError) as exc:
-            raise Stop(
-                "atomic-base-guard-unavailable", "cannot prove server-side strict/admin protection"
-            ) from exc
-        checks = protection.get("required_status_checks") if isinstance(protection, dict) else None
-        admins = protection.get("enforce_admins") if isinstance(protection, dict) else None
-        require(
-            isinstance(checks, dict)
-            and checks.get("strict") is True
-            and isinstance(admins, dict)
-            and admins.get("enabled") is True,
-            "atomic-base-guard-unavailable",
-            "server-side protection must require up-to-date branches (strict) and enforce_admins.enabled",
-        )
+        self.protection()
+        self.predecessor(entry)
         pr = self.view(number, entry)
         require(pr["state"] == "OPEN" and not pr["isDraft"], "pr-not-open")
+        require(pr["reviewDecision"] in ("", "APPROVED"), "review-not-accepted")
+        require(
+            sorted(pr["statusCheckRollup"], key=lambda c: c["name"]) == self.state["green_checks"],
+            "checks-changed",
+            "check identities or results changed; run the train again",
+        )
         tested_base = self.state["ci"]["base"]
         require(pr["baseRefOid"] == tested_base, "base-moved")
         # DL-515: the tested head lands by a fast-forward push, never forced.
@@ -1051,14 +1188,8 @@ class Train:
         ref = f"refs/remotes/{self.remote}/{self.base}"
         self.fetch()
         remote_base = self.git("rev-parse", ref).decode().strip()
-        if not self.is_ancestor(remote_base, head):
-            # A tested base that the head does not contain is no moved base (rule 46).
-            require(
-                remote_base != tested_base,
-                "rebase-ancestry-unproven",
-                f"cannot prove tested base {tested_base} is an ancestor of {head}",
-            )
-            raise Stop("base-moved", f"{self.base} moved to {remote_base}, outside {head}")
+        require(remote_base == tested_base, "base-moved", f"{self.base} moved to {remote_base}")
+        self.require_ancestor(tested_base, head)
         self.unchanged(raw)
         self.intent("merge", entry, raw, pr=number)
         try:

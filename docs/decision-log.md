@@ -29424,3 +29424,24 @@ relitigate an entry; append a new one.
   is unchanged in text, stream and order.
   THE REASON. An operator reads the engine's life from its journal without a
   query. The lines are for people. No program depends on their text.
+
+- DL-603 Protect the tested commit before the train runs and before it lands
+  (2026-12-13, owner approval, narrows DL-415 and DL-442,
+  scripts/merge_train.py, docs/agents/coordination.md rules 1, 5 and 7)
+  THE RULE. The train reads classic protection before gates and again before
+  landing. Require strict up-to-date checks and admin enforcement. Bind
+  classify, gitleaks, docs, test (3.12), test (3.13), goldens, coverage and
+  explore-page to the GitHub Actions App ID in the train. Verify those runs
+  on the PR head. Even a docs-only PR must pass classify, docs and gitleaks.
+  Refuse missing proof or changed results. Keep linear
+  history and the bans on deletion and forced updates of main.
+  Waiting branches stay local. Only an unpublished branch may be rebased.
+  The train publishes reviewed local conflict resolutions after gates.
+  A stale published tip requires a separate accepted branch and fresh queue.
+  Verify any predecessor PR is closed on the recorded head before publishing
+  the successor. Preserve unmerged branches for the owner's decision.
+  Never force a push. DL-513, DL-515 and DL-517 still apply.
+  THE REASON. A green candidate can reach the end of the queue before the
+  operator learns that the server cannot enforce the tested base. Rewriting
+  published heads also makes review and recovery evidence harder to follow.
+  THE COST. A published tip that falls behind needs another PR and checks.
