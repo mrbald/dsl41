@@ -1570,6 +1570,70 @@ run root with the [fresh-root steps](#upgrade-the-engine) below. Record the
 held and iced jobs first: a fresh root does not know them. The owner ruled
 this for now; it may change.
 
+### Rehearse the reference RPM upgrade
+
+For the Packager testing the [reference RPM](../scripts/offline/dsl41-offline.spec)
+on a synthetic service. The [local drill](../scripts/offline/drill/run.py) runs
+on the native architecture of a rootless Podman host. No site files are needed.
+Keep the outputs private and outside the checkout. Never distribute the test RPMs.
+
+Use a full clone with commits `61f30a8` and `857badb`. Install Git, Python 3.12
+or newer, uv, the GitHub CLI with public release access and Podman. On macOS,
+start the Podman machine first. Check the host clock as in
+[installation step 7](#install-the-package-and-unit). Run from the checkout root.
+Build a trusted Rocky 8 image with the [drill recipe](../scripts/offline/drill/Containerfile).
+The base image is pinned. Distribution updates can change the packages installed by dnf.
+
+```sh
+work=$(mktemp -d) &&
+podman build --iidfile "$work/image.id" scripts/offline/drill &&
+python3.12 scripts/offline/drill/run.py --image "$(cat "$work/image.id")" "$work/run"
+```
+
+For a local image that already provides the recipe's tools, use its ID directly
+with `--image`. To include reinstall, downgrade, failed preparation and erase
+at both prefixes for both profiles, add `--lifecycle` to the run command.
+Use a new output directory each time.
+
+The old package is built from `61f30a8`, which wrote state 29. Its version
+also reads 2.1.0. **Tag v2.1.0 wrote state 28 and cannot substitute.**
+The driver downloads the v2.2.0 release assets, checks the pinned checksum
+list and verifies the wheel and locked exports against `857badb`. Image
+creation, wheel production and dependency downloads need network access.
+Separate offline containers prepare and verify both profiles, build the base
+RPMs and exercise the service. The optional lifecycle run uses a separate
+container. Only the producer uses uv.
+
+The service runs one job. The drill drains it, backs up the stopped root,
+runs `rpm -Uvh`, checks the old selection and verifies the new runtime
+before switching the link. The first start must convert at the old journal
+tail. A second start must retain the same cut, rows and job history.
+The next manual run must succeed as run 2. The drill omits the site failure
+hook, rollback and external archives. For an actual deployment follow
+[the fixed-path procedure](#upgrade-a-compatible-store-with-a-fixed-path-package).
+
+Keep the output path printed at startup. Inspect `commands.log` for the commands,
+timings and diagnostics, `inputs.json` for the source pins and image identity,
+`packages/` for the RPMs and `evidence/` for the stores, receipts, service log
+and job history. A successful run writes `completed.json` with evidence hashes.
+The driver removes successful containers. On a failed phase it attempts to stop
+the container and keeps it for diagnosis. If stop fails it may still be running.
+Compare its full ID and `dsl41.rpm-drill` label with the creation command
+before any cleanup. Leave other containers alone.
+
+Keep the output directory. Use `podman cp` with the verified container ID to
+save `/drill`, plus `/lifecycle` for lifecycle failures or
+`/srv/dsl41/runs/nightbank` for service failures when present. Check the
+original error in `commands.log`. Once the evidence is safe, remove only
+that stopped container with `podman rm` and its verified full ID.
+
+Recheck a completed run without network access, Podman or an engine.
+This checks consistency of saved evidence. It cannot authenticate an untrusted copy.
+
+```sh
+python3.12 scripts/offline/drill/run.py --check "$work/run"
+```
+
 ### Upgrade a compatible store with a fixed-path package
 
 For one package that replaces the engine at the unit's fixed executable path,

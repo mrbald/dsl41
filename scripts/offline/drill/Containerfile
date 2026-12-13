@@ -1,0 +1,5 @@
+FROM docker.io/library/rockylinux@sha256:9794037624aaa6212aeada1d28861ef5e0a935adaf93e4ef79837119f2a2d04c
+RUN dnf -y install systemd sudo python3.12 python3.12-pip rpm-build jq procps-ng \
+    util-linux tar gzip findutils diffutils shadow-utils ca-certificates tzdata \
+    && dnf clean all && python3.12 -I -c 'import venv, ensurepip'
+CMD ["/sbin/init"]

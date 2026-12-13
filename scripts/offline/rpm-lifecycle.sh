@@ -79,7 +79,9 @@ PYCODE
             done
         done
         rpm -e ${dependency_flag:+"$dependency_flag"} dsl41-offline
-        [ -L "$prefix/.venv" ] && [ -f "$candidate/.dsl41/assets/dsl41-launch" ]
+        [ "$(readlink "$prefix/.venv")" = ".venvs/$(basename "$candidate")" ]
+        [ "$(cat "$prefix/bin/dsl41-launch")" = 'operator launcher' ]
+        "$prefix/.venv/bin/dsl41" --help >/dev/null
         after="$("$python" -I -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$candidate/.dsl41/receipt.json")"
         [ "$before" = "$after" ]
         "$python" -I "$tools/bundle.py" verify "$bundle" "$candidate" "$profile"

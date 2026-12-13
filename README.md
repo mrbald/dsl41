@@ -26,6 +26,7 @@ implementation. A site may adapt and repackage them for its Python runtime requi
 1. [Install](#install) - the runtime package, Python requirement and optional UI dependency
 2. [docs/deploy.md](docs/deploy.md) - the reference installation, release venv and service configuration
 3. [Example unit](examples/nightbank/deploy/dsl41-engine.service) and [main config](examples/nightbank/deploy/dsl41.toml) - the reference implementation to adapt for the site
+4. [Rehearse the reference RPM upgrade](docs/deploy.md#rehearse-the-reference-rpm-upgrade) - build and test the state-29 upgrade on Rocky 8
 
 **Operator**: start, watch and recover the engine; incidents.
 
