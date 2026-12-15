@@ -29445,3 +29445,23 @@ relitigate an entry; append a new one.
   operator learns that the server cannot enforce the tested base. Rewriting
   published heads also makes review and recovery evidence harder to follow.
   THE COST. A published tip that falls behind needs another PR and checks.
+
+- DL-604 Copy selected text from a frozen log or event view
+  (2026-12-15, owner approval, src/dsl41/runner_tui.py, src/dsl41/tui_copy.py,
+  tests/test_tui_copy.py, tests/test_tui_recovery_drivers.py, README.md,
+  docs/cli-tui-qualification.md, keeps DL-67, DL-187, DL-514, DL-518, DL-520 and DL-541)
+  THE RULE. With output focused, c or Copy opens a read-only snapshot of
+  the displayed pager lines or the complete retained suffix of console
+  writes. A gap is labelled. No pattern runs and no source is read again.
+  The header identifies the source and limits. Keep tabs and LF, drop
+  other C0 controls, DEL and C1 controls. Keep printable text after ESC.
+  Drag or Shift with arrows selects. F6 selects the line, Ctrl+A or F7
+  selects all. Enter or Ctrl+C requests the selection through the client's
+  OSC 52 path. The UI reports the amount requested. An empty or excessive
+  selection sends nothing. Esc or q returns to live output.
+  THE REASON. A live log can change while the operator selects text.
+  A failed selection in a RichLog can send an empty clipboard request.
+  THE COST. Each session retains up to 6 MiB of UTF-8 console text.
+  A snapshot takes at most 6 MiB of input, 10,000 lines and 65,536 tabs.
+  TextArea keeps expansion data per tab. A request takes at most 32 KiB
+  before base64 encoding. The client may refuse it without telling the UI.

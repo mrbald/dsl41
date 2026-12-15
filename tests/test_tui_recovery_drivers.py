@@ -7,6 +7,7 @@ raw terminal output under pytest's temporary directory on failure.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import fcntl
 import json
@@ -139,7 +140,10 @@ def _display_page(request: dict[str, Any]) -> dict[str, Any]:
 async def _display_server(path: Path):
     """Fixed UTC replies for observing every display surface in a real UI process."""
     tasks: set[asyncio.Task] = set()
+    log = path.with_suffix(".out")
+    log.write_text("copy-demo  é\tend\n", encoding="utf-8")
     row = {
+        "log_out": str(log),
         "status": "SUCCESS",
         "run_number": 1,
         "status_at": "2026-07-01T23:30:00",
@@ -221,6 +225,85 @@ _PAGE_KEY_LOG = """() => {
 }"""
 
 
+def _clipboard_requests(output: bytes) -> list[str]:
+    """The terminal stream proves requests only (DL-604)."""
+    return [
+        base64.b64decode(data, validate=True).decode("utf-8")
+        for data in re.findall(rb"\x1b\]52;c;([^\x07]*)\x07", output)
+    ]
+
+
+def _browser_copy(page, output, until, geometry, diagnostics):
+    """Observe xterm's calls without touching the computer's clipboard (DL-604)."""
+    assert geometry is not None
+    columns, rows = geometry
+    box = page.locator(".xterm-screen").bounding_box()
+    assert box is not None
+
+    def cell(x, y):
+        return (
+            box["x"] + (x + 0.5) * box["width"] / columns,
+            box["y"] + (y + 0.5) * box["height"] / rows,
+        )
+
+    def locate(text, mark):
+        until(text, mark)
+        painted = painted_lines(b"".join(output[mark:]), columns, rows)
+        matches = [(line.index(text), y) for y, line in enumerate(painted) if text in line]
+        assert len(matches) == 1, (text, matches)
+        return matches[0]
+
+    key = page.keyboard.press
+    mark = len(output)
+    key("m")
+    until("copy-demo", mark)
+    x, y = locate("Copy", mark)
+    mark = len(output)
+    page.mouse.move(*cell(x, y))
+    until("Copy", mark)  # the footer repaints on hover (DL-604)
+    page.mouse.click(*cell(x, y), delay=80)
+    until("Frozen log out", mark)
+    x, y = locate("copy-demo", mark)
+    page.mouse.move(*cell(x, y))
+    page.mouse.down()
+    # Keep the press and release in separate browser input batches (DL-604).
+    page.wait_for_timeout(80)
+    for offset in range(1, 5):
+        page.mouse.move(*cell(x + offset, y))
+        page.wait_for_timeout(40)
+    page.mouse.up()
+    assert page.evaluate("window.observedCopies") == []
+    key("Enter")
+    until("Requested 4 bytes", mark)
+    page.wait_for_function("window.observedCopies.length === 1")
+    assert page.evaluate("window.observedCopies") == ["copy"]
+    mark = len(output)
+    key("q")
+    until("filter lines", mark)
+    mark = len(output)
+    key("q")
+    until("k kill", mark)
+    for _ in range(3):
+        key("Tab")
+    until("Copy", mark)
+    mark = len(output)
+    key("c")
+    until("Frozen console events", mark)
+    mark = len(output)
+    key("Control+a")
+    until("display_job", mark)
+    key("Control+c")
+    until("Requested", mark)
+    page.wait_for_function("window.observedCopies.length >= 2")
+    observed = page.evaluate("window.observedCopies")
+    assert observed == _clipboard_requests(b"".join(output))
+    assert len(observed) == 2 and "display_job" in observed[1]
+    (diagnostics / "clipboard-observation.json").write_text(json.dumps(observed))
+    mark = len(output)
+    key("Escape")
+    until("jobs 1/1", mark)
+
+
 def _browser_display_times(engine: str, url: str, diagnostics: Path) -> None:
     from playwright.sync_api import sync_playwright
 
@@ -231,6 +314,11 @@ def _browser_display_times(engine: str, url: str, diagnostics: Path) -> None:
     with sync_playwright() as pw:
         browser = getattr(pw, engine).launch(headless=True)
         page = browser.new_page(viewport={"width": 2400, "height": 1000})
+        # An observation double, never the desktop clipboard (DL-604).
+        page.add_init_script("""window.observedCopies = [];
+            Object.defineProperty(navigator, 'clipboard', {value: {
+                writeText: async text => {window.observedCopies.push(text)}
+            }});""")
 
         def socket_opened(ws: Any) -> None:
             nonlocal geometry
@@ -328,6 +416,7 @@ def _browser_display_times(engine: str, url: str, diagnostics: Path) -> None:
             mark = len(output)
             page.keyboard.press("q")
             until("jobs 1/1", mark)
+            _browser_copy(page, output, until, geometry, diagnostics)
             mark = len(output)
             page.set_viewport_size({"width": 800, "height": 600})
             header_after(mark)
@@ -389,6 +478,28 @@ def test_full_local_timestamps_in_real_display_lanes(
                     await until("jobs 1/1", mark)
                     mark = terminal.send(b"t")
                     await until("2026-01-02T00:45:00", mark)
+                    mark = terminal.send(b"q")
+                    await until("jobs 1/1", mark)
+                    mark = terminal.send(b"m")
+                    await until("copy-demo", mark)
+                    await until("Copy", mark)
+                    mark = terminal.send(b"c")
+                    await until("Frozen log out", mark)
+                    mark = terminal.send(b"\x01\r")
+                    await until("Requested", mark)
+                    assert _clipboard_requests(bytes(terminal.raw)) == ["copy-demo  é\tend"]
+                    mark = terminal.send(b"q")
+                    await until("filter lines", mark)
+                    mark = terminal.send(b"q")
+                    await until("k kill", mark)
+                    mark = terminal.send(b"\t\t\t")
+                    await until("Copy", mark)
+                    mark = terminal.send(b"c")
+                    await until("Frozen console events", mark)
+                    mark = terminal.send(b"\x01\x03")
+                    await until("Requested", mark)
+                    sent = _clipboard_requests(bytes(terminal.raw))
+                    assert len(sent) == 2 and "display_job" in sent[1]
                     mark = terminal.send(b"q")
                     await until("jobs 1/1", mark)
                     mark = terminal.resize()

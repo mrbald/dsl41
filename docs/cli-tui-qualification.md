@@ -177,6 +177,31 @@ An installed wheel is covered only when the explicit executable override is used
 `DSL41_INSTALLED_EXECUTABLE` is accepted as the shared installed-command override too.
 Run those lanes explicitly before claiming them.
 
+### Copy delivery
+
+For the [operator steps](../README.md) see **Copy log text or events**.
+Use only synthetic data and an isolated clipboard for paste checks (DL-604).
+
+1. Run `uv run pytest -q tests/test_tui_copy.py`. Pilot checks the footer
+   at 80×24 and 120×40, selection, the exact text requested, refusals,
+   history and focus. The clipboard calls here stay inside the test app.
+2. Run the enabled display checks above. Require all four
+   `test_full_local_timestamps_in_real_display_lanes` cases to pass.
+   The PTY case checks OSC 52 bytes for the log and events.
+   The served cases click Copy, drag, submit and select the console text by
+   keyboard. Each compares the WebSocket requests with calls to a test
+   double for `navigator.clipboard.writeText`. No browser permission is
+   granted. Chromium, WebKit and Firefox each need a separate real paste
+   check to establish delivery under that client's permissions.
+3. For a terminal check, seed an isolated clipboard with a known value.
+   Copy a log selection with a tab and a line break, then an event.
+   Compare each paste exactly. Repeat through loopback SSH and through
+   tmux with clipboard forwarding enabled. With forwarding disabled,
+   check that the seeded value stays. Record the terminal, settings and
+   results separately from the PTY test.
+4. Check native selection and Copy separately on Mac Terminal. The PTY
+   and browser checks cannot establish that fallback.
+
 ## Recovering a TUI mutation
 
 The events console prints a complete shell-quoted command before attempting the mutation.

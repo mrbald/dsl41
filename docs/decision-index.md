@@ -602,3 +602,4 @@ This file is generated from the decision log; regenerate it with `uv run python 
 | DL-601 | A release converts the previous state's root at its own start | [README.md](../README.md), [docs/blocks/policies.md](blocks/policies.md), [docs/blocks/scheduler.md](blocks/scheduler.md), [docs/deploy.md](deploy.md), [docs/glossary.md](glossary.md), [docs/protocol-evolution.md](protocol-evolution.md), [docs/runner-design.md](runner-design.md) |
 | DL-602 | The engine logs its lifecycle | [docs/deploy.md](deploy.md) |
 | DL-603 | Protect the tested commit before the train runs and before it lands | [README.md](../README.md), [docs/agents/coordination.md](agents/coordination.md) |
+| DL-604 | Copy selected text from a frozen log or event view | [README.md](../README.md), [docs/cli-tui-qualification.md](cli-tui-qualification.md) |

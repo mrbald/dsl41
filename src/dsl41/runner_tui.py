@@ -249,6 +249,7 @@ except ModuleNotFoundError as exc:  # pragma: no cover -- exercised via CLI guar
 
 from dsl41.cli_output import OutputStyle, one_line, prepare_reread
 from dsl41.cli_output import counted as count_of
+from dsl41.tui_copy import ConsoleText, CopyArea, Snapshot, snapshot
 from dsl41.console_words import STATUS_ROWS, VERB_ROWS, complete_line
 from dsl41.display_time import format_local_at
 from dsl41.job_filter import JobFilter, read_filter
@@ -1370,6 +1371,7 @@ class _JobsTable(DataTable[Any]):
     focus is the mode."""
 
     HELP = """
+    Press m for the log, or Tab to the events output. Press c there to copy.
     Verb keys fire only while this table has focus (DL-187): s start,
     f force-start, k kill, i/I ice on/off, h/H hold on/off, n/N noexec
     on/off. k and f confirm first.
@@ -1615,7 +1617,73 @@ class _LogSearchInput(Input):
         pane.close_prompt()
 
 
-class _LogTail(RichLog):
+class _CopyScreen(ModalScreen[None]):
+    """A frozen view. The main screen keeps its focus, splits and history pin (DL-604)."""
+
+    HELP = """
+    Try iTerm2 Option+drag or GNOME/Windows Terminal Shift+drag,
+    then Copy. In macOS Terminal disable View > Allow Mouse Reporting,
+    drag, Cmd+C, restore it. Check browser site clipboard access.
+    """
+    BINDINGS = [
+        Binding("escape,q", "close_copy", show=False),
+        *_HELP_BINDINGS,
+        *_OPERATOR_BELLS,
+    ]
+    CSS = """
+    _CopyScreen { background: $surface; }
+    _CopyScreen Static { height: auto; }
+    _CopyScreen CopyArea { height: 1fr; }
+    """
+
+    def __init__(self, view: Snapshot) -> None:
+        super().__init__()
+        self.view = view
+
+    def compose(self) -> ComposeResult:
+        yield Static(self.view.heading, markup=False)
+        yield CopyArea(self.view.text)
+        yield Static(
+            "Drag or Shift+arrows   F6 line   Ctrl+A/F7 all   Ctrl+C/Enter copy   Esc back"
+        )
+        yield Static("32 KiB per request. F1 for terminal selection help.", id="copy-result")
+
+    def on_mount(self) -> None:
+        area = self.query_one(CopyArea)
+        _focus_now(area)
+        row, column = self.view.row, self.view.column
+        area.move_cursor((row, area.cell_width_to_column_index(column, row)))
+        area.scroll_to(x=column, y=row, animate=False)
+
+    def action_close_copy(self) -> None:
+        app = self.app
+        assert isinstance(app, RunnerApp)
+        self.dismiss()
+        app.copy_boundary()
+
+
+class _Output(RichLog):
+    """Only focused output offers the snapshot. Inputs retain their copy keys (DL-604)."""
+
+    BINDINGS = [
+        Binding("c", "freeze", "Copy"),
+        Binding("ctrl+c,super+c", "copy_hint", show=False),
+    ]
+
+    def action_copy_hint(self) -> None:
+        self.notify("Press c to select and copy frozen output.")
+
+    def open_copy(self, view: Snapshot | str) -> None:
+        app = self.app
+        assert isinstance(app, RunnerApp)
+        if isinstance(view, str):
+            self.notify(view)
+            return
+        app.push_screen(_CopyScreen(view))
+        app.copy_boundary()
+
+
+class _LogTail(_Output):
     """The log tail, and a less-style pager whenever it has focus.
 
     Focus is the mode: textual consults the focused widget's bindings before the app's, so the
@@ -1631,6 +1699,7 @@ class _LogTail(RichLog):
     """
 
     HELP = """
+    Press c to select and copy the displayed lines.
     Focus makes this a pager (DL-67): the operator verbs are shadowed to
     the bell here. j/k or the arrows scroll, f/space page down, b page
     up, g/G jump to the top/bottom.
@@ -1685,6 +1754,8 @@ class _LogTail(RichLog):
             auto_scroll=False,
             max_lines=_PAGER_BUFFER_LINES,
         )
+        self.seed_offset = 0
+        self._lost_older = False
         self._stream = "out"
         self._path: str | None = None
         self._buffer: deque[str] = deque(maxlen=_PAGER_BUFFER_LINES)
@@ -1705,6 +1776,31 @@ class _LogTail(RichLog):
         self._dropped = False
 
     # ------------------------------------------------------------- data plane
+
+    def action_freeze(self) -> None:
+        filtered = "filtered" if self._line_filter is not None else "unfiltered"
+        if self._label:
+            source = self._label
+            scope = "Newest lines dropped." if self._dropped else "Earlier history in the pager."
+        else:
+            source = f"log {self._stream} tail"
+            origin = (
+                "Older lines dropped."
+                if self._lost_older
+                else f"Seed byte offset {self.seed_offset}."
+            )
+            scope = f"{origin} First line may be partial. Split per read."
+            if self._path:
+                scope += "\n" + reprlib.Repr(maxstring=76).repr(self._path)
+        self.open_copy(
+            snapshot(
+                self._display,
+                source,
+                f"{filtered}, 10,000 lines max.\n{scope}",
+                int(self.scroll_y),
+                int(self.scroll_x),
+            )
+        )
 
     def show_entries(self, label: str) -> None:
         """Show stored entries, read backward, instead of the log, under `label` (DL-541)."""
@@ -1749,6 +1845,8 @@ class _LogTail(RichLog):
         """New tail target (job switch, o toggle, truncation): drop the buffer, keep the
         search and filter patterns, as less does across files. A note of patterns cleared on
         the old log goes with it (DL-514)."""
+        self.seed_offset = 0
+        self._lost_older = False
         self._stream, self._path = stream, path
         self._buffer.clear()
         self._display = []
@@ -1762,6 +1860,8 @@ class _LogTail(RichLog):
         """New lines join the buffer first, so a stop loses none of them. Which of them show, and
         their search spans, come from one bounded pass before anything is written (DL-514)."""
         was_at_end = self.is_vertical_scroll_end
+        if len(self._buffer) + len(lines) > _PAGER_BUFFER_LINES:
+            self._lost_older = True
         self._buffer.extend(lines)
         rows = run_bounded(
             lambda: _pager_rows(lines, self._line_filter, self._needle), _PAGER_LIMIT_S
@@ -1971,7 +2071,7 @@ class _LogTail(RichLog):
             self.border_title = title
 
 
-class _Console(RichLog):
+class _Console(_Output):
     """The event console, bounded at `_CONSOLE_LINES` rendered lines (DL-541). A line written
     for a stored entry keeps the entry's key, so the oldest key still on screen is known as
     lines are evicted, and the pager reads the entries before it.
@@ -1984,6 +2084,7 @@ class _Console(RichLog):
 
     def __init__(self, *, id: str | None = None) -> None:  # noqa: A002 -- textual's own name
         super().__init__(id=id, markup=False, wrap=True, max_lines=_CONSOLE_LINES)
+        self._plain = ConsoleText()
         #: (index of the line's first rendered line since the console began, entry key)
         self._marks: deque[tuple[int, _Key]] = deque()
         #: the keys of writes that wait for the first size, in the order RichLog replays them
@@ -1991,6 +2092,15 @@ class _Console(RichLog):
         self._key: _Key | None = None
         #: the highest key whose line the bound evicted
         self._evicted: _Key | None = None
+
+    HELP = "Press c to select and copy retained events. Press : for the command line."
+
+    def action_freeze(self) -> None:
+        self.open_copy(
+            self._plain.freeze(
+                self._start_line, len(self.lines), int(self.scroll_y), int(self.scroll_x)
+            )
+        )
 
     def write_entry(self, text: Text, key: _Key | None) -> None:
         self._key = key
@@ -2007,7 +2117,12 @@ class _Console(RichLog):
         if self._early:  # RichLog replays the waiting writes before any other write
             key = self._early.popleft()
         first = self._start_line + len(self.lines)
+        # RichLog expands tabs in place. Only the actual render records a write (DL-604).
+        plain = content.plain if isinstance(content, Text) else None
+        if isinstance(content, str):
+            plain = Text(content).plain
         result = super().write(content, *args, **kwargs)
+        self._plain.record(plain, first, self._start_line + len(self.lines), self._start_line)
         if key is not None:
             self._marks.append((first, key))
         while self._marks and self._marks[0][0] < self._start_line:
@@ -2016,6 +2131,7 @@ class _Console(RichLog):
         return result
 
     def clear(self) -> Any:
+        self._plain = ConsoleText()
         self._marks.clear()
         self._early.clear()
         self._evicted = None
@@ -3365,6 +3481,7 @@ class RunnerApp(App[None]):
         self, socket_path: Path, owns_run: bool = False, person: Principal | None = None
     ) -> None:
         super().__init__()
+        self._copy_boundary = float("-inf")
         self.socket_path = Path(socket_path)
         #: True under `dsl41 run --ui`, where quitting stops the run; False for `dsl41 ui`, where
         #: quitting detaches a viewer (DL-187)
@@ -3520,6 +3637,20 @@ class RunnerApp(App[None]):
         self._tail_fault: tuple[str, str] | None = None
 
     # ------------------------------------------------------------- layout
+
+    def copy_boundary(self) -> None:
+        self._copy_boundary = time.monotonic()
+
+    async def on_event(self, event: events.Event) -> None:
+        # Check also the return trip from a focused widget. A key already forwarded can
+        # bubble into the bindings of the next screen. Ctrl+Q always quits (DL-518, DL-604).
+        if (
+            isinstance(event, events.Key)
+            and event.time <= self._copy_boundary
+            and event.key != "ctrl+q"
+        ):
+            return
+        await super().on_event(event)
 
     def get_default_screen(self) -> Screen[Any]:
         return _MainScreen(id="_default")
@@ -4837,6 +4968,7 @@ class RunnerApp(App[None]):
         # with nothing left to fail.
         if self._tail_pos is None:
             self._tail_pos = max(0, size - _TAIL_SEED_BYTES)
+            pager.seed_offset = self._tail_pos
         elif size < self._tail_pos:  # truncated underneath us: start over
             self._tail_pos = 0
             pager.set_source(stream, path)

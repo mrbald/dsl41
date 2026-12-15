@@ -465,6 +465,52 @@ offers KILLJOB or FORCE_STARTJOB, and Tab never leaves the line (DL-516). Drag
 the border between two panes to resize them; `+` and `-` resize the
 focused pane (DL-520).
 
+**Copy log text or events**
+
+The clipboard can expose log data and command values to other applications.
+Check the selection before sending it.
+
+1. From the jobs table, press `m` for the log or `E` for earlier stored events.
+   In the normal layout, Tab twice reaches the log and three times reaches
+   event output. The `:` command line is separate.
+2. Press `c` or click **Copy** in the footer. Check the source and limits
+   above the frozen text. The live view keeps updating.
+3. Drag across the text or hold Shift and use the arrows.
+   F6 selects the current line. Ctrl+A or F7 selects all.
+4. Press Ctrl+C or Enter. The byte count tells you how much the UI requested.
+   Check the paste in the receiving application.
+5. Press Esc to return to the same pane. Inside the frozen view, `q` also
+   returns. At the live console, `q` quits.
+
+The view includes offscreen retained lines that pass the pager filter.
+The tail starts within the last 8,192 bytes and splits each read into lines.
+The first line can be partial. The pager holds 10,000 lines.
+The console holds 10,000 rendered rows. Copy starts after the last
+incomplete or unavailable entry. A gap can mean the console dropped part
+of a wrapped entry, the text exceeded 6 MiB or plain text was unavailable.
+
+Soft wraps add no line breaks. Tabs stay intact, but different tab widths
+can shift the starting column. Copy removes terminal control characters.
+Printable parts of escape sequences such as `[31m` can remain.
+
+A snapshot holds at most 6 MiB of UTF-8, 10,000 lines and 65,536 tabs.
+Use `&` to filter the pager. For large console output, try native selection
+below. Select at most 32 KiB per clipboard request.
+
+A terminal, tmux or browser can block OSC 52 clipboard requests.
+In a browser, check the site's clipboard write permission and try again.
+If the paste still fails, native selection copies visible cells and may
+change spacing. The keys depend on your terminal and settings.
+
+- Try [Option+drag in iTerm2 or Shift+drag in GNOME Terminal or Windows Terminal](https://textual.textualize.io/FAQ/).
+  Use the terminal's **Copy** command.
+- In macOS Terminal, temporarily turn off
+  [View > Allow Mouse Reporting](https://support.apple.com/guide/terminal/turn-on-mouse-reporting-trmlc69728a5/mac).
+  Drag to select, press Command+C and restore the previous setting.
+
+See [client checks and limits](docs/cli-tui-qualification.md#copy-delivery)
+for what the tests cover (DL-604).
+
 An operator hold is `on_hold`: `sendevent ON_HOLD` sets it, and
 `sendevent OFF_HOLD` or `off-hold-all` releases it. Taking an idle manual job
 or box off hold leaves it ready for a later STARTJOB.
@@ -851,6 +897,8 @@ Runner:
 - `src/dsl41/runner_tui.py`: the Textual TUI, a thin client of the control
   socket. Every view comes from the idempotent queries; subscribe is only
   a wake-up signal.
+- `src/dsl41/tui_copy.py` prepares frozen output, retains complete console
+  writes and bounds clipboard requests (DL-604).
 - `src/dsl41/job_filter.py`: the TUI's jobs filter line read into a
   predicate or a one-line refusal (DL-511).
 - `src/dsl41/match_bound.py`: runs the matching of a person's pattern
